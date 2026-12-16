@@ -2,43 +2,56 @@
 
 面向 **桌面端（Windows / macOS）** 与 **移动端（iOS / Android）** 的本地优先通信软件。
 
-官网 **[yusuo.online](https://yusuo.online)** 仅承担产品介绍、工程日志（Blog）与各平台客户端安装包分发，自动同步本仓库最新 GitHub Tag 与 Release。
+官网 **[yusuo.online](https://yusuo.online)** 作为官方发布页与开发日志静态站，内置离散量子粒子语梭图标，并自动同步本仓库最新 GitHub Tag 与 Release 安装包。
+
+## 开发文档
+
+项目架构与模块设计文档已整理在 [`docs/`](./docs/README.md)：
+
+- [轻量化服务端方案（腾讯云 · 桌面 + 移动端版）](./docs/backend-stack-lite.md) — **当前基线**（PostgreSQL + 100 GB 轻量对象存储 + 5 GB 云盘 + 定期清理 + 移动端推送 + `X25519MLKEM768` / 可选 `Polar-LAC`）
+- [聊天与群组模块设计](./docs/chat-module-design.md) — 单聊、群组、单方删除、60 秒严格撤回、图片与文件传输
+- [跨端本地核心与可编程桌面端架构](./docs/client-api-architecture.md) — 共享 Rust 核心（本地 SQLite）+ 桌面端本地 HTTP API / CLI / 内置 MCP
+- [增长期服务端演进方案](./docs/backend-stack-growth.md) — 未来多实例与云托管扩容参考
 
 ## 目录结构
 
 ```text
 Yusuo/
 ├── apps/
-│   └── site/                         # yusuo.online 静态官网（Blog + 自动同步最新 Tag 下载页）
+│   └── site/                         # yusuo.online 静态发布页与开发日志
 │       ├── index.html
 │       ├── styles/main.css
-│       ├── js/app.js                 # 同域快照优先 + GitHub 最新 Tag 实时校验
+│       ├── js/app.js                 # 同域快照优先 + GitHub 最新 Tag 校验 + 日志阅读器
+│       ├── js/quantum-emblem.js      # 离散量子粒子图标（凝聚态 / 银河旋臂态 / 冲击波物理）
 │       ├── data/latest-release.json  # GitHub Release / Tag 版本清单
-│       ├── data/posts.json           # 工程日志文章数据
+│       ├── data/posts.json           # 开发日志文章数据
 │       ├── assets/                   # 图标资源
 │       └── Caddyfile                 # TLS 1.3 (X25519MLKEM768) 静态托管配置
+├── docs/                             # 项目架构与模块开发文档
 ├── scripts/
-│   └── sync_github_release.py        # 零依赖同步 GitHub 最新 Release / Tag 脚本
+│   ├── sync_github_release.py        # 零依赖同步 GitHub 最新 Release / Tag 脚本
+│   └── server_sync_site.sh           # 服务器端原子拉取 GitHub 并自动带 commit 版本戳部署
 ├── .github/workflows/
-│   └── sync-site-release.yml         # 推送 v* 标签或定时自动更新官网版本清单并可选部署
+│   └── sync-site-release.yml         # 推送 v* 标签或定时自动更新官网版本清单
 ├── source/svg/                       # 语梭品牌图标源文件
 └── LICENSE                           # Apache License 2.0
 ```
 
-## 官网如何自动同步 GitHub 最新 Tag
+## 官网自动同步部署
 
-官网采用**双层同步机制**，兼顾国内访问速度与 GitHub 实时性：
-
-1. **自动构建同步（主链路）**：每次向仓库推送 `v*` 标签、发布 Release 或每 6 小时定时触发 `.github/workflows/sync-site-release.yml`，运行 `scripts/sync_github_release.py` 更新 `apps/site/data/latest-release.json`。如果配置了服务器部署变量（`ENABLE_SITE_DEPLOY=true` 及 `SERVER_HOST`、`SERVER_USER`、`SERVER_SSH_KEY`），会自动将 `apps/site/` 同步至服务器 `/var/www/yusuo-site`。
-2. **浏览器侧实时校对（次链路）**：访客打开页面时先零延迟读取同域 `data/latest-release.json`，随后按需请求 GitHub API（带 10 分钟会话缓存，也可手动点击“同步最新 Tag”）检查是否有更新的 Tag 或 Release，并自动识别访客系统高亮对应安装包。
-
-### 服务器手动同步最新 Tag
+服务器可直接从本仓库主动拉取并更新 `/var/www/yusuo-site`（自动识别脚本所在的仓库目录，支持 `~/Yusuo` 与 `/opt/yusuo-repo`，并自动为静态资源写入 `?v=<git_sha>` 防止浏览器缓存错位）：
 
 ```bash
-python3 scripts/sync_github_release.py --repo dasixasdw/Yusuo --output /var/www/yusuo-site/data/latest-release.json
+git clone --depth 1 https://github.com/dasixasdw/Yusuo.git ~/Yusuo
+sudo bash ~/Yusuo/scripts/server_sync_site.sh
 ```
 
-如需将安装包下载链接指向腾讯云轻量对象存储 / CDN 镜像，可附带 `--mirror-base-url https://dl.yusuo.online/releases`。
+配合 `cron` 每 5 分钟自动拉取：
+
+```bash
+echo '*/5 * * * * root /home/ubuntu/Yusuo/scripts/server_sync_site.sh >> /var/log/yusuo-site-sync.log 2>&1' | sudo tee /etc/cron.d/yusuo-site-sync
+sudo chmod 644 /etc/cron.d/yusuo-site-sync
+```
 
 ## 许可证
 
