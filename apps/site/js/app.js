@@ -1,4 +1,4 @@
-import { initQuantumEmblem } from "./quantum-emblem.js?v=20261217b";
+import { initQuantumEmblem } from "./quantum-emblem.js?v=20261217c";
 
 const DEFAULT_REPO = "dasixasdw/Yusuo";
 const CACHE_KEY = "yusuo_github_release_cache_v1";
@@ -432,14 +432,26 @@ function setupQuantumStage() {
   const metaEl = document.getElementById("quantum-meta");
   const pulseBtn = document.getElementById("quantum-pulse-btn");
   const modeBtn = document.getElementById("quantum-mode-btn");
+  let particleCount = 0;
+  let activeMode = "coherent";
+
+  function updateReadout(currentMode) {
+    activeMode = currentMode;
+    const modeLabel = currentMode === "dispersed" ? "银河旋臂态" : "相干凝聚态";
+    metaEl.textContent = particleCount > 0
+      ? `${modeLabel}（${particleCount} 量子点）`
+      : modeLabel;
+  }
 
   const controller = initQuantumEmblem(canvas, {
     onReady: ({ count }) => {
-      metaEl.textContent = `离散晶格 ${count} 量子点`;
+      particleCount = count;
+      updateReadout(activeMode);
     },
   });
 
   if (!controller) return;
+  updateReadout(controller.getMode());
 
   pulseBtn?.addEventListener("click", () => {
     controller.triggerPulse();
@@ -450,7 +462,8 @@ function setupQuantumStage() {
     controller.setMode(next);
     const isDispersed = next === "dispersed";
     modeBtn.setAttribute("aria-pressed", String(isDispersed));
-    modeBtn.textContent = isDispersed ? "凝聚态" : "离散态";
+    modeBtn.textContent = isDispersed ? "相干凝聚态" : "银河离散态";
+    updateReadout(next);
   });
 }
 
