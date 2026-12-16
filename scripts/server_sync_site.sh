@@ -39,6 +39,16 @@ cp -a \
   "$CLONE_DIR/apps/site/assets" \
   "$STAGE_DIR/"
 
+# Stamp static asset URLs with current Git commit SHA so Caddy's 24h browser cache never serves stale CSS/JS
+COMMIT_SHA="$(git -C "$CLONE_DIR" rev-parse --short HEAD)"
+sed -i -E \
+  -e "s|(styles/main\.css)(\?v=[^\"']*)?|\1?v=${COMMIT_SHA}|g" \
+  -e "s|(js/app\.js)(\?v=[^\"']*)?|\1?v=${COMMIT_SHA}|g" \
+  "$STAGE_DIR/index.html"
+sed -i -E \
+  -e "s|(quantum-emblem\.js)(\?v=[^\"']*)?|\1?v=${COMMIT_SHA}|g" \
+  "$STAGE_DIR/js/app.js"
+
 # Refresh latest GitHub Release / Tag manifest; keep existing snapshot if GitHub API is temporarily unreachable
 if ! python3 "$CLONE_DIR/scripts/sync_github_release.py" \
   --repo "$REPO_SLUG" \

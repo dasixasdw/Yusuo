@@ -1,4 +1,4 @@
-import { initQuantumEmblem } from "./quantum-emblem.js";
+import { initQuantumEmblem } from "./quantum-emblem.js?v=20261217b";
 
 const DEFAULT_REPO = "dasixasdw/Yusuo";
 const CACHE_KEY = "yusuo_github_release_cache_v1";
@@ -371,31 +371,36 @@ async function initReleaseSync() {
 
   try {
     fallbackManifest = await loadStaticManifest();
-    const state = fallbackManifest.has_release ? "live" : "idle";
-    const label = fallbackManifest.has_release ? "站点同步快照" : "等待首个 Tag";
-    renderRelease(fallbackManifest, label, state);
+    const label = fallbackManifest.has_release ? "已同步最新发行版" : "已同步站点清单";
+    renderRelease(fallbackManifest, label, "live");
   } catch {
-    renderRelease(fallbackManifest, "尝试直连 GitHub", "warn");
+    renderRelease(fallbackManifest, "正在连接 GitHub", "idle");
   }
 
   const repo = fallbackManifest.repository || DEFAULT_REPO;
 
   async function syncWithGitHub(forceRefresh) {
-    syncBtn.disabled = true;
-    syncBtn.textContent = "同步中…";
+    if (forceRefresh) {
+      syncBtn.disabled = true;
+      syncBtn.textContent = "同步中…";
+    }
     try {
       let live = forceRefresh ? null : readCachedLiveManifest(repo);
       if (!live) {
         live = await fetchLiveFromGitHub(repo);
         writeCachedLiveManifest(repo, live);
       }
-      const label = live.has_release ? "已与 GitHub 实时同步" : "已连通 GitHub（暂无 Tag）";
+      const label = live.has_release ? "已与 GitHub 实时同步" : "GitHub 实时同步正常";
       renderRelease(live, label, "live");
     } catch {
-      renderRelease(fallbackManifest, "GitHub 暂不可达，已用站点快照", "warn");
+      if (forceRefresh) {
+        renderRelease(fallbackManifest, "浏览器直连 GitHub 超时，已保持站点同步快照", "warn");
+      }
     } finally {
-      syncBtn.disabled = false;
-      syncBtn.textContent = "同步最新 Tag";
+      if (forceRefresh) {
+        syncBtn.disabled = false;
+        syncBtn.textContent = "同步最新 Tag";
+      }
     }
   }
 
