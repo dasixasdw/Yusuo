@@ -150,7 +150,7 @@ Invoke-RestMethod -Method Get `
 | 环节 | 方案 A：Tauri v2（Rust + TS UI） | 方案 B：Flutter + Rust Core（`flutter_rust_bridge`） |
 | :--- | :--- | :--- |
 | 跨端覆盖 | Windows / macOS / Android / iOS（一套 TS 前端） | Android / iOS / Windows / macOS（一套 Dart UI，移动端体验更原生） |
-| 共享核心层 | 统一 **Rust Core**（SQLite、Peer 缓存、统一增量同步、LRU 文件缓存、`ML-DSA-65` 设备身份与发布包验签、双 TLS 1.3 含 Polar-LAC FFI、局域网/P2P QUIC 直连、可选 E2EE） | 同左，通过 `flutter_rust_bridge` 静态链接进全四端 |
+| **共享核心层** | 统一 **Rust Core**（SQLite + **FTS5 本地全文搜索** + 本地草稿、Peer 缓存、统一增量同步、LRU 文件缓存、`ML-DSA-65` 设备身份与发布包验签、双 TLS 1.3 含 Polar-LAC FFI、局域网/P2P QUIC 直连、可选 E2EE） | 同左，通过 `flutter_rust_bridge` 静态链接进全四端 |
 | 桌面端本地 API | 桌面端 Rust Core 内置 `axum` 监听 `127.0.0.1` 随机端口（含 SSE 与 MCP），托盘常驻 | 同左 |
 | 移动端特性 | 静态链接无子进程（合规过审）；支持 `yusuo://` 深度链接、系统分享、扫码登录桌面端 | 同左 |
 | 安装包分发与更新 | Win/macOS/Android 经 `yusuo.online` 同步 GitHub Releases 分发，iOS 经 App Store / TestFlight | 同左 |
@@ -183,7 +183,7 @@ Yusuo/
 | 阶段 | 内容 |
 | :--- | :--- |
 | **P0** | 官网静态发布页与 GitHub Tag 自动同步（已完成）；搭起 `apps/server`（FastAPI + PostgreSQL + 默认超级管理员安全初始化 + 唯一云端 OpenAI 格式 AI 网关 + 认证/设备管理 + 5 GB 云盘 + 聊天/群组/1 分钟撤回 + 定时清理） |
-| **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件）；落地桌面端超级管理员控制台（AI 配置、用户管理） |
-| **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件互通、`yusuo` CLI 与内置 MCP Server；落地**群组 5 GB 远程沙箱**（三维存储/算力 `preflight` 评估、`/terminal` 流式终端卡片、工作区文件上传、`yusuo sandbox shell` 本地终端 PTY 与 `tmux` 结对协同） |
-| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（登录页/软件内切换 `X25519 + Polar-LAC` TLS 1.3 并自动退回登录页重连）；落地 `yusuo sandbox proxy`（VS Code / Cursor Remote-SSH 进阶协同）、`ML-DSA-65` 设备认证/背书/高危审计/发布包签名与本地 API 能力令牌；落地云盘量子保险箱、安全面板、抗量子联署存证及局域网/P2P QUIC 直连（详见 [pqc-roadmap.md](./pqc-roadmap.md)） |
+| **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + **FTS5 全文搜索** + 本地草稿 + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件）；落地高频聊天体验（`@提及`、会话置顶/免打扰/未读、表情回应、个人备忘/文件助手、Markdown 代码高亮、输入/在线状态）与桌面端超级管理员控制台 |
+| **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件/短语音（Opus）/小群已读明细互通、群管理闭环（邀请码/审批/禁言/群消息置顶/合并转发/收藏/链接预览）、`yusuo` CLI 与内置 MCP Server；落地**群组 5 GB 远程沙箱**（三维存储/算力 `preflight` 评估、`/terminal` 流式终端卡片、工作区文件上传、`yusuo sandbox shell` 本地终端 PTY 与 `tmux` 结对协同） |
+| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（登录页/软件内切换 `X25519 + Polar-LAC` TLS 1.3 并自动退回登录页重连）；落地个人贴纸/表情包跨端收藏、`yusuo sandbox proxy`（VS Code / Cursor Remote-SSH 进阶协同）、`ML-DSA-65` 设备认证/背书/高危审计/发布包签名与本地 API 能力令牌；落地云盘量子保险箱、安全面板、抗量子联署存证及局域网/P2P QUIC 直连（详见 [pqc-roadmap.md](./pqc-roadmap.md)） |
 | **P4** | 云端开放 API（PAT / OAuth / Webhook）、国内 APP 备案与应用商店上架 |

@@ -144,8 +144,9 @@ flowchart LR
 ```text
 <bucket-name>/
 ├── users/{user_id}/blobs/{sha256}    # 个人 5 GB 永久云盘（私有读，同用户去重秒传）
+├── users/{user_id}/stickers/{sha256} # 个人常用贴纸/表情包（<=2MB/张，计入个人 5 GB 配额）
 ├── sandboxes/{group_id}/             # 群组 5 GB 沙箱工作区文件与休眠快照（与个人云盘共享约 ~70 GB 薄配置池）
-├── chat-media/{yyyy-mm-dd}/{uuid}/   # 聊天图片/文件缓存（定期清理，可内网一键转存云盘或群工作区） ~15 GB
+├── chat-media/{yyyy-mm-dd}/{uuid}/   # 聊天图片/文件/Opus 语音缓存（定期清理，可内网一键转存云盘或群工作区） ~15 GB
 ├── releases/{version}/               # 客户端安装包 + ML-DSA 签名文件 ~5 GB
 ├── cache/{yyyy-mm-dd}/{uuid}         # 服务端临时缓存（24h 清理） ≤ 3 GB
 └── backups/postgres/                 # PostgreSQL 每日压缩备份（保留 7–14 天） ≤ 7 GB
