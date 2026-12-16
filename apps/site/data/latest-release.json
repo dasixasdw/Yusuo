@@ -1,7 +1,7 @@
 {
   "repository": "dasixasdw/Yusuo",
-  "source": "placeholder",
-  "synced_at": "2026-12-17T00:55:00+08:00",
+  "source": "empty_repo",
+  "synced_at": "2026-12-17T07:39:54+08:00",
   "has_release": false,
   "tag_name": null,
   "release_name": null,
@@ -10,6 +10,7 @@
   "html_url": "https://github.com/dasixasdw/Yusuo/releases",
   "tags_url": "https://github.com/dasixasdw/Yusuo/tags",
   "body": "仓库尚未发布带安装包的正式 Tag。推送首个版本标签（例如 v0.1.0）并在 GitHub 发布 Release 后，页面会自动同步展示各端安装包与更新说明。",
+  "checksum_asset": null,
   "recent_tags": [],
   "platforms": {
     "windows": null,
