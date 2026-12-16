@@ -4,10 +4,11 @@
 - **通信客户端**：仅 **桌面端（Windows / macOS）** + **移动端（iOS / Android）**
 - **网页端（`yusuo.online`）**：不承载 Web 通信会话，仅作为**发行版下载页、产品介绍与开发日志静态站**
 - **云端环境**：腾讯云轻量应用服务器（Lighthouse）+ **PostgreSQL**（同机 Docker）+ **100 GB 轻量对象存储** + 腾讯云 TCR 个人版 + 腾讯云移动推送（TPNS / APNs）
-- **核心能力**：聊天 / 单方删除 / 60 秒严格撤回 / 群组 / 好友与拉黑 / 统一增量同步 / 图片与文件断点续传 / 5 GB 用户云盘 / 服务器与存储定期清理 / **双传输层抗量子 TLS 1.3（`X25519MLKEM768` + 客户端可选 `X25519 + Polar-LAC`）** / **`ML-DSA-65` 抗量子用户与设备管理** / **用户层本地缓存与端到端 P2P 直连（服务端兜底中转）** / 可选端到端加密（E2EE）
+- **核心能力**：聊天 / 单方删除 / 60 秒严格撤回 / 群组 / **群组 5 GB 远程办公沙箱（`/terminal` 指令 + 工作区上传 + 本地终端 PTY / `tmux` / Remote-SSH）** / 好友与拉黑 / 统一增量同步 / 图片与文件断点续传 / 5 GB 用户云盘 / **唯一云端 OpenAI 格式 API 网关 + 默认超级管理员控制台** / 服务器与存储定期清理 / **双传输层抗量子 TLS 1.3（`X25519MLKEM768` + 客户端可选 `X25519 + Polar-LAC`）** / **`ML-DSA-65` 抗量子用户与设备管理** / **用户层本地缓存与端到端 P2P 直连（服务端兜底中转）** / 可选端到端加密（E2EE）
 
 > [!NOTE]
 > 关联设计文档：
+> - 群组远程沙箱、唯一云端 AI 与超级管理员：[group-sandbox-and-admin.md](./group-sandbox-and-admin.md)
 > - 聊天、群组、同步、P2P 直连与媒体传输：[chat-module-design.md](./chat-module-design.md)
 > - 可编程桌面端与跨端本地核心：[client-api-architecture.md](./client-api-architecture.md)
 > - 抗量子特色功能计划与 TLS 切换规范：[pqc-roadmap.md](./pqc-roadmap.md)
@@ -43,14 +44,15 @@ flowchart LR
         Caddy["Caddy :443 (Go 1.24+ TLS 1.3 X25519MLKEM768)"]
         HiTLS["openHiTLS + PQCP 终结网关 :8443 (X25519 + Polar-LAC)"]
         Site["静态官网 /var/www/yusuo-site"]
-        App["FastAPI 127.0.0.1:8000 (认证 / 同步 / 聊天 / P2P 信令 / 5GB 配额 / 清理 / AI)"]
+        App["FastAPI 127.0.0.1:8000 (认证/同步/聊天/沙箱调度/超管/唯一OpenAI网关/清理)"]
+        Sandbox["群组隔离沙箱容器 (0.5 vCPU / 512MB / 5GB ext4 镜像 / 空闲休眠)"]
         PG[("PostgreSQL 17 (同机 Docker)")]
         LocalCache["本地临时缓存目录 (定时清理)"]
     end
 
     LHCOS[("腾讯云 100 GB 轻量对象存储 (同地域)")]
     Push["离线推送 (TPNS 聚合华米OV荣 + APNs → 后台唤醒客户端，不含明文)"]
-    LLM["国产大模型 API + 腾讯云内容安全"]
+    LLM["唯一云端 OpenAI 格式大模型 API + 腾讯云内容安全"]
 
     Web -- "TLS 1.3 X25519MLKEM768" --> Caddy
     LocalCore --> ClientStd
@@ -61,12 +63,13 @@ flowchart LR
     Caddy --> App
     HiTLS -- "透明转发 + X-Yusuo-TLS-Group" --> App
     Caddy -. "共享只读 Let's Encrypt 证书" .-> HiTLS
+    App --> Sandbox
     App --> PG
     App --> LocalCache
     App --> Push
     App --> LLM
     PG -. "同地域免费内网: pg_dump 定时备份" .-> LHCOS
-    App -. "同地域免费内网: HEAD校验 / CopyObject / 清理" .-> LHCOS
+    App -. "同地域免费内网: HEAD校验 / CopyObject / 沙箱快照 / 清理" .-> LHCOS
     LocalCore -. "预签名 URL 分片直传 / 本地 LRU 缓存" .-> LHCOS
     LocalCore -. "LAN / 打洞直连 (ML-DSA 互认 + 加密 QUIC)" .-> Peer
 ```
@@ -140,14 +143,15 @@ flowchart LR
 
 ```text
 <bucket-name>/
-├── users/{user_id}/blobs/{sha256}    # 个人 5 GB 永久云盘（私有读，同用户去重秒传） ~70 GB
-├── chat-media/{yyyy-mm-dd}/{uuid}/   # 聊天图片/文件缓存（定期清理，可内网一键转存云盘） ~15 GB
+├── users/{user_id}/blobs/{sha256}    # 个人 5 GB 永久云盘（私有读，同用户去重秒传）
+├── sandboxes/{group_id}/             # 群组 5 GB 沙箱工作区文件与休眠快照（与个人云盘共享约 ~70 GB 薄配置池）
+├── chat-media/{yyyy-mm-dd}/{uuid}/   # 聊天图片/文件缓存（定期清理，可内网一键转存云盘或群工作区） ~15 GB
 ├── releases/{version}/               # 客户端安装包 + ML-DSA 签名文件 ~5 GB
 ├── cache/{yyyy-mm-dd}/{uuid}         # 服务端临时缓存（24h 清理） ≤ 3 GB
 └── backups/postgres/                 # PostgreSQL 每日压缩备份（保留 7–14 天） ≤ 7 GB
 ```
 
-- **水位保护**：70% 提醒、85% 强告警并触发紧急缓存清理、95% 暂停非关键大文件上传，保护数据库备份不断链。
+- **水位保护与群组沙箱准入评估**：70% 提醒、75%–85% 群组新开沙箱弹出黄色存储预警、≥ 85% 触发紧急缓存清理并拒绝新开群组沙箱、95% 暂停非关键大文件上传，保护数据库备份不断链（完整三维存储/内存评估逻辑见 [group-sandbox-and-admin.md](./group-sandbox-and-admin.md)）。
 - **内网免流量**：轻量服务器与同地域轻量对象存储走内网（`HEAD` 校验、`CopyObject` 零流量转发与转存、定时清理、`pg_dump` 备份全免流量费）。
 
 ### 2. 5 GB 用户云盘配额闭环
@@ -158,6 +162,7 @@ flowchart LR
 
 ### 3. 双层定时清理（FastAPI 内置 `APScheduler` + 宿主机维护）
 
+- **每 15 分钟（高频巡检）**：扫描活跃群组沙箱，将超过 **15 分钟**无 `/terminal` 指令和终端连接的容器同步快照至对象存储并休眠销毁，回收 2C4G 内存与本地 5 GB 稀疏 ext4 镜像。
 - **每 30 分钟**：清理服务器本地 `/app/cache` 超过 TTL（2 小时）或超 2 GB 上限的临时文件（LRU）。
 - **每小时**：清理超时 `pending` 上传记录、中止未完成分片（`AbortMultipartUpload`）、释放 `reserved_bytes`。
 - **每日 03:00–03:30**：清理 `cache/` 过期对象、清理到期/已撤回的 `chat-media/`、清理超过 30 天的 `sync_events` 旧事件、物理删除到期回收站文件、核对用户已用配额、清理过期 `backups/postgres/`、巡检 100 GB 总水位并告警。
@@ -179,7 +184,8 @@ flowchart LR
 | :--- | :--- |
 | 服务器与镜像 | 腾讯云轻量应用服务器（2C4G 起步）+ 腾讯云 TCR 个人版（GitHub Actions 一键构建部署） |
 | 双 TLS 网关 | 宿主机 **Caddy（Go 1.24+，`:443` `X25519MLKEM768`）** + **openHiTLS/PQCP 终结网关（`:8443` `X25519 + Polar-LAC`）** |
-| 服务端与数据 | **FastAPI** + **PostgreSQL 17（同机 Docker）** + SQLAlchemy 2.0 + Alembic + `APScheduler` + `cos-python-sdk-v5` |
+| 服务端与数据 | **FastAPI** + **PostgreSQL 17（同机 Docker）** + SQLAlchemy 2.0 + Alembic + `APScheduler` + `cos-python-sdk-v5` + Docker 隔离群组沙箱运行时（预留 gVisor） |
+| AI 与超管治理 | 全系统**唯一云端 OpenAI 格式 API Key**（`AES-256-GCM` 加密入库）+ 默认超级管理员账号（首次随机密码/环境注入 + 强制改密与 `ML-DSA-65` 管理设备绑定） |
 | 身份与签名 | **openHiTLS `ML-DSA-65` + `Ed25519`**（设备认证 / 跨端背书 / 高危审计 / 发布包签名）+ 短效 256-bit 抗量子对称令牌 |
 | 移动端推送 | **腾讯云 TPNS**（聚合 APNs + 国内安卓厂商通道） |
 | 合规备案 | 1. 域名 **ICP 备案**；2. 公安联网备案；3. **移动端 APP 备案**（国内上架 iOS/安卓商店必需）；4. 生成式 AI 服务登记（如面向公众开放 AI） |

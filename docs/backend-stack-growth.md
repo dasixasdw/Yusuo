@@ -108,7 +108,8 @@ flowchart LR
 
 | 类别 | 选型 | 说明 |
 | :--- | :--- | :--- |
-| 模型供应商 | 国产大模型（腾讯混元、DeepSeek、通义千问等）OpenAI 兼容接口 + 可选 **LiteLLM** 网关 | 统一路由、失败回退与用量控制 |
+| 模型供应商 | 唯一云端 OpenAI 兼容接口（超级管理员在控制台热切换 OpenAI / DeepSeek / 腾讯混元 / 通义千问等 + 可选 **LiteLLM** 路由） | 统一路由、失败回退与用量控制 |
+| 群组沙箱扩容 | `SandboxRunner` 从单机 Docker 平滑切至**独立沙箱 Worker 节点 + gVisor（`runsc`）**或腾讯云容器实例 | 聊天 `/terminal` 与本地 PTY/SSH 隧道协议零改动 |
 | 对象存储与媒体 | 升级至 **标准腾讯云 COS** + CDN + **数据万象 CI** | 解锁原生生命周期规则、云端转码与截帧 |
 | 容器编排 | 腾讯云 Serverless 容器或 TKE（K8s） | 按需水平扩缩容 |
 | 日志与监控 | **structlog** → 腾讯云 **CLS**；错误追踪 **Sentry**；**OpenTelemetry** → 腾讯云 **APM** | 完整可观测性 |
@@ -135,7 +136,9 @@ apps/server/
 │   │   ├── realtime/         #   WebSocket 广播与在线状态
 │   │   ├── push/             #   TPNS / APNs 离线推送
 │   │   ├── sync/             #   离线增量同步
-│   │   └── ai/               #   LLM 代理、内容安全审核、SSE
+│   │   ├── sandbox/          #   群组 5 GB 远程沙箱调度、容量准入评估、PTY/SSH 隧道
+│   │   ├── admin/            #   超级管理员控制台、唯一 AI 配置、全站用户与审计治理
+│   │   └── ai/               #   唯一云端 OpenAI 兼容代理、内容安全审核、SSE
 │   └── worker/               # 定时清理 / Taskiq 异步任务
 └── tests/
 ```

@@ -88,10 +88,12 @@ flowchart TB
 GET    /v1/conversations
 POST   /v1/conversations/{id}/messages
 POST   /v1/messages/{id}/recall
+POST   /v1/groups/{id}/sandbox/exec          (SSE 流式返回群组 /terminal 输出)
+POST   /v1/groups/{id}/sandbox/files/presign (群组 5 GB 工作区文件上传)
 GET    /v1/files
-POST   /v1/ai/chat            (SSE 流式返回)
-GET    /v1/events             (SSE 订阅：新消息、撤回、同步状态、任务进度)
-GET    /v1/system/status      (版本、登录状态、同步状态)
+POST   /v1/ai/chat                           (SSE 流式返回，统一走云端唯一 OpenAI 格式网关)
+GET    /v1/events                            (SSE 订阅：新消息、撤回、终端输出、同步状态)
+GET    /v1/system/status                     (版本、登录状态、同步状态、当前 TLS 协商组)
 ```
 
 ### 2. 服务发现（脚本如何找到 Core）
@@ -121,7 +123,9 @@ GET    /v1/system/status      (版本、登录状态、同步状态)
 | 能力 | Yusuo 实现 |
 | :--- | :--- |
 | **本地 HTTP API** | 桌面端 Rust Core 内置 `axum` 监听 `127.0.0.1` 随机端口 |
-| **CLI** | `yusuo` 命令行，如 `yusuo chat send`、`yusuo files list`；支持 `--json` 输出便于管道处理 |
+| **CLI** | `yusuo` 命令行，如 `yusuo chat send`、`yusuo files list`、`yusuo sandbox shell <group_id>`（含 `--pair` / `--watch` `tmux` 协同）与 `yusuo sandbox proxy <group_id>`（适配 VS Code / Cursor Remote-SSH）；支持 `--json` 输出 |
+| **桌面一键本地终端** | 桌面端群组界面点击「在本地终端打开」，自动唤起 Windows Terminal（PowerShell 7）或 macOS Terminal 并接管抗量子 TLS PTY 隧道，详见 [group-sandbox-and-admin.md](./group-sandbox-and-admin.md) |
+| **超级管理员控制台** | 桌面端内嵌管理视图（仅 `super_admin` 可见），支持配置全系统唯一云端 OpenAI 提供商与 API Key、全站用户/设备管理、群组沙箱治理与 100 GB 存储水位审计 |
 | **SDK** | 由 OpenAPI 自动生成 **Python SDK** 与 **TypeScript SDK**，自动处理服务发现与令牌 |
 | **MCP Server** | Core 内置 MCP 端点，让 Antigravity、Cursor 等 AI 助手在用户授权下操作 Yusuo |
 | **事件订阅** | `GET /v1/events` SSE 事件流；可选本地 Hooks 配置 |
@@ -178,8 +182,8 @@ Yusuo/
 
 | 阶段 | 内容 |
 | :--- | :--- |
-| **P0** | 官网静态发布页与 GitHub Tag 自动同步（已完成）；搭起 `apps/server`（FastAPI + PostgreSQL + 认证/设备管理 + 5 GB 云盘 + 聊天/群组/1 分钟撤回 + 定时清理） |
-| **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件） |
-| **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件互通、`yusuo` CLI 与内置 MCP Server |
-| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（登录页/软件内切换 `X25519 + Polar-LAC` TLS 1.3 并自动退回登录页重连）；落地 `ML-DSA-65` 设备认证/背书/高危审计/发布包签名与本地 API 能力令牌；落地云盘量子保险箱、安全面板、抗量子联署存证及局域网/P2P QUIC 直连（详见 [pqc-roadmap.md](./pqc-roadmap.md)） |
+| **P0** | 官网静态发布页与 GitHub Tag 自动同步（已完成）；搭起 `apps/server`（FastAPI + PostgreSQL + 默认超级管理员安全初始化 + 唯一云端 OpenAI 格式 AI 网关 + 认证/设备管理 + 5 GB 云盘 + 聊天/群组/1 分钟撤回 + 定时清理） |
+| **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件）；落地桌面端超级管理员控制台（AI 配置、用户管理） |
+| **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件互通、`yusuo` CLI 与内置 MCP Server；落地**群组 5 GB 远程沙箱**（三维存储/算力 `preflight` 评估、`/terminal` 流式终端卡片、工作区文件上传、`yusuo sandbox shell` 本地终端 PTY 与 `tmux` 结对协同） |
+| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（登录页/软件内切换 `X25519 + Polar-LAC` TLS 1.3 并自动退回登录页重连）；落地 `yusuo sandbox proxy`（VS Code / Cursor Remote-SSH 进阶协同）、`ML-DSA-65` 设备认证/背书/高危审计/发布包签名与本地 API 能力令牌；落地云盘量子保险箱、安全面板、抗量子联署存证及局域网/P2P QUIC 直连（详见 [pqc-roadmap.md](./pqc-roadmap.md)） |
 | **P4** | 云端开放 API（PAT / OAuth / Webhook）、国内 APP 备案与应用商店上架 |

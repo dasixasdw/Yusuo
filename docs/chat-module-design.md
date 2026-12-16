@@ -60,6 +60,7 @@ erDiagram
         uuid conversation_id PK
         uuid user_id PK
         text role "owner / admin / member"
+        text sandbox_perms "read / write / exec 群沙箱权限"
         int joined_seq "入群时序号"
         int last_read_seq "已读位点(客户端防抖上报)"
         int cleared_before_seq "单方清空水位线"
@@ -73,7 +74,7 @@ erDiagram
         int seq "会话内严格递增"
         text client_msg_id "发送幂等键"
         uuid sender_id
-        text msg_type "text / image / file / system"
+        text msg_type "text / image / file / terminal_exec / system"
         text delivery_origin "server / p2p_lan / p2p_wan"
         text hlc_ts "混合逻辑时钟(用于 P2P 与云端消息合并排序)"
         text content "文本或系统事件 JSON(或 E2EE 密文)"
@@ -189,6 +190,7 @@ erDiagram
 | 移出成员 | 群主（可踢所有人）、管理员（仅可踢普通成员） | 标记 `left_at = now`，**立即从内存房间推送集剔除**，禁止继续收发消息 |
 | 设置 / 取消管理员、转让群主、解散群组 | 仅群主（**需附 `Ed25519 + ML-DSA-65` 二次签名写入审计表**） | 转让后原群主降为普通成员；解散后禁止新消息并推送 `group.dissolved` |
 | 主动退群 | 任意成员（群主需先转让或解散） | 标记 `left_at = now` 并写入 `system` 提示 |
+| 群组 5 GB 远程办公沙箱 | 任意群主自助开启（服务端实时评估存储与算力反馈） | 支持群内 `/terminal <cmd>` 流式终端卡片、5 GB 工作区文件上传、聊天附件零流量转存工作区以及本地终端 PTY / `tmux` / Remote-SSH 直连；成员按 `sandbox:read/write/exec` 细分授权，与 E2EE 互斥，详见 [group-sandbox-and-admin.md](./group-sandbox-and-admin.md) |
 
 ### 5. 图片发送 & 文件发送（ThumbHash 占位 + 断点续传 + 零流量转发 + 本地 LRU）（P1）
 
@@ -205,7 +207,7 @@ erDiagram
 ```
 
 - **默认定期清理**：聊天附件在对象存储保留 **7 天或 14 天**（可配置），到期由定时清理任务自动删除；桌面端与移动端本地核心已自动缓存收过的文件，到期后本地仍可打开。
-- **一键转存到 5 GB 云盘**：用户点击“保存到我的云盘”时，服务端先校验其 5 GB 配额，通过后走**腾讯云同地域内网 `CopyObject`** 把文件复制到 `users/{user_id}/blobs/{sha256}`（0 流量费、毫秒级完成）。
+- **一键转存到 5 GB 云盘或群沙箱工作区**：用户点击“保存到我的云盘”或“转存到群工作区”时，服务端先校验对应 5 GB 配额，通过后走**腾讯云同地域内网 `CopyObject`** 把文件复制到 `users/{user_id}/blobs/{sha256}` 或 `sandboxes/{group_id}/files/`（0 流量费、毫秒级完成）。
 - **零流量秒转发**：将聊天里已有的图片/文件转发给其他好友或群组时，客户端传入 `source_attachment_id`（服务端校验当前用户对其拥有合法访问权），后端直接递增引用计数或内网复用对象，**客户端无需重新上传**。
 
 #### B. 图片发送流程（首帧防抖 + 省 90% 外网下行流量）
@@ -295,6 +297,14 @@ POST   /v1/chat/attachments/{id}/parts/presign     # 获取分片续传 URL
 POST   /v1/chat/attachments/{id}/complete          # 内网 HEAD 校验并确认附件生效
 GET    /v1/chat/attachments/{id}/download-url      # 鉴权后签发 15 分钟短效下载 URL
 POST   /v1/chat/attachments/{id}/save-to-drive     # 内网 CopyObject 一键转存到个人 5 GB 云盘
+POST   /v1/chat/attachments/{id}/save-to-sandbox   # 内网 CopyObject 一键转存到群组 5 GB 沙箱工作区
+
+# 群组远程沙箱与 /terminal（完整清单见 group-sandbox-and-admin.md）
+GET    /v1/groups/{id}/sandbox/preflight           # 实时评估存储与并发槽位反馈
+POST   /v1/groups/{id}/sandbox/enable              # 群主自助开启 5 GB 群组沙箱
+POST   /v1/groups/{id}/sandbox/exec                # 执行 /terminal 指令并流式输出终端卡片
+POST   /v1/groups/{id}/sandbox/files/presign       # 工作区文件分片上传预签名 URL
+POST   /v1/groups/{id}/sandbox/pty-ticket          # 换取 30s 本地终端 PTY / SSH 隧道票据
 ```
 
 ### WebSocket 推送事件（`/v1/ws?ticket=...`）
@@ -307,6 +317,7 @@ POST   /v1/chat/attachments/{id}/save-to-drive     # 内网 CopyObject 一键转
 | `conversation.cleared` | 用户其他端清空会话 | `event_id`, `conversation_id`, `cleared_before_seq` |
 | `conversation.read` | 已读同步 | `event_id`, `conversation_id`, `user_id`, `last_read_seq` |
 | `group.updated` / `group.member_changed` / `group.dissolved` | 群资料或成员变更 | `event_id`、变更详情与最新 `sync_version` |
+| `sandbox.exec_chunk` / `sandbox.exec_done` / `sandbox.state_changed` | 群组 `/terminal` 实时流式输出或沙箱唤醒/休眠 | `conversation_id`, `message_id`, `stream`, `chunk`, `exit_code`, `sandbox_status` |
 
 ---
 
