@@ -1,12 +1,12 @@
 # Yusuo 聊天与群组模块设计（适配轻量化腾讯云架构）
 
-本设计直接嵌入 [backend-stack-lite.md](./backend-stack-lite.md) 的 **服务端 PostgreSQL（同机 Docker）+ 桌面/移动端本地 SQLite 缓存 + FastAPI + 腾讯云 100 GB 轻量对象存储**体系中，仅桌面端与移动端支持通信（网页端仅为静态发布页与开发日志），无需引入 Redis 或独立 IM 服务。
+本设计直接嵌入 [backend-stack-lite.md](./backend-stack-lite.md) 的 **服务端 PostgreSQL（同机 Docker）+ 桌面/移动端本地 SQLite 缓存 + FastAPI + 腾讯云 100 GB 轻量对象存储**体系中，仅桌面端与移动端支持通信（网页端仅为静态发布页与开发日志），传输层支持标准 TLS 1.3 `X25519MLKEM768` 与客户端可选的 `X25519 + Polar-LAC` TLS 1.3 通道，端到端加密（E2EE）作为独立可选项。
 
 ---
 
 ## 一、核心数据模型（服务端 PostgreSQL，客户端 SQLite 镜像缓存）
 
-单聊与群组统一抽象为 **会话（Conversation）**，所有实时推送、已读进度、删除、撤回、离线增量同步共用一套逻辑：
+单聊与群组统一抽象为 **会话（Conversation）**，并引入 **用户级统一增量事件流（`sync_events`）** 与 **关系链/拉黑表（`friendships`、`user_blocks`）**，避免多会话重连 N+1 风暴与陌生人骚扰：
 
 ```mermaid
 erDiagram
@@ -14,14 +14,18 @@ erDiagram
     conversations ||--o{ messages : contains
     messages ||--o| chat_attachments : attaches
     messages ||--o{ message_deletions : hidden_by
+    users ||--o{ sync_events : receives
+    users ||--o{ friendships : relates
+    users ||--o{ user_blocks : blocks
 
     conversations {
-        text id PK
+        uuid id PK "UUIDv7"
         text type "direct / group"
         text direct_pair_key "单聊唯一键 min:max"
         text title "群名称"
         text avatar_key "群头像"
-        text owner_id "群主"
+        uuid owner_id "群主"
+        bool e2ee_enabled "是否启用可选 E2EE"
         int max_members "默认 200"
         int last_seq "会话内递增消息序号"
         int sync_version "变更版本(含撤回/群信息变更)"
@@ -29,70 +33,103 @@ erDiagram
     }
 
     conversation_members {
-        text conversation_id PK
-        text user_id PK
+        uuid conversation_id PK
+        uuid user_id PK
         text role "owner / admin / member"
         int joined_seq "入群时序号"
-        int last_read_seq "已读位点"
+        int last_read_seq "已读位点(客户端防抖上报)"
         int cleared_before_seq "单方清空水位线"
         datetime hidden_at "从列表隐藏时间"
         datetime left_at "退群/被踢时间(空表示在群)"
     }
 
     messages {
-        text id PK
-        text conversation_id
+        uuid id PK "UUIDv7(时间有序)"
+        uuid conversation_id
         int seq "会话内严格递增"
         text client_msg_id "发送幂等键"
-        text sender_id
+        uuid sender_id
         text msg_type "text / image / file / system"
-        text content "文本或系统事件 JSON"
-        text attachment_id "关联附件"
-        text reply_to_msg_id "引用回复"
+        text content "文本或系统事件 JSON(或 E2EE 密文)"
+        uuid attachment_id "关联附件"
+        uuid reply_to_msg_id "引用回复(不冗余复制原正文)"
         datetime created_at "服务端入库时间(撤回基准)"
         datetime recalled_at "撤回时间"
-        text recalled_by "撤回操作者"
+        uuid recalled_by "撤回操作者"
+    }
+
+    sync_events {
+        bigint event_id PK "BIGSERIAL 全局单调游标"
+        uuid user_id "目标用户"
+        uuid conversation_id
+        text event_type "message.new / recalled / deleted / read / group.*"
+        jsonb payload "轻量事件载荷"
+        datetime created_at "定期清理超过 30 天记录"
     }
 
     message_deletions {
-        text user_id PK
-        text message_id PK
+        uuid user_id PK
+        uuid message_id PK
         datetime deleted_at
     }
 
     chat_attachments {
-        text id PK
-        text conversation_id
-        text uploader_id
+        uuid id PK "UUIDv7"
+        uuid conversation_id
+        uuid uploader_id
         text kind "image / file"
         text status "pending / active / expired / purged"
         text object_key "原图或文件 Key"
         text thumb_key "图片压缩预览图 Key"
+        text thumbhash "约 30 字节首帧模糊占位"
         text filename
         text mime_type
-        int size_bytes
+        bigint size_bytes
         int width "图片宽"
         int height "图片高"
         text sha256
+        text upload_id "COS 分片上传 ID(断点续传)"
+        int ref_count "零流量转发引用计数"
         datetime expires_at "聊天附件缓存过期时间"
+    }
+
+    friendships {
+        uuid user_id PK
+        uuid friend_id PK
+        text status "pending / accepted / rejected"
+        datetime updated_at
+    }
+
+    user_blocks {
+        uuid blocker_id PK
+        uuid blocked_id PK
+        datetime created_at
     }
 ```
 
 **关键索引与约束**：
+- 高频写入主键（`messages.id`、`conversations.id`、`chat_attachments.id`）统一采用 **UUIDv7**，保证 PostgreSQL B-Tree 顺序追加写、降低索引页分裂。
 - `conversations(direct_pair_key)` 唯一索引：确保任意两名用户并发发起单聊时只创建一个会话。
 - `messages(conversation_id, seq)` 唯一索引：保证同一会话内消息顺序严格一致。
 - `messages(conversation_id, sender_id, client_msg_id)` 唯一索引：弱网重试不产生重复消息。
+- `sync_events(user_id, event_id)` 复合索引：支撑 `O(1)` 游标增量拉取。
 
 ---
 
-## 二、六大功能详细设计
+## 二、核心功能与 P0/P1 优化设计
 
-### 1. 用户聊天（单聊 + 离线补拉）
+### 1. 用户聊天、统一增量同步与防骚扰（P0）
 
-- **发送流程**：客户端带 `client_msg_id` 调用 `POST /v1/conversations/{id}/messages`（或经 WebSocket 发送），服务端在 PostgreSQL 事务内用行锁原子递增 `conversations.last_seq` 与 `sync_version`，写入消息并返回。
-- **实时投递与移动端推送**：FastAPI 单进程维护内存连接表 `dict[user_id, set[WebSocket]]`（支持同一用户的桌面端与移动端同时在线，单连接独立发送队列防阻塞）。消息入库后向在线设备推送 `message.new`；对于当前未在线的移动端设备，经腾讯云 TPNS / APNs 下发不含明文正文的唤醒通知。
-- **本地优先与断线补偿**：桌面端与移动端本地 SQLite 均保存各会话的 `local_max_seq` 与 `local_sync_version`。切网重连后调用增量同步接口拉取新增消息与撤回/变更记录，确保离线不丢消息。
-- **可选抗量子加密兼容**：若双方开启应用层实验性 `X25519 + Polar-LAC` 混合加密，消息体载荷携带 `cipher_suite` 与密文信封；桌面端与移动端均通过原生动态库加解密，彻底摆脱浏览器 WASM 限制。
+- **好友关系与黑名单校验**：发起单聊或发送单聊消息前校验 `user_blocks`（拉黑直接拒绝）与 `friendships` 策略（默认仅好友可发消息，支持用户设置是否接收陌生人申请），防止垃圾消息轰炸。
+- **客户端消息状态机**：本地 SQLite 维护 `sending` → `sent`（服务端 ACK 返回 `seq` 与 `id`）→ `failed`（支持手动一键重发，复用同一 `client_msg_id` 保证绝对幂等）。
+- **统一增量同步（消灭重连 N+1 风暴）**：
+  - 每次新消息、撤回、单方跨端删除、群成员变更都会在事务内向受影响成员写入轻量 `sync_events(event_id, ...)`；
+  - 客户端本地只记一个全局 `local_sync_cursor`（最大 `event_id`），切网或从后台恢复时只需调 **1 次** `GET /v1/sync/delta?cursor={local_sync_cursor}&limit=200`，即可一次性同步所有会话的新消息、离线撤回、已读状态和群变更；
+  - 若离线超过 30 天（`cursor` 已被清理），返回 `full_resync_required: true`，客户端仅拉取会话列表摘要，具体历史消息等用户点开会话时按 `before_seq` 懒加载分页。
+- **已读位点防抖合并**：客户端对 `POST /v1/conversations/{id}/read` 做 **1–2 秒防抖合并**，只上报最新最大 `last_read_seq`；服务端仅在 `new_seq > old_seq` 时执行 `UPDATE`，避免活跃大群高频写放大。
+- **WebSocket 短期票据鉴权与防阻塞广播**：
+  - 建连前先经 HTTPS 调用 `POST /v1/ws/ticket` 换取 **30 秒一次性短期票据**，再连 `wss://.../v1/ws?ticket=...`，杜绝长效 JWT 暴露在 URL 与网关日志中；
+  - 服务端为每个在线 `WebSocket` 维护独立有界发送队列与 3–5 秒发送超时，慢设备自动断开重连，绝不拖累其他设备实时接收；对离线移动端经腾讯云 TPNS / APNs 下发不含明文正文的唤醒通知。
 
 ### 2. 删除聊天（单方生效，不影响他人）
 
@@ -100,38 +137,36 @@ erDiagram
 
 | 操作 | 实现方式 | 特点 |
 | :--- | :--- | :--- |
-| **删除单条消息** | 写入 `message_deletions(user_id, message_id)`；拉取消息时过滤，并同步推送 `message.deleted_for_me` 给该用户的其他在线端 | 只隐藏单条，其他设备同步删除本地副本 |
-| **删除 / 清空整个聊天** | 更新 `conversation_members.cleared_before_seq = conversations.last_seq`，同时设置 `hidden_at = now`（从会话列表隐藏；收到新消息时自动重新显示） | `O(1)` 写入，不需要删几万行记录；之后拉取历史强制过滤 `seq > cleared_before_seq` |
+| **删除单条消息** | 写入 `message_deletions(user_id, message_id)`，并向该用户的其他在线端写入 `message.deleted_for_me` 事件 | 只隐藏单条，桌面端与移动端同步删除本地副本 |
+| **删除 / 清空整个聊天** | 更新 `conversation_members.cleared_before_seq = conversations.last_seq`，同时设置 `hidden_at = now`（收到新消息自动重新显示） | `O(1)` 写入，不删除历史行；之后拉取历史强制过滤 `seq > cleared_before_seq` |
 
 > [!TIP]
 > 当一个会话内所有成员的 `cleared_before_seq` 都已越过某条消息（或群已解散），定时清理任务可提前回收该消息对应的聊天附件空间。
 
-### 3. 1 分钟内对话撤回（严格 60 秒）
+### 3. 1 分钟内对话撤回（严格 60 秒 + 引用联动 + 重新编辑）（P1）
 
 - **时间基准**：严格校验 `server_now - message.created_at <= 60 秒`，**绝不信任客户端时间**。
 - **权限**：普通用户只能撤回自己发送的、未撤回的非 `system` 消息（群主/管理员是否允许不限时撤回他人消息可按需开启）。
-- **彻底抹除敏感内容**：
-  1. 服务端事务更新 `recalled_at = now`、`recalled_by = user_id`，**清空 `content` 并将 `attachment_id` 置空**，同时递增 `conversations.sync_version` 并写入撤回事件记录。
-  2. 立即通过 WebSocket 向会话全员广播 `message.recalled`；离线端重连同步时也会收到该撤回事件。
-  3. **多端本地清理**：桌面端与移动端收到 `message.recalled` 后，立即将本地 SQLite 中对应消息原文清空并删除本地缓存的附件文件，UI 统一展示“xxx 撤回了一条消息”；同时向离线移动端发送静默推送撤销通知栏提醒。
-  4. **附件即时失效**：撤回后服务端立即拒绝再为原附件签发下载 URL，并将该聊天附件标记为待清理，在下一个清理周期从对象存储物理删除。
+- **彻底抹除敏感内容与引用回复联动**：
+  1. 服务端事务更新 `recalled_at = now`、`recalled_by = user_id`，**清空 `content` 并将 `attachment_id` 置空**，同时递增 `conversations.sync_version` 并向所有成员写入 `message.recalled` 同步事件。
+  2. **引用回复防泄露**：引用消息仅保存 `reply_to_msg_id`（不在服务端冗余固化原文），拉取或渲染时若发现原消息已撤回，自动展示为“原消息已撤回”；桌面/移动端收到 `message.recalled` 后同步清空本地 SQLite 原文、删除本地缓存附件，并刷新引用该消息的气泡预览。
+  3. **发送者“重新编辑”**：撤回文本消息后，仅在**发送者本人客户端内存**临时保留 2 分钟草稿（不存服务端、不发他人），方便改错字重发。
+  4. **推送与附件即时失效**：对离线移动端下发静默撤回推送撤销通知栏提醒；服务端立即拒绝再为原附件签发下载 URL，并标记进入下一个清理周期从对象存储物理删除。
 
 ### 4. 群组功能
 
 | 功能 | 权限 | 说明 |
 | :--- | :--- | :--- |
 | 创建群组 | 任意用户 | 指定群名与初始成员，自动生成 `system` 建群消息 |
-| 修改群名 / 群头像 / 群公告 | 群主、管理员 | 广播 `conversation.updated` |
+| 修改群名 / 群头像 / 群公告 | 群主、管理员 | 写入 `group.updated` 事件并广播 |
 | 邀请成员入群 | 群主、管理员（可配全员可邀） | 写入成员记录，默认 `cleared_before_seq = joined_seq`（新成员看不到入群前历史，保护隐私） |
 | 移出成员 | 群主（可踢所有人）、管理员（仅可踢普通成员） | 标记 `left_at = now`，**立即从内存房间推送集剔除**，禁止继续收发消息 |
 | 设置 / 取消管理员、转让群主、解散群组 | 仅群主 | 转让后原群主降为普通成员；解散后禁止新消息并推送 `group.dissolved` |
 | 主动退群 | 任意成员（群主需先转让或解散） | 标记 `left_at = now` 并写入 `system` 提示 |
 
-### 5. 图片发送 & 文件发送（省空间 + 省流量 + 防越权）
+### 5. 图片发送 & 文件发送（ThumbHash 占位 + 断点续传 + 零流量转发 + 本地 LRU）（P1）
 
 #### A. 存储分区策略（与 100 GB 桶 & 5 GB 云盘配合）
-
-将**聊天媒体缓存**与**个人 5 GB 云盘**分离，避免群聊刷图瞬间撑爆个人配额和 100 GB 总桶：
 
 ```text
 <bucket-name>/
@@ -143,23 +178,26 @@ erDiagram
 └── backups/postgres/                    # PostgreSQL 定时压缩备份（7–14 天保留）
 ```
 
-- **默认定期清理**：聊天附件在对象存储保留 **7 天或 14 天**（可配置），到期由定时清理任务自动删除；桌面端与移动端本地核心服务已自动缓存收过的文件，到期后本地仍可打开。
-- **一键转存到 5 GB 云盘**：用户点击“保存到我的云盘”时，服务端先校验其 5 GB 配额，通过后走**腾讯云同地域内网 `CopyObject`** 把文件复制到 `users/{user_id}/blobs/{sha256}`（0 流量费、毫秒级完成，不经过客户端重新上传）。
+- **默认定期清理**：聊天附件在对象存储保留 **7 天或 14 天**（可配置），到期由定时清理任务自动删除；桌面端与移动端本地核心已自动缓存收过的文件，到期后本地仍可打开。
+- **一键转存到 5 GB 云盘**：用户点击“保存到我的云盘”时，服务端先校验其 5 GB 配额，通过后走**腾讯云同地域内网 `CopyObject`** 把文件复制到 `users/{user_id}/blobs/{sha256}`（0 流量费、毫秒级完成）。
+- **零流量秒转发**：将聊天里已有的图片/文件转发给其他好友或群组时，客户端传入 `source_attachment_id`（服务端校验当前用户对其拥有合法访问权），后端直接递增引用计数或内网复用对象，**客户端无需重新上传**。
 
-#### B. 图片发送流程（重点省外网下行流量）
+#### B. 图片发送流程（首帧防抖 + 省 90% 外网下行流量）
 
-1. **客户端预处理**：发送前在本地读取图片宽高 `width`/`height`，生成一张压缩预览图 `thumb.webp`（长边 ≤ 1280px，通常 30–100 KB）；仅在用户勾选“原图”时才同时上传原图。
-2. **预签名直传**：调 `POST /v1/chat/attachments/presign` 获取带 `Content-Length` 上限约束的预签名 URL，直传到轻量对象存储（外网上行免费）。
-3. **确认 + 发消息**：调 `POST /v1/chat/attachments/{id}/complete`（服务端内网 `HEAD` 校验真实大小与类型，按需触发腾讯云图片内容安全审核）→ 调 `POST /v1/conversations/{id}/messages` 发送 `msg_type = "image"` 消息。
-4. **接收渲染**：群内成员默认先拉取几十 KB 的 `thumb.webp` 渲染（且客户端按 `attachment_id` 本地缓存，永不重复下载），点“查看原图”时才拉取原图，外网下行流量可节省 90% 以上。
+1. **客户端预处理**：发送前在本地读取图片宽高 `width`/`height`，生成约 **30 字节的 ThumbHash**（随消息体直接内联，列表滑动零跳动、弱网先出色彩轮廓），并生成压缩预览图 `thumb.webp`（长边 ≤ 1280px，30–100 KB）；仅用户勾选“原图”时才上传原图。
+2. **预签名直传与确认**：调 `POST /v1/chat/attachments/presign` 直传轻量对象存储 → 调 `POST /v1/chat/attachments/{id}/complete`（内网 `HEAD` 校验真实大小与类型，按需触发腾讯云图片内容安全审核）→ 发送 `msg_type = "image"` 消息。
+3. **接收渲染**：成员默认先展示内联 ThumbHash → 拉取 `thumb.webp` 并落盘本地缓存（永不重复下载），点“查看原图”才拉原图。
 
-#### C. 文件发送与安全下载
+#### C. 文件发送、分片断点续传与客户端缓存管理
 
-- **大小与类型限制**：建议限制聊天单文件上限（如 **100 MB**，可配置），大文件走 COS 分片预签名直传；超时未完成的上传由每小时清理任务自动 `AbortMultipartUpload`。
-- **防越权 + 防 XSS 下载**：
-  - 绝不向客户端暴露永久公开链接；下载前调用 `GET /v1/chat/attachments/{id}/download-url`。
-  - 服务端校验：① 当前用户是所属会话有效成员；② 对应消息未被撤回且在当前用户的可见范围内；③ 附件未过期。
-  - 签发 **15 分钟短效预签名 URL**，并在签名参数中强制 `response-content-disposition=attachment; filename*=UTF-8''...`。
+- **大文件分片断点续传**：聊天单文件上限建议 **100 MB**（可配置），超过 8 MB 的文件采用 COS 分片预签名上传（每片 4–8 MB）；客户端 SQLite 记录 `upload_id` 与已完成分片 `ETag`，移动端地铁/切网中断后从断点续传；超时未完成的上传由每小时清理任务自动 `AbortMultipartUpload`。
+- **防越权下载**：绝不暴露永久公开 URL；下载前调 `GET /v1/chat/attachments/{id}/download-url`，服务端校验会话成员资格、未撤回、未过期后签发 **15 分钟短效预签名 URL**，强制 `Content-Disposition: attachment`。
+- **客户端本地缓存 LRU 上限**：桌面端默认缓存上限 **5 GB**、移动端默认 **1 GB**（可在设置调整与一键清理），按最近访问时间自动淘汰旧媒体缓存，避免撑满用户手机存储。
+
+### 6. 传输层 Polar-LAC 与可选端到端加密（E2EE）
+
+- **默认传输层保护**：所有聊天 REST 与 WebSocket 流量默认跑在 Caddy TLS 1.3 `X25519MLKEM768` 上；用户开启实验选项后切换至 `openHiTLS + PQCP` 的 **`X25519 + Polar-LAC` TLS 1.3** 通道（对聊天业务接口完全透明）。
+- **可选 E2EE 模式**：用户可为私密单聊或受邀小群单独开启 E2EE（`conversations.e2ee_enabled = true`）；群聊采用 **Sender Keys** 机制（仅在成员变动时非对称轮换分发），媒体文件客户端本地先用随机一次性 `file_key` 加密后再走预签名直传。
 
 ---
 
@@ -168,13 +206,24 @@ erDiagram
 ### REST API（桌面端 / 移动端 / 本地 Core / CLI 统一风格）
 
 ```text
+# 关系链与防骚扰
+POST   /v1/friends/requests                        # 发送好友申请
+POST   /v1/friends/requests/{id}/respond           # 同意或拒绝申请
+GET    /v1/friends                                 # 好友列表
+POST   /v1/blocks/{user_id}                        # 拉黑用户
+DELETE /v1/blocks/{user_id}                        # 取消拉黑
+
+# 统一增量同步与 WebSocket 票据
+GET    /v1/sync/delta?cursor={event_id}&limit=200  # O(1) 拉取全会话新增消息、撤回、删除与群变更
+POST   /v1/ws/ticket                               # 换取 30 秒一次性 WebSocket 连接票据
+
 # 会话与群组
 POST   /v1/conversations/direct                    # 发起/获取与某用户的单聊
 POST   /v1/conversations/groups                    # 创建群组
 GET    /v1/conversations                           # 会话列表（含未读数、最后一条消息）
 PATCH  /v1/conversations/{id}                      # 修改群名/头像/公告
 DELETE /v1/conversations/{id}/history              # 单方清空聊天记录并可选隐藏会话
-POST   /v1/conversations/{id}/read                 # 上报已读位点 last_read_seq
+POST   /v1/conversations/{id}/read                 # 防抖上报已读位点 last_read_seq
 
 # 群成员管理
 POST   /v1/conversations/{id}/members              # 邀请成员
@@ -184,33 +233,34 @@ POST   /v1/conversations/{id}/transfer-owner       # 转让群主
 DELETE /v1/conversations/{id}                      # 解散群组（仅群主）
 
 # 消息、撤回与单条删除
-POST   /v1/conversations/{id}/messages             # 发送文本/图片/文件消息
-GET    /v1/conversations/{id}/messages             # 历史消息与增量补拉 (?after_seq= / ?before_seq=)
-POST   /v1/messages/{id}/recall                    # 1 分钟内撤回消息
+POST   /v1/conversations/{id}/messages             # 发送文本/图片/文件/转发消息
+GET    /v1/conversations/{id}/messages             # 按需分页拉取历史 (?before_seq= / ?after_seq=)
+POST   /v1/messages/{id}/recall                    # 60 秒内撤回消息（联动引用回复）
 DELETE /v1/messages/{id}                           # 仅对我删除该条消息
 
-# 图片与文件附件
-POST   /v1/chat/attachments/presign                # 申请图片/文件直传预签名 URL
+# 图片与文件附件（支持分片断点续传与零流量转发）
+POST   /v1/chat/attachments/presign                # 申请单文件或分片直传预签名 URL
+POST   /v1/chat/attachments/{id}/parts/presign     # 获取分片续传 URL
 POST   /v1/chat/attachments/{id}/complete          # 内网 HEAD 校验并确认附件生效
 GET    /v1/chat/attachments/{id}/download-url      # 鉴权后签发 15 分钟短效下载 URL
 POST   /v1/chat/attachments/{id}/save-to-drive     # 内网 CopyObject 一键转存到个人 5 GB 云盘
 ```
 
-### WebSocket 推送事件（`/v1/ws`）
+### WebSocket 推送事件（`/v1/ws?ticket=...`）
 
 | 事件名 | 触发时机 | 关键载荷 |
 | :--- | :--- | :--- |
-| `message.new` | 新消息入库 | 完整消息对象（含 `seq`、缩略图元信息） |
-| `message.recalled` | 1 分钟内撤回 | `conversation_id`, `message_id`, `seq`, `recalled_by`, `recalled_at` |
-| `message.deleted_for_me` | 用户其他端删除单条消息 | `conversation_id`, `message_id` |
-| `conversation.cleared` | 用户其他端清空会话 | `conversation_id`, `cleared_before_seq` |
-| `conversation.read` | 已读同步 | `conversation_id`, `user_id`, `last_read_seq` |
-| `group.updated` / `group.member_changed` / `group.dissolved` | 群资料或成员变更 | 变更详情与最新 `sync_version` |
+| `message.new` | 新消息入库 | `event_id`、完整消息对象（含 `seq`、ThumbHash、缩略图元信息） |
+| `message.recalled` | 60 秒内撤回 | `event_id`, `conversation_id`, `message_id`, `seq`, `recalled_by`, `recalled_at` |
+| `message.deleted_for_me` | 用户其他端删除单条消息 | `event_id`, `conversation_id`, `message_id` |
+| `conversation.cleared` | 用户其他端清空会话 | `event_id`, `conversation_id`, `cleared_before_seq` |
+| `conversation.read` | 已读同步 | `event_id`, `conversation_id`, `user_id`, `last_read_seq` |
+| `group.updated` / `group.member_changed` / `group.dissolved` | 群资料或成员变更 | `event_id`、变更详情与最新 `sync_version` |
 
 ---
 
 ## 四、对 100 GB 存储预算与定时清理的更新
 
-在原有清理任务上新增两条规则（共享同一个 `APScheduler`）：
-1. **每日 03:05 清理过期聊天附件**：扫描 `chat_attachments` 中 `expires_at < now` 或已撤回/全员已清空的记录，走内网批量删除 `chat-media/` 下对应原文件与缩略图，并将状态置为 `expired`/`purged`。
+在原有清理任务上保持以下规则（共享同一个 `APScheduler`）：
+1. **每日 03:05 清理过期聊天附件与旧同步事件**：扫描 `chat_attachments` 中 `expires_at < now` 或已撤回/无引用的记录，走内网批量删除 `chat-media/` 下对应原文件与缩略图；同步清理超过 30 天的 `sync_events` 记录。
 2. **100 GB 桶容量分配**：用户 5 GB 永久云盘区预留约 **70 GB**、聊天图片/文件滚动缓存区（`chat-media/`）预留约 **15 GB**、安装包分发区（`releases/`）预留约 **5 GB**、服务端临时缓存 `cache/` ≤ **3 GB**、PostgreSQL 备份 ≤ **7 GB**。
