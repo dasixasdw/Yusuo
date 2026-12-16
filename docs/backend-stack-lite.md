@@ -4,11 +4,11 @@
 - **通信客户端**：仅 **桌面端（Windows / macOS）** + **移动端（iOS / Android）**
 - **网页端（`yusuo.online`）**：不承载 Web 通信会话，仅作为**发行版下载页、产品介绍与开发日志静态站**
 - **云端环境**：腾讯云轻量应用服务器（Lighthouse）+ **PostgreSQL**（同机 Docker）+ **100 GB 轻量对象存储** + 腾讯云 TCR 个人版 + 腾讯云移动推送（TPNS / APNs）
-- **核心能力**：聊天 / 单方删除 / 60 秒严格撤回 / 群组 / 好友与拉黑 / 统一增量同步 / 图片与文件断点续传 / 5 GB 用户云盘 / 服务器与存储定期清理 / **双传输层抗量子 TLS 1.3（标准 `X25519MLKEM768` + 客户端可选 `X25519 + Polar-LAC` TLS 网关）** / 可选端到端加密（E2EE）
+- **核心能力**：聊天 / 单方删除 / 60 秒严格撤回 / 群组 / 好友与拉黑 / 统一增量同步 / 图片与文件断点续传 / 5 GB 用户云盘 / 服务器与存储定期清理 / **双传输层抗量子 TLS 1.3（`X25519MLKEM768` + 客户端可选 `X25519 + Polar-LAC`）** / **`ML-DSA-65` 抗量子用户与设备管理** / **用户层本地缓存与端到端 P2P 直连（服务端兜底中转）** / 可选端到端加密（E2EE）
 
 > [!NOTE]
 > 关联设计文档：
-> - 聊天、群组、同步、撤回与媒体传输：[chat-module-design.md](./chat-module-design.md)
+> - 聊天、群组、同步、P2P 直连与媒体传输：[chat-module-design.md](./chat-module-design.md)
 > - 可编程桌面端与跨端本地核心：[client-api-architecture.md](./client-api-architecture.md)
 > - 增长期扩容目标形态：[backend-stack-growth.md](./backend-stack-growth.md)
 
@@ -34,14 +34,14 @@ flowchart LR
     subgraph Clients["通信客户端 (桌面 Win/macOS + 移动 iOS/Android)"]
         ClientStd["默认 TLS 1.3 栈: X25519MLKEM768"]
         ClientPQC["可选 openHiTLS 栈: TLS 1.3 X25519 + Polar-LAC"]
-        LocalCore["共享 Rust 本地核心: SQLite / LRU 文件缓存 / 可选 E2EE"]
+        LocalCore["共享 Rust 本地核心: SQLite / Peer 缓存 / ML-DSA-65 密钥库 / P2P QUIC 直连"]
     end
 
     subgraph LH["腾讯云轻量应用服务器 (2C4G 起步)"]
         Caddy["Caddy :443 (Go 1.24+ TLS 1.3 X25519MLKEM768 + 证书自动续期)"]
         HiTLS["openHiTLS + PQCP 终结网关 :8443 (TLS 1.3 X25519 + Polar-LAC)"]
         Site["静态官网 /var/www/yusuo-site"]
-        App["FastAPI 127.0.0.1:8000: 认证 / 统一同步 / 聊天 / 5GB 配额 / 定时清理 / AI"]
+        App["FastAPI 127.0.0.1:8000: ML-DSA 认证 / 统一同步 / 聊天 / P2P 信令 / 5GB 配额 / 清理 / AI"]
         PG[("PostgreSQL 17 (同机 Docker)")]
         LocalCache["本地临时缓存目录 (定时清理)"]
     end
@@ -65,45 +65,73 @@ flowchart LR
     PG -. "同地域免费内网: pg_dump 定时备份" .-> LHCOS
     App -. "同地域免费内网: HEAD校验 / CopyObject / 清理" .-> LHCOS
     LocalCore -. "预签名 URL 分片直传 / 本地 LRU 缓存" .-> LHCOS
+    LocalCore <-. "LAN / 打洞直连: ML-DSA 互认 + 加密 QUIC (离线自动回退服务端)" .-> LocalCore
 ```
 
 ---
 
 ## 三、双网关抗量子 TLS 1.3 与可选端到端设计
 
-将 **`Polar-LAC` 真正放进客户端 ↔ 服务端 TLS 1.3 传输层**，同时保证标准网关零魔改、业务代码零耦合：
-
 ### 1. 传输层双网关（默认标准 + 可选 Polar-LAC TLS 1.3）
 
 | 通道 | 服务端组件 | 握手密钥交换 | 适用客户端 |
 | :--- | :--- | :--- | :--- |
 | **标准通道（`:443`）** | 宿主机 **Caddy（Go 1.24+）** | TLS 1.3 **`X25519MLKEM768`**（自动回退 `X25519`） | 浏览器访问官网 + 桌面/移动端默认模式 |
-| **实验 Polar-LAC TLS 通道（`:8443`）** | **openHiTLS + PQCP TLS 1.3 终结代理**（`build_pqcp.sh --enable polarlac`） | TLS 1.3 混合 **`X25519 + Polar-LAC`**（在 IANA 私有保留区 `0xFE00–0xFEFF` 定义固定实验 `NamedGroup` 码点） | 桌面端/移动端开启“Polar-LAC TLS 实验模式”时，通过静态链接的 openHiTLS 客户端 TLS 栈连接 |
+| **实验 Polar-LAC TLS 通道（`:8443`）** | **openHiTLS + PQCP TLS 1.3 终结代理**（`build_pqcp.sh --enable polarlac`） | TLS 1.3 混合 **`X25519 + Polar-LAC`**（IANA 私有保留区 `0xFE00–0xFEFF` 实验 `NamedGroup`） | 桌面端/移动端开启“Polar-LAC TLS 实验模式”时，经静态链接 openHiTLS 客户端 TLS 栈连接 |
 
 **关键工程约束**：
-1. **强制混合握手（Hybrid Key Exchange）**：TLS 1.3 `key_share` 始终采用 `X25519 + Polar-LAC` 混合模式，不单独裸跑实验算法，确保安全性严格不弱于经典 `X25519`。
-2. **复用 Caddy 证书，零重复运维**：`openHiTLS` 网关只读挂载 Caddy 自动签发和续期的同一份 Let's Encrypt 证书（域名 90 天证书或 IP `shortlived` 证书），通过文件变更监听自动热加载证书。
-3. **业务层透明与可观测**：`openHiTLS` 终结 TLS 后将 HTTP/WebSocket 透明转发至 `127.0.0.1:8000`，并注入可信内网头 `X-Yusuo-TLS-Group: x25519-polarlac`（Caddy 侧剥离外部伪造该头），方便客户端状态栏显示当前实际协商的 TLS 密码组。
-4. **中间盒拦截自动降级**：若用户所在企业网络屏蔽 `:8443` 或不识别实验 `ClientHello`，客户端自动提示并在用户允许下平滑回退至 `:443` 标准 `X25519MLKEM768` TLS 通道。
+1. **强制混合握手（Hybrid Key Exchange）**：TLS 1.3 `key_share` 始终采用 `X25519 + Polar-LAC` 混合模式，不单独裸跑实验算法。
+2. **复用 Caddy 证书，零重复运维**：`openHiTLS` 网关只读挂载 Caddy 自动签发和续期的同一份 Let's Encrypt 证书，文件变更时热加载。
+3. **业务层透明与可观测**：`openHiTLS` 终结 TLS 后转发至 `127.0.0.1:8000` 并注入可信内网头 `X-Yusuo-TLS-Group: x25519-polarlac`（Caddy 侧剥离外部伪造头）。
+4. **中间盒拦截自动降级**：若网络拦截 `:8443` 或实验握手失败，客户端提示并平滑回退至 `:443` 标准 `X25519MLKEM768` 通道。
 
 ### 2. 端到端加密（E2EE — 独立可选项）
 
 - **默认关闭**：常规聊天与群聊直接运行在抗量子 TLS 1.3 传输层上，完整支持云端合规内容安全审核与多端一致体验。
-- **可选开启（私密会话）**：用户可针对特定单聊或受邀私密小群开启 E2EE；单聊通过 `X25519 + ML-KEM-768`（或 `Polar-LAC`）协商会话密钥，群聊采用 **Sender Keys**（成员退群/被踢时强制轮换）+ 媒体一次性 `file_key` 本地加密直传。
+- **可选开启（私密会话）**：用户可针对特定单聊或受邀私密小群开启 E2EE；群聊采用 **Sender Keys**（成员退群/被踢时强制轮换）+ 媒体一次性 `file_key` 本地加密直传。
 
 ---
 
-## 四、移动端引入后的核心配套能力
+## 四、`ML-DSA-65` 抗量子用户管理与供应链签名（四大落地场景）
+
+基于 `openHiTLS` 原生支持的 NIST FIPS 204 **`ML-DSA-65`**（公钥 1,952 B，签名 3,309 B；叠加 64 B `Ed25519` 构成混合身份签名），落到用户管理与发版的 4 个低频高安全场景，同时**避免将大体积签名塞入高频请求头**：
+
+| 场景 | 实现机制 | 核心价值 |
+| :--- | :--- | :--- |
+| **1. 无密码设备登录与会话刷新** | 每台设备在系统安全存储（DPAPI / Keychain / Secure Enclave / Android Keystore）生成 **`Ed25519 + ML-DSA-65`** 设备密钥对，仅注册公钥至 `user_devices.device_pub_key`。登录或刷新时，服务端下发 32 B 随机 `nonce`，客户端对 `(nonce \|\| timestamp \|\| device_id)` 签名验签通过后签发会话 | 私钥永不离机、抗重放、抗量子伪造设备身份 |
+| **2. 扫码登录与跨设备信任背书** | 移动端扫桌面端二维码授权登录时，手机用自身身份私钥为新桌面端公钥签发 **ML-DSA 设备背书证书**（`device_endorsements`）。对端验证后确认新设备确属本人授权 | 防止服务端被入侵后向账号注入“幽灵设备”，也为 P2P 直连提供可离线验证的信任链 |
+| **3. 高危用户/群管操作二次签名** | 群主转让、解散群组、吊销其他设备、修改账号安全绑定、签发桌面端第三方高危 API Scope 或云端 PAT 时，要求客户端附带对操作摘要的 **`Ed25519 + ML-DSA-65`** 签名并落库审计表 `security_audit_logs` | 高危操作防篡改、不可抵赖、事后可完整验签追溯 |
+| **4. 客户端发布包防篡改签名** | GitHub Releases 发布 Windows / macOS / Android 安装包时，使用项目离线 **`ML-DSA-65/87`** 根密钥对 `SHA256SUMS` 签名；官网发布页展示签名文件，客户端自动更新器强制验签通过后才允许安装 | 防发布供应链篡改与劫持 |
+
+### 会话令牌与账号恢复约束
+- **高频请求不带 ML-DSA**：日常 API 使用服务端签发的 **15 分钟短效 256-bit 不透明随机令牌（或 `HMAC-SHA256` 令牌）**——仅几十字节、绝不触发代理 `431 Header Too Large`，且 256 位对称认证在量子 Grover 算法下仍保有 128-bit 抗量子安全性；过期时由设备在后台用一次 **ML-DSA-65 挑战签名** 静默换新。
+- **账号可恢复（防丢手机丢号）**：用户主账号仍绑定手机号/邮箱用于找回账号与一键吊销丢失设备的公钥（触发吊销事件并广播各端更新本地信任缓存）。
+
+---
+
+## 五、用户层本地缓存与端到端 P2P 直连（无服务器直通 + 自动兜底）
+
+当两名用户通过服务器建立好友关系并产生通信后，客户端本地 SQLite 缓存的**对端 `ML-DSA-65` 公钥、可达端点与对话历史**可支撑两者在不经服务端转发的情况下直接通信：
+
+| 模式 | 触发条件 | 通信路径 | 适用场景 |
+| :--- | :--- | :--- | :--- |
+| **层级 1：局域网零服务器直连** | 双方处于同一 Wi-Fi / 局域网（mDNS 自动发现或缓存局域网 IP） | 客户端 ↔ 客户端直连加密 **QUIC**，**完全不依赖公网服务器在线** | 办公室/家庭内高速传大文件、断外网应急聊天、0 对象存储流量费 |
+| **层级 2：跨公网 P2P 打洞直连** | 双方同时在线且互为好友、均开启 P2P 允许 | 服务端仅做一次性轻量信令交换（STUN 公网 `ip:port`），UDP NAT 打洞成功后走加密 **QUIC** 直传，**数据不经过服务端和对象存储** | 跨网大文件/原图直传、低延迟点对点对话 |
+| **层级 3：服务端透明兜底中转** | 对方离线、对称型 NAT 打洞失败，或任一方开启“隐藏 IP”隐私模式 | 自动无缝回退至 FastAPI + 腾讯云对象存储 + TPNS 离线推送 | 100% 可达性兜底、跨设备云同步 |
+
+> [!WARNING]
+> **隐私与边界约束**：跨公网 P2P 打洞会向对端暴露公网出口 IP，因此**客户端必须提供“隐藏 IP（仅走服务器中转）”开关**，默认仅允许互为好友的设备尝试直连。详细的直连加密握手、HLC 混合逻辑时钟合并与公钥吊销 TTL 见 [chat-module-design.md](./chat-module-design.md)。
+
+---
+
+## 六、移动端配套能力
 
 1. **离线推送（TPNS / APNs）**：接入 **腾讯云移动推送 TPNS**（聚合 iOS APNs + 华为/小米/OPPO/VIVO/荣耀厂商通道）。推送负载**不携带聊天明文正文**，仅下发唤醒提醒；消息撤回时发静默撤回推送撤销通知栏。
-2. **多端设备管理与扫码登录**：`user_devices` 表记录每台设备的 `platform`、`push_token`、`tls_mode`、`pub_key_bundle`、`refresh_token_hash`、`last_seen_at`，支持桌面 + 移动端同时在线、移动端扫码授权桌面端登录、查看并踢出指定设备。
-3. **WebSocket 安全建连与重连**：
-   - 建连前通过 HTTPS `POST /v1/ws/ticket` 换取 **30 秒一次性短期票据**，禁止在 `wss://` URL 中携带长效 JWT（防止落入网关访问日志）；
-   - 25–30 秒心跳保活 + 指数退避重连，恢复后调用用户级 `GET /v1/sync/delta?cursor=...` 一次性增量补齐所有会话变动。
+2. **WebSocket 安全建连与重连**：建连前通过 HTTPS `POST /v1/ws/ticket` 换取 **30 秒一次性短期票据**，禁止在 `wss://` URL 中携带长效令牌；25–30 秒心跳保活 + 指数退避重连，恢复后调用用户级 `GET /v1/sync/delta?cursor=...` 一次性增量补齐所有会话变动。
 
 ---
 
-## 五、腾讯云 100 GB 轻量对象存储、5 GB 配额与定期清理
+## 七、腾讯云 100 GB 轻量对象存储、5 GB 配额与定期清理
 
 ### 1. 存储桶前缀隔离与 100 GB 预算
 
@@ -111,7 +139,7 @@ flowchart LR
 <bucket-name>/
 ├── users/{user_id}/blobs/{sha256}    # 个人 5 GB 永久云盘（私有读，同用户去重秒传） ~70 GB
 ├── chat-media/{yyyy-mm-dd}/{uuid}/   # 聊天图片/文件缓存（定期清理，可内网一键转存云盘） ~15 GB
-├── releases/{version}/               # 客户端安装包（Win/macOS/Android，配合 CDN/流量包） ~5 GB
+├── releases/{version}/               # 客户端安装包 + ML-DSA 签名文件 ~5 GB
 ├── cache/{yyyy-mm-dd}/{uuid}         # 服务端临时缓存（24h 清理） ≤ 3 GB
 └── backups/postgres/                 # PostgreSQL 每日压缩备份（保留 7–14 天） ≤ 7 GB
 ```
@@ -134,21 +162,21 @@ flowchart LR
 
 ---
 
-## 六、并发与性能开发约束
+## 八、并发与性能开发约束
 
-- **异步非阻塞纪律**：FastAPI `async def` 路由中禁止直接调用同步阻塞 IO；数据库使用 `asyncpg`，HTTP 调用使用 `httpx.AsyncClient`，同步 COS SDK 通过 `asyncio.to_thread(...)` 执行。
+- **异步非阻塞纪律**：FastAPI `async def` 路由中禁止直接调用同步阻塞 IO；数据库使用 `asyncpg`，HTTP 调用使用 `httpx.AsyncClient`，同步 COS SDK 或重计算签名校验通过 `asyncio.to_thread(...)` 执行。
 - **WebSocket 广播防慢消费拖垮**：每个在线连接使用独立有界发送队列与 3–5 秒超时断开机制，避免单台弱网设备阻塞全员广播。
-- **时间有序主键**：高频写入表（`messages` 等）采用 **UUIDv7**，减少 PostgreSQL B-Tree 索引页分裂。
+- **时间有序主键**：高频写入表（`messages`、`security_audit_logs` 等）采用 **UUIDv7**，减少 PostgreSQL B-Tree 索引页分裂。
 
 ---
 
-## 七、腾讯云配套栈与合规清单
+## 九、腾讯云配套栈与合规清单
 
 | 模块 | 选型 |
 | :--- | :--- |
 | 服务器与镜像 | 腾讯云轻量应用服务器（2C4G 起步）+ 腾讯云 TCR 个人版（GitHub Actions 一键构建部署） |
 | 双 TLS 网关 | 宿主机 **Caddy（Go 1.24+，`:443` `X25519MLKEM768`）** + **openHiTLS/PQCP 终结网关（`:8443` `X25519 + Polar-LAC`）** |
 | 服务端与数据 | **FastAPI** + **PostgreSQL 17（同机 Docker）** + SQLAlchemy 2.0 + Alembic + `APScheduler` + `cos-python-sdk-v5` |
+| 身份与签名 | **openHiTLS `ML-DSA-65` + `Ed25519`**（设备认证 / 跨端背书 / 高危审计 / 发布包签名）+ 短效 256-bit 抗量子对称令牌 |
 | 移动端推送 | **腾讯云 TPNS**（聚合 APNs + 国内安卓厂商通道） |
-| 认证与安全 | 腾讯云短信 SMS、微信登录、腾讯云内容安全（文本/图片审核）、WebSocket 一次性短期票据 |
 | 合规备案 | 1. 域名 **ICP 备案**；2. 公安联网备案；3. **移动端 APP 备案**（国内上架 iOS/安卓商店必需）；4. 生成式 AI 服务登记（如面向公众开放 AI） |

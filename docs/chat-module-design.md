@@ -17,6 +17,30 @@ erDiagram
     users ||--o{ sync_events : receives
     users ||--o{ friendships : relates
     users ||--o{ user_blocks : blocks
+    users ||--o{ user_devices : owns
+    users ||--o{ security_audit_logs : signs
+
+    user_devices {
+        uuid device_id PK "UUIDv7"
+        uuid user_id
+        text platform "windows / macos / ios / android"
+        bytea ed25519_pub "32B 经典公钥"
+        bytea mldsa65_pub "1952B ML-DSA-65 公钥"
+        bytea endorsement_sig "跨设备 ML-DSA 背书签名"
+        uuid endorsed_by_device_id "背书来源设备"
+        bool allow_p2p "是否允许 P2P 直连"
+        datetime revoked_at "设备吊销时间"
+    }
+
+    security_audit_logs {
+        uuid id PK "UUIDv7"
+        uuid actor_user_id
+        uuid actor_device_id
+        text action "transfer_owner / dissolve_group / revoke_device / issue_pat"
+        jsonb target_digest "被签名操作摘要"
+        bytea signature "Ed25519 + ML-DSA-65 混合签名"
+        datetime created_at
+    }
 
     conversations {
         uuid id PK "UUIDv7"
@@ -50,6 +74,8 @@ erDiagram
         text client_msg_id "发送幂等键"
         uuid sender_id
         text msg_type "text / image / file / system"
+        text delivery_origin "server / p2p_lan / p2p_wan"
+        text hlc_ts "混合逻辑时钟(用于 P2P 与云端消息合并排序)"
         text content "文本或系统事件 JSON(或 E2EE 密文)"
         uuid attachment_id "关联附件"
         uuid reply_to_msg_id "引用回复(不冗余复制原正文)"
@@ -161,7 +187,7 @@ erDiagram
 | 修改群名 / 群头像 / 群公告 | 群主、管理员 | 写入 `group.updated` 事件并广播 |
 | 邀请成员入群 | 群主、管理员（可配全员可邀） | 写入成员记录，默认 `cleared_before_seq = joined_seq`（新成员看不到入群前历史，保护隐私） |
 | 移出成员 | 群主（可踢所有人）、管理员（仅可踢普通成员） | 标记 `left_at = now`，**立即从内存房间推送集剔除**，禁止继续收发消息 |
-| 设置 / 取消管理员、转让群主、解散群组 | 仅群主 | 转让后原群主降为普通成员；解散后禁止新消息并推送 `group.dissolved` |
+| 设置 / 取消管理员、转让群主、解散群组 | 仅群主（**需附 `Ed25519 + ML-DSA-65` 二次签名写入审计表**） | 转让后原群主降为普通成员；解散后禁止新消息并推送 `group.dissolved` |
 | 主动退群 | 任意成员（群主需先转让或解散） | 标记 `left_at = now` 并写入 `system` 提示 |
 
 ### 5. 图片发送 & 文件发送（ThumbHash 占位 + 断点续传 + 零流量转发 + 本地 LRU）（P1）
@@ -194,10 +220,25 @@ erDiagram
 - **防越权下载**：绝不暴露永久公开 URL；下载前调 `GET /v1/chat/attachments/{id}/download-url`，服务端校验会话成员资格、未撤回、未过期后签发 **15 分钟短效预签名 URL**，强制 `Content-Disposition: attachment`。
 - **客户端本地缓存 LRU 上限**：桌面端默认缓存上限 **5 GB**、移动端默认 **1 GB**（可在设置调整与一键清理），按最近访问时间自动淘汰旧媒体缓存，避免撑满用户手机存储。
 
-### 6. 传输层 Polar-LAC 与可选端到端加密（E2EE）
+### 6. 传输层 Polar-LAC、可选 E2EE 与用户层本地缓存 P2P 直连
 
+#### A. 默认传输层与可选 E2EE
 - **默认传输层保护**：所有聊天 REST 与 WebSocket 流量默认跑在 Caddy TLS 1.3 `X25519MLKEM768` 上；用户开启实验选项后切换至 `openHiTLS + PQCP` 的 **`X25519 + Polar-LAC` TLS 1.3** 通道（对聊天业务接口完全透明）。
 - **可选 E2EE 模式**：用户可为私密单聊或受邀小群单独开启 E2EE（`conversations.e2ee_enabled = true`）；群聊采用 **Sender Keys** 机制（仅在成员变动时非对称轮换分发），媒体文件客户端本地先用随机一次性 `file_key` 加密后再走预签名直传。
+
+#### B. 用户层 Peer 缓存与无服务端直连通信（P2P）
+一旦用户 A 与 B 经服务端成为好友并建立会话，双方本地 SQLite 自动维护 **`peer_cache` 表**（缓存对端各设备的 `Ed25519 + ML-DSA-65` 公钥、跨设备背书、最近局域网/STUN 地址以及本地会话历史与 HLC 逻辑时钟）：
+
+1. **本地缓存驱动的直连握手（零服务端依赖）**：
+   - **同局域网直连（优先落地）**：同一 Wi-Fi / 局域网内通过 mDNS 或缓存的局域网 IP 发现对端，**即使公网服务器离线**，双方也能用本地缓存的 `ML-DSA-65` 公钥完成双向身份互认，并用临时 `X25519 + ML-KEM-768`（或实验性 `Polar-LAC`）协商加密 **QUIC** 直连通道，直接收发消息与高速传大文件（0 服务端带宽、0 对象存储流量）。
+   - **跨公网 P2P 打洞直连（后续阶段）**：双方均在线且允许 P2P 时，通过服务端交换一次几百字节的 STUN 候选中继信令（`POST /v1/p2p/signal`），UDP 打洞建立加密 QUIC 直连；打洞失败（如对称 NAT）或对端离线时，**自动无缝回退服务端中转与 TPNS 推送**。
+2. **直连与云端消息的一致性合并**：
+   - 每条消息携带 **UUIDv7** 与 **混合逻辑时钟（`hlc_ts`）**；P2P 直连消息先以 `delivery_origin = 'p2p_lan' / 'p2p_wan'` 写入双方本地 SQLite 即时呈现；
+   - 用户可选择**“直连仅本地留存（不上云）”**或**“联网后异步回填云端同步给自己的其他设备”**。
+3. **直连场景下的撤回、拉黑与 IP 隐私保护**：
+   - **撤回**：无服务端统一时钟时，接收端校验发送者的 `ML-DSA-65` 撤回签名及本地时间窗口（60 秒 + ±5 秒时钟漂移容差），通过后立即抹除本地 SQLite 原文与缓存附件。
+   - **公钥吊销防重放**：`peer_cache` 中的对端设备公钥默认带 **24 小时信任刷新周期**，联网时增量同步设备吊销与拉黑列表，防止被拉黑或丢失设备长期继续直连。
+   - **IP 隐私开关**：客户端明确提供“**隐藏我的 IP（禁用跨公网 P2P，仅允许局域网或强制服务器中转）**”选项，默认仅对好友开放直连。
 
 ---
 
@@ -206,6 +247,16 @@ erDiagram
 ### REST API（桌面端 / 移动端 / 本地 Core / CLI 统一风格）
 
 ```text
+# 抗量子设备认证、跨端背书与会话刷新（ML-DSA-65）
+POST   /v1/auth/challenge                          # 获取 32B 一次性随机 nonce 挑战值
+POST   /v1/auth/device/login                       # 提交 Ed25519 + ML-DSA-65 挑战签名，换取 15min 抗量子对称令牌
+POST   /v1/auth/device/endorse                     # 移动端扫码对新桌面端公钥提交 ML-DSA 背书证书
+GET    /v1/auth/devices                            # 查看在线设备列表与公钥指纹
+DELETE /v1/auth/devices/{device_id}                # 吊销指定设备（需 ML-DSA 二次签名，记入审计日志）
+
+# P2P 直连轻量信令（仅打洞建连阶段使用，可选）
+POST   /v1/p2p/signal                              # 向在线好友转发加密 ICE/STUN 候选地址与直连协商包
+
 # 关系链与防骚扰
 POST   /v1/friends/requests                        # 发送好友申请
 POST   /v1/friends/requests/{id}/respond           # 同意或拒绝申请

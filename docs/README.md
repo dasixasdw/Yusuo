@@ -6,8 +6,8 @@
 
 | 文档 | 状态 | 说明 |
 | :--- | :--- | :--- |
-| [轻量化服务端方案（腾讯云版）](./backend-stack-lite.md) | **当前基线** | 腾讯云轻量服务器 + 同机 PostgreSQL + 客户端 SQLite + 100 GB 轻量对象存储 + 5 GB 云盘 + 定时清理 + 移动端推送 + 双 TLS 1.3 网关（`X25519MLKEM768` + 可选 `openHiTLS/Polar-LAC` TLS）+ 可选 E2EE |
-| [聊天与群组模块设计](./chat-module-design.md) | **当前基线** | 统一会话模型、用户级 `O(1)` 增量同步、UUIDv7、好友/黑名单、WS 一次性票据、60 秒撤回（联动引用+重新编辑）、ThumbHash/分片断点续传/零流量转发、5 GB 云盘分区与一键转存 |
+| [轻量化服务端方案（腾讯云版）](./backend-stack-lite.md) | **当前基线** | 腾讯云轻量服务器 + PostgreSQL + 客户端 SQLite + 100 GB 轻量对象存储 + 5 GB 云盘 + 双 TLS 1.3 网关（`X25519MLKEM768` + 可选 `Polar-LAC` TLS）+ `ML-DSA-65` 用户管理四大场景 + 用户层 Peer 缓存 P2P 直连 |
+| [聊天与群组模块设计](./chat-module-design.md) | **当前基线** | 统一会话模型、用户级 `O(1)` 增量同步、UUIDv7、好友/黑名单、WS 一次性票据、ML-DSA 认证与审计、60 秒撤回、ThumbHash/分片断点续传/零流量转发、局域网/P2P 零服务器直连与服务端兜底 |
 | [跨端本地核心与可编程桌面端架构](./client-api-architecture.md) | **当前基线** | 桌面端（Windows / macOS）与移动端（iOS / Android）共享 Rust 本地核心；桌面端对外提供 `127.0.0.1` 本地 HTTP API、CLI 与内置 MCP Server |
 | [增长期服务端演进方案](./backend-stack-growth.md) | 演进参考 | 用户规模增长后向托管 PostgreSQL（pgvector）、Redis、Taskiq 异步任务与多实例平滑升级的目标形态 |
 

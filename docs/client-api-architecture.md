@@ -1,7 +1,7 @@
 # Yusuo 跨端本地核心与可编程桌面端架构（桌面 + 移动版）
 
 > [!IMPORTANT]
-> 由于已**取消 Web 通信端、新增移动端（iOS / Android）**（Web 仅做静态发布页与开发日志），本架构采用：**桌面端与移动端共享同一套 Rust 本地核心库**（本地 SQLite、统一增量同步、LRU 文件缓存、双 TLS 1.3 传输栈——默认标准 `X25519MLKEM768` 与可选 `openHiTLS/PQCP` **`X25519 + Polar-LAC` TLS 1.3**，以及可选 E2EE），解决 iOS 无法拉起外部 Sidecar 子进程的限制；同时**桌面端继续对外暴露类 Antigravity 的本地 HTTP API、CLI 与内置 MCP Server**。
+> 由于已**取消 Web 通信端、新增移动端（iOS / Android）**（Web 仅做静态发布页与开发日志），本架构采用：**桌面端与移动端共享同一套 Rust 本地核心库**（本地 SQLite、用户层 Peer 缓存、LRU 文件缓存、`Ed25519 + ML-DSA-65` 设备密钥与背书、双 TLS 1.3 传输栈含可选 `X25519 + Polar-LAC`、局域网/P2P 加密 QUIC 直连以及可选 E2EE），解决 iOS 无法拉起外部 Sidecar 子进程的限制；同时**桌面端继续对外暴露类 Antigravity 的本地 HTTP API、CLI 与内置 MCP Server**。
 
 ## 一、设计灵感（本地核心服务模式）
 
@@ -28,14 +28,14 @@ flowchart TB
             API["本地 HTTP API 127.0.0.1:随机端口"]
             MCP["内置 MCP Server"]
             Events["事件流 (SSE)"]
-            Domain["业务逻辑 / 统一增量同步 / 双 TLS 栈 (Polar-LAC TLS 可选) / 可选 E2EE"]
-            Local[("本地 SQLite + LRU 文件缓存 (5 GB 上限)")]
+            Domain["业务逻辑 / 统一增量同步 / ML-DSA 身份 / 双 TLS 栈 / P2P QUIC 直连"]
+            Local[("本地 SQLite (消息 + Peer 缓存) + LRU 缓存 (5 GB)")]
         end
     end
 
     subgraph Mobile["移动端 (iOS / Android)"]
         MUI["移动界面 (Tauri v2 / Flutter)"]
-        MCore["共享 Rust 本地核心 (静态链接): SQLite / LRU 缓存 (1 GB) / 双 TLS 栈 / 可选 E2EE"]
+        MCore["共享 Rust 本地核心 (静态链接): SQLite / Peer 缓存 / ML-DSA / 双 TLS / P2P QUIC"]
     end
 
     subgraph Cloud["云端 (腾讯云轻量服务器)"]
@@ -143,7 +143,7 @@ Invoke-RestMethod -Method Get `
 | 环节 | 方案 A：Tauri v2（Rust + TS UI） | 方案 B：Flutter + Rust Core（`flutter_rust_bridge`） |
 | :--- | :--- | :--- |
 | 跨端覆盖 | Windows / macOS / Android / iOS（一套 TS 前端） | Android / iOS / Windows / macOS（一套 Dart UI，移动端体验更原生） |
-| 共享核心层 | 统一 **Rust Core**（SQLite、统一增量同步、LRU 文件缓存、双 TLS 1.3 传输栈含 openHiTLS/Polar-LAC FFI、可选 E2EE） | 同左，通过 `flutter_rust_bridge` 静态链接进全四端 |
+| 共享核心层 | 统一 **Rust Core**（SQLite、Peer 缓存、统一增量同步、LRU 文件缓存、`ML-DSA-65` 设备身份与发布包验签、双 TLS 1.3 含 Polar-LAC FFI、局域网/P2P QUIC 直连、可选 E2EE） | 同左，通过 `flutter_rust_bridge` 静态链接进全四端 |
 | 桌面端本地 API | 桌面端 Rust Core 内置 `axum` 监听 `127.0.0.1` 随机端口（含 SSE 与 MCP），托盘常驻 | 同左 |
 | 移动端特性 | 静态链接无子进程（合规过审）；支持 `yusuo://` 深度链接、系统分享、扫码登录桌面端 | 同左 |
 | 安装包分发与更新 | Win/macOS/Android 经 `yusuo.online` 同步 GitHub Releases 分发，iOS 经 App Store / TestFlight | 同左 |
@@ -178,5 +178,5 @@ Yusuo/
 | **P0** | 官网静态发布页与 GitHub Tag 自动同步（已完成）；搭起 `apps/server`（FastAPI + PostgreSQL + 认证/设备管理 + 5 GB 云盘 + 聊天/群组/1 分钟撤回 + 定时清理） |
 | **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件） |
 | **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件互通、`yusuo` CLI 与内置 MCP Server |
-| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈，落地传输层 `X25519 + Polar-LAC` TLS 1.3 开关与自动回退；按需开放可选 E2EE 私密会话；桌面端第三方授权弹窗 + 审计日志 |
+| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（`X25519 + Polar-LAC` TLS 1.3 + 自动回退）；落地 `ML-DSA-65` 设备认证/背书/高危审计/发布包签名；落地同局域网零服务端 P2P QUIC 直连与跨公网打洞（失败回退服务端）；按需开放可选 E2EE 私密会话 |
 | **P4** | 云端开放 API（PAT / OAuth / Webhook）、国内 APP 备案与应用商店上架 |
