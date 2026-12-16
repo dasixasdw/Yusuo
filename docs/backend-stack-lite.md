@@ -31,18 +31,19 @@
 ```mermaid
 flowchart LR
     Web["浏览器访问 yusuo.online (发布页 / 开发日志)"]
+    Peer["对端好友设备 (同局域网 / 公网在线)"]
 
     subgraph Clients["通信客户端 (桌面 Win/macOS + 移动 iOS/Android)"]
+        LocalCore["共享 Rust 本地核心: SQLite / Peer 缓存 / ML-DSA-65 / P2P QUIC"]
         ClientStd["默认 TLS 1.3 栈: X25519MLKEM768"]
         ClientPQC["可选 openHiTLS 栈: TLS 1.3 X25519 + Polar-LAC"]
-        LocalCore["共享 Rust 本地核心: SQLite / Peer 缓存 / ML-DSA-65 密钥库 / P2P QUIC 直连"]
     end
 
     subgraph LH["腾讯云轻量应用服务器 (2C4G 起步)"]
-        Caddy["Caddy :443 (Go 1.24+ TLS 1.3 X25519MLKEM768 + 证书自动续期)"]
-        HiTLS["openHiTLS + PQCP 终结网关 :8443 (TLS 1.3 X25519 + Polar-LAC)"]
+        Caddy["Caddy :443 (Go 1.24+ TLS 1.3 X25519MLKEM768)"]
+        HiTLS["openHiTLS + PQCP 终结网关 :8443 (X25519 + Polar-LAC)"]
         Site["静态官网 /var/www/yusuo-site"]
-        App["FastAPI 127.0.0.1:8000: ML-DSA 认证 / 统一同步 / 聊天 / P2P 信令 / 5GB 配额 / 清理 / AI"]
+        App["FastAPI 127.0.0.1:8000 (认证 / 同步 / 聊天 / P2P 信令 / 5GB 配额 / 清理 / AI)"]
         PG[("PostgreSQL 17 (同机 Docker)")]
         LocalCache["本地临时缓存目录 (定时清理)"]
     end
@@ -52,6 +53,8 @@ flowchart LR
     LLM["国产大模型 API + 腾讯云内容安全"]
 
     Web -- "TLS 1.3 X25519MLKEM768" --> Caddy
+    LocalCore --> ClientStd
+    LocalCore --> ClientPQC
     ClientStd -- "TLS 1.3 X25519MLKEM768" --> Caddy
     ClientPQC -- "TLS 1.3 X25519 + Polar-LAC" --> HiTLS
     Caddy --> Site
@@ -61,12 +64,12 @@ flowchart LR
     App --> PG
     App --> LocalCache
     App --> Push
-    Push -. "后台唤醒通知 (不含明文)" .-> Clients
+    Push -. "后台唤醒通知 (不含明文)" .-> LocalCore
     App --> LLM
     PG -. "同地域免费内网: pg_dump 定时备份" .-> LHCOS
     App -. "同地域免费内网: HEAD校验 / CopyObject / 清理" .-> LHCOS
     LocalCore -. "预签名 URL 分片直传 / 本地 LRU 缓存" .-> LHCOS
-    LocalCore <-. "LAN / 打洞直连: ML-DSA 互认 + 加密 QUIC (离线自动回退服务端)" .-> LocalCore
+    LocalCore -. "LAN / 打洞直连 (ML-DSA 互认 + 加密 QUIC)" .-> Peer
 ```
 
 ---

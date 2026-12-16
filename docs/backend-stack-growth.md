@@ -29,6 +29,7 @@ flowchart LR
         WS["WebSocket 实时 / 协同"]
         SSE["SSE (AI 流式输出)"]
         Sync["离线同步 API"]
+        AppCore["业务服务层 (Auth / Chat / Sync / Files / AI)"]
     end
 
     Worker["Taskiq Worker (异步任务)"]
@@ -39,14 +40,18 @@ flowchart LR
 
     Desktop --> Proxy
     Mobile --> Proxy
-    CDN --> Proxy
+    COS --> CDN
     Proxy --> REST
     Proxy --> WS
     Proxy --> SSE
     Proxy --> Sync
-    App --> PG
-    App --> Redis
-    App --> LLM
+    REST --> AppCore
+    WS --> AppCore
+    SSE --> AppCore
+    Sync --> AppCore
+    AppCore --> PG
+    AppCore --> Redis
+    AppCore --> LLM
     Worker --> PG
     Worker --> Redis
     Worker --> LLM

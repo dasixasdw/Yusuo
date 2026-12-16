@@ -18,31 +18,33 @@
 
 ```mermaid
 flowchart TB
-    subgraph Desktop["桌面端 (Windows / macOS)"]
+    subgraph DesktopClients["桌面端入口 (Windows / macOS)"]
         UI["桌面界面 (Tauri v2 / Flutter)"]
         CLI["yusuo CLI"]
         Script["用户脚本 / 自动化 (Python / TS SDK)"]
         Agent["AI Agent (Antigravity / Cursor 等)"]
+    end
 
-        subgraph DCore["桌面本地核心 (Rust 进程内 / 托盘常驻)"]
-            API["本地 HTTP API 127.0.0.1:随机端口"]
-            MCP["内置 MCP Server"]
-            Events["事件流 (SSE)"]
-            Domain["业务逻辑 / 统一增量同步 / ML-DSA 身份 / 双 TLS 栈 / P2P QUIC 直连"]
-            Local[("本地 SQLite (消息 + Peer 缓存) + LRU 缓存 (5 GB)")]
-        end
+    subgraph DesktopCore["桌面本地核心 (Rust 进程内 / 托盘常驻)"]
+        API["本地 HTTP API (127.0.0.1:随机端口)"]
+        MCP["内置 MCP Server"]
+        Events["事件流 (SSE)"]
+        Domain["业务逻辑 / 统一增量同步 / ML-DSA 身份 / 双 TLS 栈 / P2P QUIC"]
+        Local[("本地 SQLite (消息 + Peer 缓存) + LRU 缓存 (5 GB)")]
     end
 
     subgraph Mobile["移动端 (iOS / Android)"]
         MUI["移动界面 (Tauri v2 / Flutter)"]
-        MCore["共享 Rust 本地核心 (静态链接): SQLite / Peer 缓存 / ML-DSA / 双 TLS / P2P QUIC"]
+        MCore["共享 Rust 核心 (静态链接): SQLite / Peer 缓存 / ML-DSA / 双 TLS / P2P QUIC"]
     end
 
     subgraph Cloud["云端 (腾讯云轻量服务器)"]
-        Site["yusuo.online (静态发布页 + 开发日志)"]
         CloudAPI["api.yusuo.online :443 (Caddy X25519MLKEM768) + :8443 (openHiTLS Polar-LAC TLS)"]
         OpenAPI["云端开放 API (PAT / OAuth)"]
+        Site["yusuo.online (静态发布页 + 开发日志)"]
     end
+
+    Browser["浏览器访客"]
 
     UI --> API
     CLI --> API
@@ -50,11 +52,15 @@ flowchart TB
     Agent --> MCP
     API --> Domain
     MCP --> Domain
+    Domain --> Events
+    Events -. "实时推送" .-> UI
     Domain --> Local
-    Domain <--> CloudAPI
+    Domain --> CloudAPI
     MUI --> MCore
-    MCore <--> CloudAPI
+    MCore --> CloudAPI
+    Domain -. "LAN / 打洞直连" .-> MCore
     OpenAPI --> CloudAPI
+    Browser --> Site
 ```
 
 | 端 | 职责与扩展能力 |
