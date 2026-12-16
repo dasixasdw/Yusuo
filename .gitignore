@@ -1,0 +1,30 @@
+# Local temporary verification utilities
+domain-test/
+
+# Python
+__pycache__/
+*.py[cod]
+.venv/
+.pytest_cache/
+.ruff_cache/
+
+# Node / Web
+node_modules/
+dist/
+
+# Rust / Mobile
+target/
+
+# Secrets & local runtime state
+.env
+.env.*
+!.env.example
+*.pem
+*.key
+*.crt
+
+# OS / IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

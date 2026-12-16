@@ -1,0 +1,55 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="语梭 Yusuo App Icon - 通透白底版">
+  <defs>
+    <linearGradient id="tile-white" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#FFFFFF" />
+      <stop offset="100%" stop-color="#F8FAFC" />
+    </linearGradient>
+
+    <linearGradient id="thread-indigo" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="56%" stop-color="#2563EB" />
+      <stop offset="100%" stop-color="#38BDF8" />
+    </linearGradient>
+
+    <linearGradient id="thread-teal" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#0D9488" />
+      <stop offset="54%" stop-color="#06B6D4" />
+      <stop offset="100%" stop-color="#22D3EE" />
+    </linearGradient>
+
+    <linearGradient id="pulse-grad" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#4F46E5" />
+      <stop offset="100%" stop-color="#06B6D4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Crisp white squircle container -->
+  <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#tile-white)" stroke="#E2E8F0" stroke-width="3" />
+
+  <!-- Interlocking Weaving Shuttle + Dialogue Core -->
+  <g transform="translate(256, 256) rotate(-38)">
+    <!-- Lower-right thread (Emerald Teal -> Cyan) -->
+    <path
+      d="M 166,0
+         C 84,114 -84,114 -166,0
+         C -104,26 -12,52 68,0
+         C 108,-26 132,-38 166,0 Z"
+      fill="url(#thread-teal)"
+      fill-opacity="0.92"
+    />
+
+    <!-- Upper-left thread (Indigo -> Azure) -->
+    <path
+      d="M -166,0
+         C -84,-114 84,-114 166,0
+         C 104,-26 12,-52 -68,0
+         C -108,26 -132,38 -166,0 Z"
+      fill="url(#thread-indigo)"
+      fill-opacity="0.92"
+      style="mix-blend-mode: multiply;"
+    />
+
+    <!-- Central dialogue core pill -->
+    <rect x="-24" y="-11" width="48" height="22" rx="11" fill="url(#pulse-grad)" />
+  </g>
+</svg>

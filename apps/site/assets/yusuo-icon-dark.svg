@@ -1,0 +1,49 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 512 512" width="512" height="512" role="img" aria-label="语梭 Yusuo App Icon - 深邃暗黑版">
+  <defs>
+    <linearGradient id="bg-dark" x1="0%" y1="0%" x2="100%" y2="100%">
+      <stop offset="0%" stop-color="#1E293B" />
+      <stop offset="100%" stop-color="#0B1120" />
+    </linearGradient>
+
+    <linearGradient id="dark-ribbon-a" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#6366F1" />
+      <stop offset="55%" stop-color="#38BDF8" />
+      <stop offset="100%" stop-color="#E0F2FE" />
+    </linearGradient>
+
+    <linearGradient id="dark-ribbon-b" x1="0%" y1="100%" x2="100%" y2="0%">
+      <stop offset="0%" stop-color="#14B8A6" />
+      <stop offset="60%" stop-color="#22D3EE" />
+      <stop offset="100%" stop-color="#99F6E4" />
+    </linearGradient>
+  </defs>
+
+  <!-- Dark mode squircle container -->
+  <rect x="24" y="24" width="464" height="464" rx="112" ry="112" fill="url(#bg-dark)" stroke="#334155" stroke-width="4" />
+
+  <!-- Interlocking Weaving Shuttle + Dialogue Core -->
+  <g transform="translate(256, 256) rotate(-38)">
+    <!-- Lower-right thread -->
+    <path
+      d="M 166,0
+         C 84,114 -84,114 -166,0
+         C -104,26 -12,52 68,0
+         C 108,-26 132,-38 166,0 Z"
+      fill="url(#dark-ribbon-b)"
+      fill-opacity="0.88"
+    />
+
+    <!-- Upper-left thread -->
+    <path
+      d="M -166,0
+         C -84,-114 84,-114 166,0
+         C 104,-26 12,-52 -68,0
+         C -108,26 -132,38 -166,0 Z"
+      fill="url(#dark-ribbon-a)"
+      fill-opacity="0.94"
+    />
+
+    <!-- Central dialogue core pill -->
+    <rect x="-24" y="-11" width="48" height="22" rx="11" fill="#F8FAFC" />
+  </g>
+</svg>

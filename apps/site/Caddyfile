@@ -1,0 +1,31 @@
+# 语梭 Yusuo 官网静态托管配置（Caddy v2 + Go 1.24+ 原生支持 TLS 1.3 X25519MLKEM768）
+# 将 apps/site 同步到服务器 /var/www/yusuo-site 后即可使用
+
+yusuo.online {
+	tls {
+		protocols tls1.3
+		curves x25519mlkem768 x25519 secp384r1
+	}
+
+	encode zstd gzip
+	root * /var/www/yusuo-site
+
+	# 版本清单不缓存，确保新 Tag 同步后立即生效
+	@manifest path /data/latest-release.json
+	header @manifest Cache-Control "no-cache, must-revalidate"
+
+	# 静态图标与样式表长期缓存
+	@static path /assets/* /styles/* /js/*
+	header @static Cache-Control "public, max-age=86400"
+
+	header {
+		X-Content-Type-Options "nosniff"
+		Referrer-Policy "strict-origin-when-cross-origin"
+	}
+
+	file_server
+}
+
+www.yusuo.online {
+	redir https://yusuo.online{uri} permanent
+}

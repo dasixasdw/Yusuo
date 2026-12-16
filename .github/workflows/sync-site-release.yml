@@ -1,0 +1,62 @@
+name: Sync Latest Tag to Site
+
+on:
+  push:
+    tags:
+      - "v*"
+  release:
+    types: [published, edited, deleted]
+  schedule:
+    # 每 6 小时自动巡检一次，确保外部发布的 Tag 也能同步
+    - cron: "0 */6 * * *"
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  sync-release:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Fetch latest GitHub Release / Tag metadata
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GITHUB_REPO: ${{ github.repository }}
+          RELEASE_MIRROR_BASE_URL: ${{ vars.RELEASE_MIRROR_BASE_URL }}
+        run: |
+          python3 scripts/sync_github_release.py \
+            --repo "$GITHUB_REPO" \
+            --output apps/site/data/latest-release.json
+
+      - name: Commit updated manifest if changed
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if ! git diff --quiet apps/site/data/latest-release.json; then
+            git add apps/site/data/latest-release.json
+            git commit -m "chore(site): sync latest GitHub release manifest"
+            git push origin HEAD:main
+          else
+            echo "Manifest unchanged."
+          fi
+
+      - name: Deploy static site to Tencent Cloud Lighthouse (optional)
+        if: ${{ vars.ENABLE_SITE_DEPLOY == 'true' }}
+        uses: appleboy/scp-action@v0.1.7
+        with:
+          host: ${{ secrets.SERVER_HOST }}
+          username: ${{ secrets.SERVER_USER }}
+          key: ${{ secrets.SERVER_SSH_KEY }}
+          source: "apps/site/*"
+          strip_components: 2
+          target: "/var/www/yusuo-site"
