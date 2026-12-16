@@ -178,5 +178,5 @@ Yusuo/
 | **P0** | 官网静态发布页与 GitHub Tag 自动同步（已完成）；搭起 `apps/server`（FastAPI + PostgreSQL + 认证/设备管理 + 5 GB 云盘 + 聊天/群组/1 分钟撤回 + 定时清理） |
 | **P1** | 搭起 `crates/yusuo-core`（本地 SQLite + 增量同步 + 本地文件缓存）与桌面端本地 API（`/v1/system/status`、令牌校验、发现文件） |
 | **P2** | 接入移动推送（TPNS / APNs）、桌面与移动端聊天/图片/文件互通、`yusuo` CLI 与内置 MCP Server |
-| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（`X25519 + Polar-LAC` TLS 1.3 + 自动回退）；落地 `ML-DSA-65` 设备认证/背书/高危审计/发布包签名；落地同局域网零服务端 P2P QUIC 直连与跨公网打洞（失败回退服务端）；按需开放可选 E2EE 私密会话 |
+| **P3** | 搭建服务端 `openHiTLS + PQCP`（`:8443`）与客户端 FFI 双 TLS 栈（登录页/软件内切换 `X25519 + Polar-LAC` TLS 1.3 并自动退回登录页重连）；落地 `ML-DSA-65` 设备认证/背书/高危审计/发布包签名与本地 API 能力令牌；落地云盘量子保险箱、安全面板、抗量子联署存证及局域网/P2P QUIC 直连（详见 [pqc-roadmap.md](./pqc-roadmap.md)） |
 | **P4** | 云端开放 API（PAT / OAuth / Webhook）、国内 APP 备案与应用商店上架 |

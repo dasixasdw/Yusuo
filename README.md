@@ -11,6 +11,7 @@
 - [轻量化服务端方案（腾讯云 · 桌面 + 移动端版）](./docs/backend-stack-lite.md) — **当前基线**（PostgreSQL + 100 GB 轻量对象存储 + 5 GB 云盘 + 定期清理 + 移动端推送 + `X25519MLKEM768` / 可选 `Polar-LAC`）
 - [聊天与群组模块设计](./docs/chat-module-design.md) — 单聊、群组、单方删除、60 秒严格撤回、图片与文件传输
 - [跨端本地核心与可编程桌面端架构](./docs/client-api-architecture.md) — 共享 Rust 核心（本地 SQLite）+ 桌面端本地 HTTP API / CLI / 内置 MCP
+- [抗量子特色功能计划与 TLS 切换规范](./docs/pqc-roadmap.md) — 量子保险箱、安全面板/安全纹、联署存证、能力令牌与双入口 TLS 切换状态机
 - [增长期服务端演进方案](./docs/backend-stack-growth.md) — 未来多实例与云托管扩容参考
 
 ## 目录结构

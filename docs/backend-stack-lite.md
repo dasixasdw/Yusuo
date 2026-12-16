@@ -10,6 +10,7 @@
 > 关联设计文档：
 > - 聊天、群组、同步、P2P 直连与媒体传输：[chat-module-design.md](./chat-module-design.md)
 > - 可编程桌面端与跨端本地核心：[client-api-architecture.md](./client-api-architecture.md)
+> - 抗量子特色功能计划与 TLS 切换规范：[pqc-roadmap.md](./pqc-roadmap.md)
 > - 增长期扩容目标形态：[backend-stack-growth.md](./backend-stack-growth.md)
 
 ---
@@ -83,7 +84,7 @@ flowchart LR
 1. **强制混合握手（Hybrid Key Exchange）**：TLS 1.3 `key_share` 始终采用 `X25519 + Polar-LAC` 混合模式，不单独裸跑实验算法。
 2. **复用 Caddy 证书，零重复运维**：`openHiTLS` 网关只读挂载 Caddy 自动签发和续期的同一份 Let's Encrypt 证书，文件变更时热加载。
 3. **业务层透明与可观测**：`openHiTLS` 终结 TLS 后转发至 `127.0.0.1:8000` 并注入可信内网头 `X-Yusuo-TLS-Group: x25519-polarlac`（Caddy 侧剥离外部伪造头）。
-4. **中间盒拦截自动降级**：若网络拦截 `:8443` 或实验握手失败，客户端提示并平滑回退至 `:443` 标准 `X25519MLKEM768` 通道。
+4. **双入口切换与安全回退**：客户端在**登录界面**和**软件内设置**均支持切换标准（`:443`）与实验（`:8443`）TLS 算法；在软件内切换时自动吊销旧会话并安全退回登录页（保留本地 SQLite 缓存，凭本机 `ML-DSA-65` 密钥一键重登），遇网络拦截可在登录页一键回退标准通道，详见 [pqc-roadmap.md](./pqc-roadmap.md)。
 
 ### 2. 端到端加密（E2EE — 独立可选项）
 
