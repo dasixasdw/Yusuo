@@ -75,9 +75,7 @@ async function fetchWithTimeout(url, options = {}, timeoutMs = 6000) {
 
 async function loadStaticManifest() {
   const response = await fetchWithTimeout("./data/latest-release.json", { cache: "no-cache" }, 4000);
-  if (!response.ok) {
-    throw new Error(`Manifest HTTP ${response.status}`);
-  }
+  if (!response.ok) throw new Error(`Manifest HTTP ${response.status}`);
   return response.json();
 }
 
@@ -101,7 +99,7 @@ function writeCachedLiveManifest(repo, manifest) {
       JSON.stringify({ repo, fetchedAt: Date.now(), manifest }),
     );
   } catch {
-    // Ignore storage quota or privacy-mode errors.
+    // Ignore restricted storage environments.
   }
 }
 
@@ -180,7 +178,7 @@ async function fetchLiveFromGitHub(repo) {
       prerelease: false,
       html_url: latest.url,
       tags_url: `${baseHtml}/tags`,
-      body: `已从 GitHub 同步到最新标签 ${latest.name}（commit ${latest.commit_sha}）。发布附带安装包的 GitHub Release 后，各端下载按钮会自动启用。`,
+      body: `已同步最新 Git 标签 ${latest.name}（commit ${latest.commit_sha}）。发布含安装包的 Release 后，各平台下载链接会自动出现。`,
       recent_tags: recentTags,
       platforms: { windows: null, macos: null, android: null, ios: null },
       assets: [],
@@ -199,7 +197,7 @@ async function fetchLiveFromGitHub(repo) {
       prerelease: false,
       html_url: `${baseHtml}/releases`,
       tags_url: `${baseHtml}/tags`,
-      body: "已连通 GitHub 仓库，目前尚未推送首个版本标签。推送 Tag 并发布 Release 后将自动展示下载链接。",
+      body: "已连通 GitHub 仓库，目前尚未推送首个版本标签。发布新 Tag / Release 后会自动出现在这里。",
       recent_tags: [],
       platforms: { windows: null, macos: null, android: null, ios: null },
       assets: [],
@@ -222,7 +220,6 @@ function renderRelease(manifest, statusText, statusState) {
   const visitorPlatform = detectVisitorPlatform();
   const repo = manifest.repository || DEFAULT_REPO;
 
-  const repoLink = document.getElementById("repo-link");
   const tagEl = document.getElementById("release-tag");
   const statusEl = document.getElementById("release-status");
   const dateEl = document.getElementById("release-date");
@@ -233,21 +230,18 @@ function renderRelease(manifest, statusText, statusState) {
   const assetsList = document.getElementById("assets-list");
   const tagsList = document.getElementById("tags-list");
 
-  repoLink.textContent = repo;
-  repoLink.href = manifest.html_url || `https://github.com/${repo}/releases`;
-
-  tagEl.textContent = manifest.tag_name || "待发布首个 Tag";
+  tagEl.textContent = manifest.tag_name || "待发布 Tag";
   statusEl.textContent = statusText;
   statusEl.dataset.state = statusState;
 
   const publishedText = formatDate(manifest.published_at);
   const syncedText = formatDate(manifest.synced_at);
   if (publishedText) {
-    dateEl.textContent = `发布时间：${publishedText}${syncedText ? `（同步于 ${syncedText}）` : ""}`;
+    dateEl.textContent = `发布于 ${publishedText}`;
   } else if (syncedText) {
-    dateEl.textContent = `最近同步：${syncedText}`;
+    dateEl.textContent = `最近同步 ${syncedText}`;
   } else {
-    dateEl.textContent = "等待首个版本同步";
+    dateEl.textContent = `仓库 ${repo}`;
   }
 
   const platforms = manifest.platforms || {};
@@ -258,59 +252,52 @@ function renderRelease(manifest, statusText, statusState) {
     const sizeText = formatBytes(recommendedAsset.size);
     primaryLink.href = recommendedAsset.download_url;
     primaryLink.textContent = `下载 ${label} 安装包${sizeText ? ` (${sizeText})` : ""}`;
-    detectedNote.textContent = `已识别当前系统为 ${label}，文件名 ${recommendedAsset.name}`;
+    detectedNote.textContent = `当前设备 ${label}，文件 ${recommendedAsset.name}`;
   } else if (manifest.has_release && manifest.tag_name) {
     primaryLink.href = manifest.html_url || `https://github.com/${repo}/releases`;
     primaryLink.textContent = `查看 ${manifest.tag_name} 发行页`;
     detectedNote.textContent = visitorPlatform
-      ? `已识别当前系统为 ${PLATFORM_LABELS[visitorPlatform]}，当前标签暂未上传对应安装包`
-      : "当前标签暂未上传对应平台安装包";
+      ? `当前设备 ${PLATFORM_LABELS[visitorPlatform]}，此标签暂未上传对应安装包`
+      : "此标签暂未上传安装包";
   } else {
     primaryLink.href = manifest.tags_url || `https://github.com/${repo}/tags`;
-    primaryLink.textContent = "前往 GitHub 关注首个发行版";
+    primaryLink.textContent = "前往 GitHub 查看版本标签";
     detectedNote.textContent = visitorPlatform
-      ? `已识别当前系统为 ${PLATFORM_LABELS[visitorPlatform]}，等待首个版本标签发布`
-      : "等待首个版本标签发布";
+      ? `当前设备 ${PLATFORM_LABELS[visitorPlatform]}，等待首个 Tag 发布`
+      : "等待首个 Tag 发布";
   }
 
   for (const row of platformList.querySelectorAll("li[data-platform]")) {
     const key = row.dataset.platform;
     row.dataset.current = String(key === visitorPlatform);
-    const detail = row.querySelector(".platform-detail");
-    detail.textContent = "";
+    const action = row.querySelector(".plat-action");
+    action.textContent = "";
 
     const asset = platforms[key];
     if (asset?.download_url) {
       const sizeText = formatBytes(asset.size);
-      detail.append(
-        createExternalLink(
-          `下载${sizeText ? ` (${sizeText})` : ""}`,
-          asset.download_url,
-        ),
-      );
+      action.append(createExternalLink(`下载${sizeText ? ` (${sizeText})` : ""}`, asset.download_url));
     } else if (key === "ios") {
-      detail.textContent = "将经 App Store / TestFlight 分发";
+      action.textContent = "App Store / TestFlight";
     } else {
-      detail.textContent = "待发布";
+      action.textContent = "待发布";
     }
   }
 
-  notesEl.textContent = manifest.body || "该版本未填写更新说明。";
+  notesEl.textContent = manifest.body || "该版本暂无发行说明。";
 
   assetsList.textContent = "";
   const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
   if (assets.length === 0) {
     const li = document.createElement("li");
-    li.textContent = "当前版本暂无安装包附件";
+    li.textContent = "暂无安装包附件";
     assetsList.append(li);
   } else {
     for (const asset of assets) {
       const li = document.createElement("li");
       li.append(createExternalLink(asset.name, asset.download_url));
       const meta = document.createElement("code");
-      const sizeStr = formatBytes(asset.size);
-      const digestStr = asset.digest ? ` / ${asset.digest.slice(0, 19)}…` : "";
-      meta.textContent = `${sizeStr}${digestStr}`;
+      meta.textContent = formatBytes(asset.size);
       li.append(meta);
       assetsList.append(li);
     }
@@ -320,7 +307,7 @@ function renderRelease(manifest, statusText, statusState) {
   const tags = Array.isArray(manifest.recent_tags) ? manifest.recent_tags : [];
   if (tags.length === 0) {
     const li = document.createElement("li");
-    li.textContent = "暂无已推送的 Git 标签";
+    li.textContent = "暂无已推送标签";
     tagsList.append(li);
   } else {
     for (const tag of tags) {
@@ -336,7 +323,7 @@ function renderRelease(manifest, statusText, statusState) {
   }
 }
 
-async function initReleaseWorkbench() {
+async function initReleaseRail() {
   const syncBtn = document.getElementById("sync-btn");
   let fallbackManifest = {
     repository: DEFAULT_REPO,
@@ -352,11 +339,11 @@ async function initReleaseWorkbench() {
 
   try {
     fallbackManifest = await loadStaticManifest();
-    const initialState = fallbackManifest.has_release ? "live" : "idle";
-    const initialLabel = fallbackManifest.has_release ? "已加载站点同步快照" : "等待首个 Tag 发布";
-    renderRelease(fallbackManifest, initialLabel, initialState);
+    const state = fallbackManifest.has_release ? "live" : "idle";
+    const label = fallbackManifest.has_release ? "站点快照" : "等待首个 Tag";
+    renderRelease(fallbackManifest, label, state);
   } catch {
-    renderRelease(fallbackManifest, "正在尝试直连 GitHub", "warn");
+    renderRelease(fallbackManifest, "尝试直连 GitHub", "warn");
   }
 
   const repo = fallbackManifest.repository || DEFAULT_REPO;
@@ -370,13 +357,13 @@ async function initReleaseWorkbench() {
         live = await fetchLiveFromGitHub(repo);
         writeCachedLiveManifest(repo, live);
       }
-      const label = live.has_release ? "已与 GitHub 实时同步" : "已连通 GitHub（暂无 Tag）";
+      const label = live.has_release ? "GitHub 实时同步" : "已连通（暂无 Tag）";
       renderRelease(live, label, "live");
     } catch {
-      renderRelease(fallbackManifest, "GitHub 暂不可达，已展示站点快照", "warn");
+      renderRelease(fallbackManifest, "已回退站点快照", "warn");
     } finally {
       syncBtn.disabled = false;
-      syncBtn.textContent = "同步最新 Tag";
+      syncBtn.textContent = "刷新 Tag";
     }
   }
 
@@ -404,29 +391,37 @@ function setupDialogLightDismissFallback(dialog) {
 }
 
 async function initBlog() {
-  const listEl = document.getElementById("posts-list");
+  const streamEl = document.getElementById("posts-stream");
+  const countEl = document.getElementById("post-count");
+  const filtersEl = document.getElementById("category-filters");
   const dialog = document.getElementById("post-dialog");
   const titleEl = document.getElementById("post-dialog-title");
   const metaEl = document.getElementById("post-dialog-meta");
   const bodyEl = document.getElementById("post-dialog-body");
+  const copyBtn = document.getElementById("copy-post-link");
 
   setupDialogLightDismissFallback(dialog);
 
   let posts = [];
+  let activeCategory = "all";
+  let currentPostId = null;
+
   try {
     const response = await fetchWithTimeout("./data/posts.json", {}, 4000);
     if (!response.ok) throw new Error(`Posts HTTP ${response.status}`);
     posts = await response.json();
   } catch {
-    listEl.textContent = "";
+    streamEl.textContent = "";
     const p = document.createElement("p");
-    p.className = "posts-loading";
-    p.textContent = "工程日志暂时加载失败，请刷新页面重试。";
-    listEl.append(p);
+    p.className = "empty-note";
+    p.textContent = "开发日志暂时加载失败，请刷新页面重试。";
+    streamEl.append(p);
+    countEl.textContent = "加载失败";
     return;
   }
 
-  function openPost(post) {
+  function openPost(post, updateHash = true) {
+    currentPostId = post.id;
     titleEl.textContent = post.title;
     metaEl.textContent = `${post.date} / ${post.category} / 约 ${post.reading_minutes} 分钟阅读`;
     bodyEl.textContent = "";
@@ -443,40 +438,142 @@ async function initBlog() {
       }
     }
 
-    dialog.showModal();
+    copyBtn.textContent = "复制链接";
+    if (updateHash) {
+      window.history.replaceState(null, "", `#post/${encodeURIComponent(post.id)}`);
+    }
+    if (!dialog.open) {
+      dialog.showModal();
+    }
   }
 
-  listEl.textContent = "";
-  for (const post of posts) {
-    const article = document.createElement("article");
-    article.className = "post-row";
+  dialog.addEventListener("close", () => {
+    currentPostId = null;
+    if (window.location.hash.startsWith("#post/")) {
+      window.history.replaceState(null, "", window.location.pathname + window.location.search);
+    }
+  });
 
-    const meta = document.createElement("div");
-    meta.className = "post-meta";
-    const time = document.createElement("time");
-    time.dateTime = post.date;
-    time.textContent = post.date;
-    const cat = document.createElement("span");
-    cat.textContent = post.category;
-    meta.append(time, cat);
+  copyBtn.addEventListener("click", async () => {
+    if (!currentPostId) return;
+    const url = `${window.location.origin}${window.location.pathname}#post/${encodeURIComponent(currentPostId)}`;
+    try {
+      await navigator.clipboard.writeText(url);
+      copyBtn.textContent = "已复制";
+    } catch {
+      copyBtn.textContent = "复制失败";
+    }
+  });
 
-    const content = document.createElement("div");
-    content.className = "post-content";
-    const h3 = document.createElement("h3");
-    h3.textContent = post.title;
-    const summary = document.createElement("p");
-    summary.textContent = post.summary;
-    content.append(h3, summary);
-
-    const button = document.createElement("button");
-    button.type = "button";
-    button.className = "btn btn-secondary";
-    button.textContent = "阅读全文";
-    button.addEventListener("click", () => openPost(post));
-
-    article.append(meta, content, button);
-    listEl.append(article);
+  const categories = ["all", ...new Set(posts.map((post) => post.category).filter(Boolean))];
+  filtersEl.textContent = "";
+  for (const cat of categories) {
+    const btn = document.createElement("button");
+    btn.type = "button";
+    btn.className = "filter-chip";
+    btn.dataset.category = cat;
+    btn.setAttribute("aria-pressed", String(cat === activeCategory));
+    btn.textContent = cat === "all" ? "全部" : cat;
+    btn.addEventListener("click", () => {
+      activeCategory = cat;
+      for (const chip of filtersEl.querySelectorAll(".filter-chip")) {
+        chip.setAttribute("aria-pressed", String(chip.dataset.category === activeCategory));
+      }
+      renderPosts();
+    });
+    filtersEl.append(btn);
   }
+
+  function renderPosts() {
+    const visible =
+      activeCategory === "all"
+        ? posts
+        : posts.filter((post) => post.category === activeCategory);
+
+    countEl.textContent = `共 ${visible.length} 篇`;
+    streamEl.textContent = "";
+
+    if (visible.length === 0) {
+      const p = document.createElement("p");
+      p.className = "empty-note";
+      p.textContent = "该分类下暂无文章。";
+      streamEl.append(p);
+      return;
+    }
+
+    for (const post of visible) {
+      const article = document.createElement("article");
+      article.className = "post-entry";
+
+      const meta = document.createElement("div");
+      meta.className = "post-entry-meta";
+      const time = document.createElement("time");
+      time.dateTime = post.date;
+      time.textContent = post.date;
+      const cat = document.createElement("span");
+      cat.className = "post-category";
+      cat.textContent = post.category;
+      const readTime = document.createElement("span");
+      readTime.textContent = `约 ${post.reading_minutes} 分钟`;
+      meta.append(time, cat, readTime);
+
+      const h3 = document.createElement("h3");
+      const titleBtn = document.createElement("button");
+      titleBtn.type = "button";
+      titleBtn.className = "post-title-btn";
+      titleBtn.textContent = post.title;
+      titleBtn.addEventListener("click", () => openPost(post));
+      h3.append(titleBtn);
+
+      const summary = document.createElement("p");
+      summary.className = "post-summary";
+      summary.textContent = post.summary;
+
+      const firstParagraph = post.sections?.[0]?.paragraphs?.[0];
+      const actions = document.createElement("div");
+      actions.className = "post-entry-actions";
+
+      const readBtn = document.createElement("button");
+      readBtn.type = "button";
+      readBtn.className = "read-more-btn";
+      readBtn.textContent = "阅读全文";
+      readBtn.addEventListener("click", () => openPost(post));
+
+      const permalink = document.createElement("a");
+      permalink.className = "permalink-link";
+      permalink.href = `#post/${encodeURIComponent(post.id)}`;
+      permalink.textContent = "直达链接";
+      permalink.addEventListener("click", (event) => {
+        event.preventDefault();
+        openPost(post);
+      });
+
+      actions.append(readBtn, permalink);
+      article.append(meta, h3, summary);
+
+      if (firstParagraph) {
+        const preview = document.createElement("p");
+        preview.className = "post-preview";
+        preview.textContent = firstParagraph;
+        article.append(preview);
+      }
+
+      article.append(actions);
+      streamEl.append(article);
+    }
+  }
+
+  renderPosts();
+
+  function openFromHash() {
+    if (!window.location.hash.startsWith("#post/")) return;
+    const id = decodeURIComponent(window.location.hash.slice("#post/".length));
+    const found = posts.find((post) => post.id === id);
+    if (found) openPost(found, false);
+  }
+
+  window.addEventListener("hashchange", openFromHash);
+  openFromHash();
 }
 
-void Promise.all([initReleaseWorkbench(), initBlog()]);
+void Promise.all([initReleaseRail(), initBlog()]);
