@@ -49,7 +49,7 @@ flowchart LR
     end
 
     LHCOS[("腾讯云 100 GB 轻量对象存储 (同地域)")]
-    Push["离线推送 (TPNS 聚合华米OV荣 + APNs)"]
+    Push["离线推送 (TPNS 聚合华米OV荣 + APNs → 后台唤醒客户端，不含明文)"]
     LLM["国产大模型 API + 腾讯云内容安全"]
 
     Web -- "TLS 1.3 X25519MLKEM768" --> Caddy
@@ -64,7 +64,6 @@ flowchart LR
     App --> PG
     App --> LocalCache
     App --> Push
-    Push -. "后台唤醒通知 (不含明文)" .-> LocalCore
     App --> LLM
     PG -. "同地域免费内网: pg_dump 定时备份" .-> LHCOS
     App -. "同地域免费内网: HEAD校验 / CopyObject / 清理" .-> LHCOS

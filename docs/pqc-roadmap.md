@@ -25,16 +25,22 @@
 
 ```mermaid
 stateDiagram-v2
-    [*] --> LoggedIn: 已登录 (当前 TLS 栈运行中)
-    LoggedIn --> ConfirmSwitch: 用户在设置中切换 TLS 算法
+    state "已登录 (当前 TLS 栈运行中)" as LoggedIn
+    state "切换确认弹窗" as ConfirmSwitch
+    state "1. 优雅关闭 WS/SSE/HTTP 连接池并吊销旧 15min 令牌" as Draining
+    state "2. 释放旧 TLS 上下文并写入新 tls_profile (保留 SQLite 缓存)" as PersistingMode
+    state "登录界面 (高亮新选中的 TLS 模式)" as LoginScreen
+    state "新 TLS 1.3 握手 + ML-DSA-65 设备密钥鉴权" as Reconnecting
+
+    [*] --> LoggedIn
+    LoggedIn --> ConfirmSwitch: 设置中切换 TLS 算法
     ConfirmSwitch --> LoggedIn: 取消
     ConfirmSwitch --> Draining: 确认切换
-    Draining --> ClearingSession: 1. 优雅关闭 WS/SSE/HTTP 连接池\n2. 旧通道吊销当前 15min 对称令牌(超时忽略)\n3. 释放旧 TLS 上下文
-    ClearingSession --> PersistingMode: 4. 写入新 tls_profile 配置\n5. 保留本地 SQLite 缓存与草稿(不清除用户数据)
-    PersistingMode --> LoginScreen: 6. 自动退出并跳转登录界面\n(高亮显示新选中的 TLS 模式)
-    LoginScreen --> Reconnecting: 用户点击「使用本机 ML-DSA 密钥快速重登」\n或正常登录
-    Reconnecting --> LoggedIn: 新 TLS 1.3 握手成功\n服务端回传 X-Yusuo-TLS-Group 校验通过
-    Reconnecting --> LoginScreen: 握手超时/被防火墙拦截\n提示并允许一键切回标准模式
+    Draining --> PersistingMode: 旧通道清理完成
+    PersistingMode --> LoginScreen: 自动退出到登录页
+    LoginScreen --> Reconnecting: 一键本机密钥重登 / 登录
+    Reconnecting --> LoggedIn: 握手与 X-Yusuo-TLS-Group 校验通过
+    Reconnecting --> LoginScreen: 超时或拦截 (可一键回退标准模式)
 ```
 
 **体验与安全细节**：

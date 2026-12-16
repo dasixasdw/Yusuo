@@ -40,7 +40,9 @@ flowchart LR
 
     Desktop --> Proxy
     Mobile --> Proxy
-    COS --> CDN
+    Desktop -. "下载静态资源 / 媒体" .-> CDN
+    Mobile -. "下载静态资源 / 媒体" .-> CDN
+    CDN -. "回源拉取" .-> COS
     Proxy --> REST
     Proxy --> WS
     Proxy --> SSE

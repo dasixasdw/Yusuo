@@ -26,9 +26,8 @@ flowchart TB
     end
 
     subgraph DesktopCore["桌面本地核心 (Rust 进程内 / 托盘常驻)"]
-        API["本地 HTTP API (127.0.0.1:随机端口)"]
+        API["本地 HTTP API & SSE 事件流 (127.0.0.1:随机端口)"]
         MCP["内置 MCP Server"]
-        Events["事件流 (SSE)"]
         Domain["业务逻辑 / 统一增量同步 / ML-DSA 身份 / 双 TLS 栈 / P2P QUIC"]
         Local[("本地 SQLite (消息 + Peer 缓存) + LRU 缓存 (5 GB)")]
     end
@@ -52,8 +51,6 @@ flowchart TB
     Agent --> MCP
     API --> Domain
     MCP --> Domain
-    Domain --> Events
-    Events -. "实时推送" .-> UI
     Domain --> Local
     Domain --> CloudAPI
     MUI --> MCore
