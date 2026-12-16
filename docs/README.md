@@ -1,19 +1,57 @@
-# 语梭 Yusuo 开发文档索引
+# 语梭 Yusuo 工程设计文档总索引
 
-本目录集中存放 **语梭 Yusuo** 的架构选型、模块设计与演进路线文档。
+本目录按**业务域与系统层次**拆分整理了 **语梭 Yusuo** 的完整开发规范。每份文档均包含：**模块定位与边界、技术栈选型、功能需求清单、核心实现细节（DDL / 状态机 / 接口与事件契约）、安全红线以及测试验收标准**，可直接作为编码与联调的单一权威依据。
 
-## 文档列表
+---
 
-| 文档 | 状态 | 说明 |
-| :--- | :--- | :--- |
-| [轻量化服务端方案（腾讯云版）](./backend-stack-lite.md) | **当前基线** | 腾讯云轻量服务器 + PostgreSQL + 客户端 SQLite + 100 GB 轻量对象存储 + 5 GB 云盘 + 群组 5 GB 远程沙箱 + 唯一云端 OpenAI API 网关 + 默认超级管理员 + 双 TLS 1.3 网关（`X25519MLKEM768` + 可选 `Polar-LAC` TLS）+ `ML-DSA-65` 用户管理 + 用户层 Peer 缓存 P2P 直连 |
-| [群组远程沙箱、唯一云端 AI 与超级管理员设计](./group-sandbox-and-admin.md) | **当前基线** | 任意群主自助开启 5 GB 远程沙箱（含服务器三维容量实时评估反馈）、`/terminal` 流式终端卡片、工作区文件上传、本地终端 PTY / `tmux` 结对 / VS Code & Cursor Remote-SSH `ProxyCommand` 进阶协同、唯一云端 OpenAI 格式 API Key 与超级管理员控制台 |
-| [聊天与群组模块设计](./chat-module-design.md) | **当前基线** | 统一会话模型、用户级 `O(1)` 增量同步、UUIDv7、好友/黑名单、WS 一次性票据、ML-DSA 认证与审计、60 秒撤回、`@提及`/表情回应/FTS5 本地全文搜/个人备忘/Markdown 代码高亮/群置顶与禁言审批/合并转发与收藏/链接预览/Opus 语音/小群已读明细/贴纸、`/terminal` 终端消息、ThumbHash/分片断点续传/零流量转发、局域网/P2P 零服务器直连 |
-| [跨端本地核心与可编程桌面端架构](./client-api-architecture.md) | **当前基线** | 桌面端（Windows / macOS）与移动端（iOS / Android）共享 Rust 本地核心；桌面端对外提供 `127.0.0.1` 本地 HTTP API、`yusuo` CLI（含远程沙箱终端与 SSH 代理）、内置 MCP Server 与超级管理员控制台 |
-| [抗量子特色功能计划与 TLS 切换规范](./pqc-roadmap.md) | **产品计划** | 云盘量子保险箱与免口令分享、密码安全面板与量子安全纹、对话/文件抗量子联署存证、桌面端能力令牌/插件签名，以及登录页与软件内切换 TLS 自动退回登录页状态机 |
-| [增长期服务端演进方案](./backend-stack-growth.md) | 演进参考 | 用户规模增长后向托管 PostgreSQL（pgvector）、Redis、Taskiq 异步任务与多实例平滑升级的目标形态 |
+## 一、分域文档导航（7 大域 · 13 份细化规范）
 
-## 官网与同步脚本
+### 01 · 总体架构与演进
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [01-01 全局系统架构与技术栈总览](./01-architecture/01-system-overview.md) | 2C4G 轻量化总体拓扑、域名与端口矩阵、全栈技术选型表、Monorepo 目录规划与异步并发全局红线 |
+| [01-02 增长期高可用与扩容演进方案](./01-architecture/02-growth-evolution.md) | 扩容触发量化阈值、独立沙箱 Worker（gVisor）、标准 COS/CI、Redis Pub/Sub、托管 PostgreSQL（`pgvector`）与 Taskiq 迁移路径 |
 
-- 静态发布页与开发日志位于 [`apps/site/`](../apps/site/)，自动同步本仓库最新 GitHub Tag / Release。
-- 服务器原子同步脚本见 [`scripts/server_sync_site.sh`](../scripts/server_sync_site.sh)，版本清单抓取脚本见 [`scripts/sync_github_release.py`](../scripts/sync_github_release.py)。
+### 02 · 抗量子传输、身份认证与密码安全
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [02-01 传输层双抗量子 TLS 1.3 网关与算法切换规范](./02-security-and-pqc/01-pqc-tls-and-switching.md) | Caddy `:443`（`X25519MLKEM768`）与 `openHiTLS + PQCP` `:8443`（`X25519 + Polar-LAC`）证书共享、可信头校验、登录页与软件内双入口切换（自动退回登录页并保留 SQLite 缓存）状态机 |
+| [02-02 身份认证、ML-DSA-65 设备管理与审计体系](./02-security-and-pqc/02-identity-auth-and-mldsa.md) | `Ed25519 + ML-DSA-65` 四大场景（无密码挑战登录、移动端扫码跨设备背书、高危操作二次签名审计、发版包签名）、15 分钟 256-bit 抗量子对称令牌、丢失设备吊销与完整 PostgreSQL DDL |
+| [02-03 抗量子特色功能计划（#1/#3/#4/#6）与可选 E2EE](./02-security-and-pqc/03-pqc-features-and-e2ee.md) | 可选端到端加密（Sender Keys 与互斥规则）、云盘量子保险箱与免口令分享（#1）、密码安全面板/安全纹/握手测速（#3）、抗量子联署存证 `.yusuo-proof` 离线验真（#4）、桌面端 `ML-DSA-65` 能力令牌与插件签名（#6） |
+
+### 03 · 即时通信、增量同步与无服务器 P2P
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [03-01 聊天核心、统一增量同步与 14 项现代聊天体验](./03-messaging-and-sync/01-chat-core-and-sync.md) | 统一会话模型（`direct`/`group`/`self`）、ER 图与唯一索引、`O(1)` `sync_events` 增量同步、30s WS 票据、60s 撤回与单方删除、完整 14 项聊天体验（`@提及`/置顶免打扰/表情回应/SQLite FTS5/草稿与在线状态/个人备忘/Markdown 代码高亮/群置顶/合并转发与收藏/邀请审批禁言/SSRF 链接预览/Opus 语音/≤50 人小群已读明细/个人贴纸） |
+| [03-02 用户层 Peer 缓存与三级无服务器 P2P 直连设计](./03-messaging-and-sync/02-p2p-peer-cache.md) | 本地 SQLite `peer_cache`、三级自适应路由（同局域网 mDNS 零服务器 QUIC → 跨公网 STUN 打洞 → 服务端自动兜底）、抗量子互认握手、HLC 合并、IP 隐私开关与 24h 吊销刷新 |
+
+### 04 · 对象存储、5 GB 个人云盘与定时清理
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [04-01 对象存储分区、5 GB 个人云盘、媒体传输与双层定时清理](./04-storage-and-media/01-storage-drive-and-cleanup.md) | 腾讯云 100 GB 轻量对象存储分区与 70%/75%/85%/95% 四级水位防线、5 GB 云盘行锁预占 + 内网 `HEAD` 验真闭环、ThumbHash + 分片断点续传 + 零流量转发转存、`APScheduler` 六层定时清理调度 |
+
+### 05 · 群组 5 GB 远程沙箱、唯一云端 AI 与超级管理员
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [05-01 群组 5 GB 远程办公沙箱与本地终端协同设计](./05-sandbox-ai-and-admin/01-group-remote-sandbox.md) | 任意群主自助开启 + 三维容量实时评估（`preflight`）、5 GB 稀疏 ext4 硬封顶与 15min 空闲休眠、`/terminal` 流式终端卡片、工作区文件上传与路径清洗、本地终端 WebSocket PTY + `tmux` 结对/围观 + OpenSSH `ProxyCommand` 接入 VS Code/Cursor Remote-SSH、公网出网与内网隔离 6 条红线 |
+| [05-02 唯一云端 OpenAI 兼容网关与默认超级管理员设计](./05-sandbox-ai-and-admin/02-ai-gateway-and-super-admin.md) | 全系统唯一 OpenAI 格式配置（`AES-256-GCM` 密文落库、热生效、连通性测试、SSE 与内容安全）、零硬编码密码的默认 `super_admin` 初始化流程及全站用户/群组/沙箱/审计控制台 |
+
+### 06 · 跨端客户端、桌面可编程能力与站点运维
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API](./06-client-and-platform/01-rust-core-and-desktop-api.md) | `crates/yusuo-core` Crate 选型与 SQLite FTS5 Schema、Tauri v2 vs Flutter 选型对比、桌面 `127.0.0.1` HTTP API / SSE / `server.json` 发现 / `yusuo` CLI / 内置 MCP Server / 无界面模式与五层本地安全防线 |
+| [06-02 移动端适配、离线推送与静态官网 / CI/CD 运维规范](./06-client-and-platform/02-mobile-push-and-site-ops.md) | iOS/Android 静态链接、腾讯云 TPNS/APNs 无明文推送、`yusuo://` 深度链接与分享扩展、静态官网 `yusuo.online` 量子粒子与 Tag 自动同步、GitHub Actions + 腾讯云 TCR 个人版部署及国内备案清单 |
+
+### 07 · 分阶段路线图与测试验收
+| 文档 | 核心内容 |
+| :--- | :--- |
+| [07-01 分阶段开发路线图、依赖拓扑与测试验收矩阵](./07-roadmap-and-testing/01-delivery-roadmap-and-qa.md) | P0–P4 模块依赖图与交付清单、单元/并发/沙箱红队/SSRF/抗量子抓包/弱网 P2P 全链路测试矩阵及上线前 Go-Live 核对清单 |
+
+---
+
+## 二、推荐阅读顺序
+
+- **准备开发服务端（P0）**：`01-01` → `02-02` → `03-01` → `04-01` → `05-02` → `07-01`
+- **准备开发客户端与桌面可编程层（P1）**：`06-01` → `03-01` → `02-01` → `06-02`
+- **准备开发远程办公沙箱（P2）**：`05-01` → `04-01` → `06-01`
+- **准备攻克抗量子 TLS / 特色套件与 P2P（P3）**：`02-01` → `02-03` → `03-02`

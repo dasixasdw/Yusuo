@@ -1,0 +1,178 @@
+# 06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API
+
+## 一、定位与核心设计
+
+为了同时满足 **iOS 禁止拉起外部 Sidecar 子进程** 与 **桌面端提供类 Antigravity 可编程能力（本地 HTTP API / CLI / 内置 MCP Server）** 两个目标，Yusuo 采用**跨四端共享 Rust 本地核心（`crates/yusuo-core`）**架构：
+
+- **桌面端（Windows / macOS）**：内嵌共享 Rust Core 并在后台常驻，监听 **`127.0.0.1:<随机端口>`** 对外暴露本地 HTTP API、SSE 事件流与内置 MCP Server；**桌面图形界面本身也是这套本地 API 的客户端**，确保 UI 能做的全部操作都能被脚本和 AI Agent 自动化调用。
+- **移动端（iOS / Android）**：以静态库方式链接完全相同的 `crates/yusuo-core`（无外部子进程、不开放本地监听端口），零重复开发同步、缓存、P2P 与密码学逻辑。
+
+---
+
+## 二、总体交互架构图
+
+```mermaid
+flowchart TB
+    subgraph DesktopClients["桌面端入口 (Windows / macOS)"]
+        UI["桌面界面 (含群聊 / 沙箱面板 / 超级管理员控制台)"]
+        CLI["yusuo CLI (chat / files / sandbox shell & proxy)"]
+        Script["用户自动化脚本 (Python / TS SDK)"]
+        Agent["外部 AI Agent (Antigravity / Cursor 等)"]
+    end
+
+    subgraph DesktopCore["桌面本地核心 (crates/yusuo-core 进程内 / 托盘常驻)"]
+        API["本地 HTTP API & SSE 事件流 (127.0.0.1:随机端口)"]
+        MCP["内置 MCP Server"]
+        Domain["业务引擎 / 增量同步 / FTS5 检索 / ML-DSA / 双 TLS 栈 / P2P QUIC"]
+        Local[("本地 SQLite (消息 + FTS5 + 草稿 + Peer 缓存) + 5 GB LRU")]
+    end
+
+    subgraph Mobile["移动端 (iOS / Android)"]
+        MUI["移动界面 (Tauri v2 / Flutter)"]
+        MCore["共享 Rust 核心 (静态链接): SQLite + FTS5 / Peer 缓存 / ML-DSA / 双 TLS / P2P"]
+    end
+
+    subgraph Cloud["云端 (腾讯云轻量服务器)"]
+        CloudAPI["api.yusuo.online :443 (X25519MLKEM768) + :8443 (Polar-LAC TLS)"]
+        OpenAPI["云端开放 API (PAT / OAuth, P4)"]
+        Site["yusuo.online (静态发布页 + 开发日志)"]
+    end
+
+    Browser["浏览器访客"]
+
+    UI --> API
+    CLI --> API
+    Script --> API
+    Agent --> MCP
+    API --> Domain
+    MCP --> Domain
+    Domain --> Local
+    Domain --> CloudAPI
+    MUI --> MCore
+    MCore --> CloudAPI
+    Domain -. "LAN / 打洞直连" .-> MCore
+    OpenAPI --> CloudAPI
+    Browser --> Site
+```
+
+---
+
+## 三、共享 Rust Core 技术栈与跨端 UI 框架选型
+
+### 1. `crates/yusuo-core` 核心 Crate 选型
+| 职责 | 选型 Crate | 说明 |
+| :--- | :--- | :--- |
+| **异步运行时** | `tokio`（多线程） | 驱动同步、WS、QUIC、本地 `axum` 与上传下载并发 |
+| **本地数据库与搜索** | `rusqlite`（捆绑 SQLite + **`FTS5`** + `WAL`） | 本地消息镜像、草稿、`peer_cache`、全离线中文全文检索 |
+| **标准 TLS / HTTP / WS** | `reqwest`（`rustls` + `aws-lc-rs`）+ `tokio-tungstenite` | 默认走 TLS 1.3 `X25519MLKEM768`，支持流式 SSE 与 WebSocket PTY |
+| **抗量子算法 FFI** | `openhitls-sys`（自建薄 C FFI 绑定） | 调用 `openHiTLS + PQCP` 的 `X25519 + Polar-LAC` TLS、`ML-DSA-65`、`ML-KEM-768`、`SLH-DSA` |
+| **P2P 局域网/公网直连** | `quinn`（QUIC）+ `mdns-sd` | 无服务器局域网高速互通与 STUN 打洞直连 |
+| **桌面本地服务** | `axum` + `tower`（仅桌面编译 feature `desktop-api`） | 提供 `127.0.0.1` HTTP API、SSE 与内置 MCP Server |
+| **系统安全存储** | `keyring`（DPAPI / Keychain）+ iOS/Android 平台桥接 | 保护设备私钥与能力令牌签发私钥 |
+
+### 2. 客户端 UI 框架对比（P1 编码前二选一）
+| 对比项 | 方案 A：**Tauri v2（Rust + TS/React 或 Vue）** | 方案 B：**Flutter + `flutter_rust_bridge`** |
+| :--- | :--- | :--- |
+| **共享核心集成** | 与 `crates/yusuo-core` 原生同进程零胶水成本 | 通过 `flutter_rust_bridge` 自动生成 Dart ↔ Rust 强类型异步绑定 |
+| **桌面端表现** | 安装包极小（~10 MB）、Web 生态丰富（Markdown/代码块/终端卡片开发极快） | 自绘一致、高帧率，但包体略大 |
+| **移动端表现** | 依赖系统 WebView，复杂聊天长列表滚动/语音录制需细致调优 | **iOS / Android 原生级 120Hz 顺滑体验**、系统权限插件极成熟 |
+| **推荐倾向** | 偏桌面重度开发者工具与快速 MVP 首选 | 偏移动端高频日常聊天体验首选 |
+
+---
+
+## 四、桌面本地 API、服务发现、CLI 与内置 MCP Server 细节
+
+### 1. 本地 REST + SSE 端点（与云端 OpenAPI 契约对齐）
+```text
+GET    /v1/system/status                      # 版本、登录态、同步游标、实测 negotiated_tls_group
+GET    /v1/conversations                      # 本地 SQLite 秒返会话列表
+GET    /v1/search?q=...&type=...              # 调用本地 SQLite FTS5 全文搜索
+POST   /v1/conversations/{id}/messages        # 发送消息（自动选择 P2P 直连或云端中转）
+POST   /v1/messages/{id}/recall               # 60 秒内撤回
+POST   /v1/groups/{id}/sandbox/exec           # 执行 /terminal 指令（SSE 流式返回）
+POST   /v1/groups/{id}/sandbox/files/presign  # 上传文件至群 5 GB 工作区
+GET    /v1/files                              # 浏览个人 5 GB 云盘
+POST   /v1/ai/chat                            # SSE 流式对话（经云端唯一 OpenAI 网关）
+GET    /v1/events                             # SSE 事件流（新消息/撤回/终端输出/同步状态）
+```
+
+### 2. 服务发现与无界面模式
+- **子进程环境变量**：由 Core 拉起的内置终端/Hooks 自动注入 `YUSUO_API_ADDRESS`、`YUSUO_API_TOKEN`。
+- **运行时发现文件**（权限设为仅当前用户 `0600` / Windows ACL 仅当前用户可读）：
+  - Windows：`%APPDATA%\Yusuo\runtime\server.json`
+  - macOS：`~/Library/Application Support/Yusuo/runtime/server.json`
+  - 内容：`{"pid": 12345, "host": "127.0.0.1", "port": 54321, "token": "...", "mcp_endpoint": "http://127.0.0.1:54321/mcp"}`
+- **无界面模式**：`yusuo serve --headless` 仅启动 Rust Core 不弹 GUI；`yusuo` CLI / SDK 在检测到 Core 未运行时可自动以 `--headless` 拉起。
+
+### 3. `yusuo` CLI 核心命令集（PowerShell 7 / Bash 友好，`--json` 可管道化）
+```text
+yusuo status --json
+yusuo chat list --json
+yusuo chat send <conversation_id> "构建完成"
+yusuo search "部署脚本" --json
+yusuo files upload ./report.pdf --vault
+yusuo sandbox shell <group_id> [--pair [name] | --watch [name]]
+yusuo sandbox proxy <group_id>                 # OpenSSH ProxyCommand (VS Code / Cursor Remote-SSH)
+yusuo serve --headless
+```
+- **桌面端一键唤起本地终端**：桌面界面点击群组「在本地终端打开」，Windows 默认拉起 `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`（无 Windows Terminal 时回退 `pwsh.exe`），macOS 拉起 Terminal.app / iTerm2。
+
+### 4. 内置 MCP Server 工具清单（面向 Antigravity / Cursor 等 AI Agent）
+Rust Core 直接暴露 MCP 端点（Streamable HTTP / stdio 桥接），在用户弹窗授权对应 Scope 后提供标准化 Tool：
+- `yusuo_list_conversations` / `yusuo_search_messages`（走本地 FTS5）
+- `yusuo_send_message` / `yusuo_recall_message`
+- `yusuo_list_files` / `yusuo_upload_sandbox_file`
+- `yusuo_sandbox_exec`（向指定群组沙箱执行 `/terminal` 命令并取回输出）
+
+### 5. 本地 API 五层安全防线
+1. **仅监听 `127.0.0.1`**，绝不绑定 `0.0.0.0`；
+2. **防 CSRF 与 DNS 重绑定**：强制校验 `X-Yusuo-Token`、强制 `Host` 必须为 `127.0.0.1:<port>` 或 `localhost:<port>`、拒绝带任意非白名单 `Origin` 的浏览器请求且不开放 CORS；
+3. **首次弹窗授权 + 分级最小权限 Scope**：第三方脚本/Agent 首次连接弹窗让用户勾选细粒度权限（如 `chat:read`、`chat:send:conv_xxx`、`sandbox:exec:group_xxx`）；
+4. **P3 抗量子能力令牌（#6）**：由本机 `ML-DSA-65` 私钥签发带精确作用域和过期时间的可离线验签 Capability Token，设置面板一键吊销；
+5. **本地审计日志**：所有通过本地 API / MCP 发起的写操作完整落入本地 SQLite `local_api_audit_logs`。
+
+### 6. 云端开放 API（P4，桌面端离线兜底）
+当用户电脑关机时，云端提供 **PAT（个人访问令牌）** 与 **OAuth 应用** 访问 `https://api.yusuo.online`（签发高危 PAT 必须由已登录设备附带 `Ed25519 + ML-DSA-65` 二次签名入云端审计表）。
+
+---
+
+## 五、本地 SQLite 核心镜像表结构（`crates/yusuo-core`）
+
+```sql
+PRAGMA journal_mode = WAL;
+PRAGMA foreign_keys = ON;
+
+CREATE TABLE app_config (
+    key   TEXT PRIMARY KEY,          -- tls_profile / local_sync_cursor / hide_ip / lru_cap_bytes
+    value TEXT NOT NULL
+);
+
+CREATE TABLE local_messages (
+    id              TEXT PRIMARY KEY, -- UUIDv7
+    conversation_id TEXT NOT NULL,
+    seq             INTEGER,
+    client_msg_id   TEXT NOT NULL,
+    sender_id       TEXT NOT NULL,
+    msg_type        TEXT NOT NULL,
+    delivery_origin TEXT NOT NULL,    -- server / p2p_lan / p2p_wan
+    hlc_ts          TEXT NOT NULL,
+    local_status    TEXT NOT NULL,    -- sending / sent / failed
+    content_plain   TEXT,             -- 解密后明文供本地渲染与 FTS5 检索
+    mentions_json   TEXT,
+    recalled_at     INTEGER,
+    created_at      INTEGER NOT NULL
+);
+
+CREATE VIRTUAL TABLE local_messages_fts USING fts5(
+    content_plain,
+    content='local_messages',
+    content_rowid='rowid',
+    tokenize='trigram'
+);
+
+CREATE TABLE conversation_drafts (
+    conversation_id TEXT PRIMARY KEY,
+    draft_text      TEXT NOT NULL,
+    updated_at      INTEGER NOT NULL
+);
+```

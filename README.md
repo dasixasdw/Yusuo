@@ -6,13 +6,15 @@
 
 ## 开发文档
 
-项目架构与模块设计文档已整理在 [`docs/`](./docs/README.md)：
+项目已按 7 大工程域拆分沉淀了 **13 份细化开发规范**（含技术栈、需求清单、DDL/接口契约、安全红线与验收测试），详见总索引 [`docs/README.md`](./docs/README.md)：
 
-- [轻量化服务端方案（腾讯云 · 桌面 + 移动端版）](./docs/backend-stack-lite.md) — **当前基线**（PostgreSQL + 100 GB 轻量对象存储 + 5 GB 云盘 + 定期清理 + 移动端推送 + `X25519MLKEM768` / 可选 `Polar-LAC`）
-- [聊天与群组模块设计](./docs/chat-module-design.md) — 单聊、群组、单方删除、60 秒严格撤回、图片与文件传输
-- [跨端本地核心与可编程桌面端架构](./docs/client-api-architecture.md) — 共享 Rust 核心（本地 SQLite）+ 桌面端本地 HTTP API / CLI / 内置 MCP
-- [抗量子特色功能计划与 TLS 切换规范](./docs/pqc-roadmap.md) — 量子保险箱、安全面板/安全纹、联署存证、能力令牌与双入口 TLS 切换状态机
-- [增长期服务端演进方案](./docs/backend-stack-growth.md) — 未来多实例与云托管扩容参考
+- **01 · 总体架构与演进**：[全局系统架构与技术栈总览](./docs/01-architecture/01-system-overview.md) · [增长期扩容演进方案](./docs/01-architecture/02-growth-evolution.md)
+- **02 · 抗量子安全体系**：[双抗量子 TLS 1.3 网关与切换规范](./docs/02-security-and-pqc/01-pqc-tls-and-switching.md) · [`ML-DSA-65` 身份认证与审计](./docs/02-security-and-pqc/02-identity-auth-and-mldsa.md) · [抗量子特色套件（#1/#3/#4/#6）与可选 E2EE](./docs/02-security-and-pqc/03-pqc-features-and-e2ee.md)
+- **03 · 即时通信与 P2P**：[聊天核心、统一增量同步与 14 项现代体验](./docs/03-messaging-and-sync/01-chat-core-and-sync.md) · [用户层 Peer 缓存与三级 P2P 直连](./docs/03-messaging-and-sync/02-p2p-peer-cache.md)
+- **04 · 存储与清理**：[100 GB 对象存储、5 GB 个人云盘与双层定时清理](./docs/04-storage-and-media/01-storage-drive-and-cleanup.md)
+- **05 · 沙箱、AI 与超管**：[群组 5 GB 远程办公沙箱与本地终端协同](./docs/05-sandbox-ai-and-admin/01-group-remote-sandbox.md) · [唯一云端 OpenAI 网关与默认超级管理员](./docs/05-sandbox-ai-and-admin/02-ai-gateway-and-super-admin.md)
+- **06 · 跨端与运维**：[共享 Rust 核心与可编程桌面端 API / MCP](./docs/06-client-and-platform/01-rust-core-and-desktop-api.md) · [移动端推送、静态官网与 CI/CD 合规](./docs/06-client-and-platform/02-mobile-push-and-site-ops.md)
+- **07 · 路线与测试**：[P0–P4 交付路线图与测试验收矩阵](./docs/07-roadmap-and-testing/01-delivery-roadmap-and-qa.md)
 
 ## 目录结构
 
