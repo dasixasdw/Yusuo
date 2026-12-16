@@ -2,191 +2,378 @@
 <html lang="zh-CN">
 <head>
   <meta charset="utf-8">
-  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>语梭 Yusuo — 开发日志与客户端下载</title>
+  <title>语梭 Yusuo — 发行版下载、技术日志与项目主页</title>
   <meta
     name="description"
-    content="语梭 Yusuo 开发博客、项目说明与最新版桌面/移动端安装包分发，自动同步 GitHub 最新 Tag。"
+    content="语梭 Yusuo 官方发布页与开发日志：桌面端与移动端本地优先通信、抗量子混合加密，自动同步 GitHub 最新 Tag 安装包。"
   >
   <link rel="icon" type="image/svg+xml" href="./assets/yusuo-icon-indigo.svg">
   <link rel="stylesheet" href="./styles/main.css">
   <script type="module" src="./js/app.js"></script>
 </head>
 <body>
-  <a class="skip-link" href="#main-content">跳至文章列表</a>
+  <a class="skip-link" href="#main-content">跳至正文内容</a>
 
-  <header class="masthead">
-    <div class="container masthead-inner">
-      <div class="masthead-brand">
-        <a class="brand-link" href="#top" aria-label="语梭 Yusuo 博客首页">
-          <img
-            class="brand-icon"
-            src="./assets/yusuo-icon-indigo.svg"
-            alt="语梭 Yusuo 图标"
-            width="40"
-            height="40"
-            fetchpriority="high"
-          >
-          <div>
-            <h1>语梭 Yusuo</h1>
-            <p class="tagline">桌面与移动端本地优先通信软件的开发日志、安装包与项目索引</p>
-          </div>
-        </a>
-      </div>
+  <header class="site-header">
+    <div class="container header-inner">
+      <a class="brand" href="#top" aria-label="语梭 Yusuo 首页">
+        <img
+          class="brand-mark"
+          src="./assets/yusuo-icon-indigo.svg"
+          alt=""
+          width="32"
+          height="32"
+          fetchpriority="high"
+        >
+        <span class="brand-title">语梭 Yusuo</span>
+      </a>
 
-      <nav class="top-links" aria-label="项目快捷链接">
+      <nav class="desktop-nav" aria-label="主导航">
         <ul>
-          <li><a href="#articles">日志</a></li>
-          <li><a href="#downloads">安装包</a></li>
+          <li><a href="#downloads">发行版</a></li>
+          <li><a href="#highlights">特性</a></li>
+          <li><a href="#blog">开发日志</a></li>
+          <li><a href="#links">项目链接</a></li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">GitHub</a>
-          </li>
-          <li>
-            <a href="https://github.com/dasixasdw/Yusuo/releases" target="_blank" rel="noopener noreferrer">Releases</a>
+            <a class="nav-github" href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
+              GitHub
+            </a>
           </li>
         </ul>
       </nav>
+
+      <button
+        class="mobile-menu-btn"
+        type="button"
+        popovertarget="mobile-nav"
+        aria-label="打开导航菜单"
+      >
+        菜单
+      </button>
     </div>
+
+    <nav id="mobile-nav" class="mobile-nav" popover="auto" aria-label="移动端导航">
+      <ul>
+        <li><a href="#downloads">发行版下载</a></li>
+        <li><a href="#highlights">核心特性</a></li>
+        <li><a href="#blog">开发日志</a></li>
+        <li><a href="#links">项目链接</a></li>
+        <li>
+          <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+        </li>
+      </ul>
+    </nav>
   </header>
 
-  <main id="main-content" class="container blog-shell">
-    <section id="articles" class="blog-column" aria-labelledby="articles-heading">
-      <div class="stream-toolbar">
-        <div class="stream-title-wrap">
-          <h2 id="articles-heading">开发日志</h2>
-          <span id="post-count" class="post-count">加载中</span>
+  <main id="main-content">
+    <section id="top" class="hero">
+      <div class="container hero-grid">
+        <div class="hero-copy">
+          <div class="release-pill-row" aria-live="polite">
+            <span id="hero-tag" class="tag-pill">检查版本中</span>
+            <span id="hero-sync-status" class="status-pill" data-state="idle">正在同步 GitHub</span>
+          </div>
+
+          <h1>桌面与移动原生通信，为本地隐私与抗量子演进而建。</h1>
+
+          <p class="hero-lead">
+            语梭是一款面向 Windows、macOS、iOS 与 Android 的本地优先通信客户端。
+            本页提供最新 GitHub 发行版安装包、架构说明与开发日志，不承载网页端会话。
+          </p>
+
+          <div class="hero-actions">
+            <a
+              id="hero-dl-link"
+              class="btn btn-primary"
+              href="#downloads"
+            >
+              获取最新版本
+            </a>
+            <a
+              class="btn btn-secondary"
+              href="https://github.com/dasixasdw/Yusuo"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              查看 GitHub 仓库
+            </a>
+          </div>
+
+          <p id="hero-platform-hint" class="hero-hint">正在识别当前设备并拉取最新 GitHub Tag</p>
+
+          <dl class="hero-specs" aria-label="发行规格">
+            <div>
+              <dt>通信端</dt>
+              <dd>桌面端与移动端原生运行</dd>
+            </div>
+            <div>
+              <dt>抗量子套件</dt>
+              <dd>X25519MLKEM768 / 可选 Polar-LAC</dd>
+            </div>
+            <div>
+              <dt>开源协议</dt>
+              <dd>Apache License 2.0</dd>
+            </div>
+          </dl>
         </div>
 
-        <div id="category-filters" class="category-filters" role="group" aria-label="按分类筛选文章">
-          <button type="button" class="filter-chip" data-category="all" aria-pressed="true">全部</button>
-        </div>
-      </div>
+        <figure class="quantum-stage" aria-labelledby="quantum-caption">
+          <div class="quantum-viewport">
+            <canvas
+              id="quantum-emblem"
+              class="quantum-canvas"
+              role="img"
+              aria-label="由离散量子粒子构成的语梭织梭图标"
+            ></canvas>
+            <noscript>
+              <img
+                class="quantum-fallback"
+                src="./assets/yusuo-icon-indigo.svg"
+                alt="语梭 Yusuo 图标"
+                width="320"
+                height="320"
+              >
+            </noscript>
+          </div>
 
-      <div id="posts-stream" class="posts-stream" aria-live="polite">
-        <p class="empty-note">正在读取文章……</p>
+          <figcaption id="quantum-caption" class="quantum-bar">
+            <div class="quantum-readout">
+              <span id="quantum-meta" class="quantum-metric">离散晶格加载中</span>
+              <span class="quantum-tip">点击或滑动扰动粒子</span>
+            </div>
+            <div class="quantum-controls">
+              <button id="quantum-pulse-btn" class="stage-btn" type="button">脉冲</button>
+              <button id="quantum-mode-btn" class="stage-btn" type="button" aria-pressed="false">离散态</button>
+            </div>
+          </figcaption>
+        </figure>
       </div>
     </section>
 
-    <aside class="rail-column" aria-label="安装包下载与项目链接">
-      <section id="downloads" class="rail-card release-card" aria-labelledby="release-heading">
-        <div class="card-head">
-          <h2 id="release-heading">客户端安装包</h2>
-          <button id="sync-btn" class="btn-mini" type="button">刷新 Tag</button>
-        </div>
-
-        <div class="release-badges" aria-live="polite">
-          <span id="release-tag" class="tag-pill">检查中</span>
-          <span id="release-status" class="status-pill" data-state="idle">读取缓存</span>
-        </div>
-
-        <p id="release-date" class="meta-line">同步来源：dasixasdw/Yusuo</p>
-
-        <div class="download-cta">
-          <a
-            id="primary-dl-link"
-            class="btn-primary"
-            href="https://github.com/dasixasdw/Yusuo/releases"
-            target="_blank"
-            rel="noopener noreferrer"
-          >
-            前往 GitHub Releases
-          </a>
-          <p id="detected-platform-note" class="hint-line">正在识别当前设备</p>
-        </div>
-
-        <ul id="platform-list" class="platform-list" aria-label="各端安装包下载">
-          <li data-platform="windows">
-            <span class="plat-name">Windows</span>
-            <span class="plat-action">待发布</span>
-          </li>
-          <li data-platform="macos">
-            <span class="plat-name">macOS</span>
-            <span class="plat-action">待发布</span>
-          </li>
-          <li data-platform="android">
-            <span class="plat-name">Android</span>
-            <span class="plat-action">待发布</span>
-          </li>
-          <li data-platform="ios">
-            <span class="plat-name">iOS</span>
-            <span class="plat-action">App Store / TestFlight</span>
-          </li>
-        </ul>
-
-        <p id="release-notes" class="release-excerpt">正在获取发行说明。</p>
-
-        <details class="rail-details">
-          <summary>全部附件与最近 Git 标签</summary>
-          <div class="details-inner">
-            <h3>发行版附件</h3>
-            <ul id="assets-list" class="dense-list">
-              <li>暂无附件</li>
-            </ul>
-
-            <h3>最近 Tag</h3>
-            <ul id="tags-list" class="dense-list">
-              <li>暂无已推送标签</li>
-            </ul>
+    <section id="downloads" class="section release-section" aria-labelledby="downloads-heading">
+      <div class="container">
+        <div class="release-header">
+          <div>
+            <h2 id="downloads-heading">客户端安装包</h2>
+            <p id="release-date" class="section-sub">自动同步自 GitHub 仓库 dasixasdw/Yusuo</p>
           </div>
-        </details>
-      </section>
 
-      <section class="rail-card" aria-labelledby="links-heading">
-        <h2 id="links-heading">项目链接</h2>
-        <ul class="project-links">
+          <div class="release-toolbar">
+            <button id="sync-btn" class="btn btn-secondary btn-compact" type="button">同步最新 Tag</button>
+            <a
+              id="release-page-link"
+              class="btn btn-ghost-link btn-compact"
+              href="https://github.com/dasixasdw/Yusuo/releases"
+              target="_blank"
+              rel="noopener noreferrer"
+            >
+              GitHub 发行页
+            </a>
+          </div>
+        </div>
+
+        <div class="platform-container">
+          <ul id="platform-grid" class="platform-grid" aria-label="各平台客户端下载">
+            <li class="platform-card" data-platform="windows">
+              <div class="platform-card-top">
+                <h3>Windows</h3>
+                <span class="current-badge" hidden>当前设备</span>
+              </div>
+              <p class="platform-spec">Windows 10 / 11 (x64)</p>
+              <div class="platform-action-slot">
+                <span class="pending-label">等待首个发行版</span>
+              </div>
+            </li>
+
+            <li class="platform-card" data-platform="macos">
+              <div class="platform-card-top">
+                <h3>macOS</h3>
+                <span class="current-badge" hidden>当前设备</span>
+              </div>
+              <p class="platform-spec">Apple Silicon / Intel</p>
+              <div class="platform-action-slot">
+                <span class="pending-label">等待首个发行版</span>
+              </div>
+            </li>
+
+            <li class="platform-card" data-platform="android">
+              <div class="platform-card-top">
+                <h3>Android</h3>
+                <span class="current-badge" hidden>当前设备</span>
+              </div>
+              <p class="platform-spec">Android 10+ APK 直装</p>
+              <div class="platform-action-slot">
+                <span class="pending-label">等待首个发行版</span>
+              </div>
+            </li>
+
+            <li class="platform-card" data-platform="ios">
+              <div class="platform-card-top">
+                <h3>iOS</h3>
+                <span class="current-badge" hidden>当前设备</span>
+              </div>
+              <p class="platform-spec">App Store / TestFlight</p>
+              <div class="platform-action-slot">
+                <span class="pending-label">即将上架 TestFlight</span>
+              </div>
+            </li>
+          </ul>
+        </div>
+
+        <div class="release-notes-box">
+          <div class="notes-head">
+            <h3 id="release-title">发行说明</h3>
+            <span id="release-source-badge" class="source-note">读取版本清单</span>
+          </div>
+          <p id="release-notes" class="notes-body">正在加载最新发行说明。</p>
+
+          <details class="release-details">
+            <summary>查看全部安装包附件、校验摘要与最近 Git 标签</summary>
+            <div class="details-columns">
+              <div>
+                <h4>发行版附件</h4>
+                <ul id="assets-list" class="meta-list">
+                  <li>当前版本暂无附件</li>
+                </ul>
+              </div>
+              <div>
+                <h4>最近 Git 标签</h4>
+                <ul id="tags-list" class="meta-list">
+                  <li>暂无已推送标签</li>
+                </ul>
+              </div>
+            </div>
+          </details>
+        </div>
+      </div>
+    </section>
+
+    <section id="highlights" class="section" aria-labelledby="highlights-heading">
+      <div class="container spec-layout">
+        <div class="spec-intro">
+          <h2 id="highlights-heading">核心设计特性</h2>
+          <p>
+            不把浏览器当作重型客户端的替代品。语梭将本地存储、缓存与前沿密码算法留在原生设备端，让服务端保持克制与可靠。
+          </p>
+        </div>
+
+        <div class="spec-ledger">
+          <article class="spec-row">
+            <h3>实时聊天、群组与 60 秒严格撤回</h3>
+            <p>
+              单聊与群组共用会话序号增量同步。撤回严格以服务端时钟 60 秒为界，触发后立即清空云端正文与附件授权，并通知桌面与移动端同步抹除本地 SQLite 副本；单方删除消息或清空会话仅影响本人视图。
+            </p>
+          </article>
+
+          <article class="spec-row">
+            <h3>图片预览优化与 5 GB 个人云盘</h3>
+            <p>
+              客户端发送图片前自动生成轻量化 WebP 预览图，降低移动网络与服务器下行开销。文件直传前由服务端 PostgreSQL 事务预占 5 GB 配额并在上传后内网核验真实大小；聊天临时媒体定期自动清理，重要文件可一键内网转存到永久云盘。
+            </p>
+          </article>
+
+          <article class="spec-row">
+            <h3>桌面端本地 API、CLI 与内置 MCP</h3>
+            <p>
+              桌面客户端采用核心与界面分离设计，仅在本机回环地址开放受令牌保护的 HTTP API。图形界面、命令行脚本以及经授权的 AI 助手均通过同一套接口操作本地数据。
+            </p>
+          </article>
+
+          <article class="spec-row">
+            <h3>分层抗量子混合加密</h3>
+            <p>
+              网关层通过 TLS 1.3 原生协商 X25519MLKEM768；桌面与移动端另提供可选实验开关，在应用层启用基于 openHiTLS PQCP 的 X25519 + Polar-LAC 混合密钥交换，确保实验探索与经典安全性兼得。
+            </p>
+          </article>
+        </div>
+      </div>
+    </section>
+
+    <section id="blog" class="section section-tinted" aria-labelledby="blog-heading">
+      <div class="container">
+        <div class="blog-header">
+          <div>
+            <h2 id="blog-heading">开发日志</h2>
+            <p id="post-count" class="section-sub">正在加载日志……</p>
+          </div>
+
+          <div id="category-filters" class="category-filters" role="group" aria-label="按分类筛选开发日志">
+            <button type="button" class="filter-chip" data-category="all" aria-pressed="true">全部</button>
+          </div>
+        </div>
+
+        <div id="posts-stream" class="posts-stream" aria-live="polite">
+          <p class="empty-note">正在读取文章……</p>
+        </div>
+      </div>
+    </section>
+
+    <section id="links" class="section" aria-labelledby="links-heading">
+      <div class="container links-layout">
+        <div class="links-intro">
+          <h2 id="links-heading">项目链接与同步说明</h2>
+          <p>
+            仓库代码、发布记录与问题追踪均托管在 GitHub，遵循 Apache License 2.0 开放协议。
+          </p>
+        </div>
+
+        <ul class="project-links-grid">
           <li>
             <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
-              <span>源代码仓库</span>
-              <code>dasixasdw/Yusuo</code>
+              <span class="link-title">源代码仓库</span>
+              <span class="link-meta"><code>dasixasdw/Yusuo</code></span>
             </a>
           </li>
           <li>
             <a href="https://github.com/dasixasdw/Yusuo/releases" target="_blank" rel="noopener noreferrer">
-              <span>历史发行版</span>
-              <span>Releases</span>
+              <span class="link-title">历史发行版</span>
+              <span class="link-meta">GitHub Releases</span>
             </a>
           </li>
           <li>
             <a href="https://github.com/dasixasdw/Yusuo/tags" target="_blank" rel="noopener noreferrer">
-              <span>版本标签列表</span>
-              <span>Tags</span>
+              <span class="link-title">版本标签索引</span>
+              <span class="link-meta">Git Tags</span>
             </a>
           </li>
           <li>
             <a href="https://github.com/dasixasdw/Yusuo/issues" target="_blank" rel="noopener noreferrer">
-              <span>问题反馈与建议</span>
-              <span>Issues</span>
+              <span class="link-title">问题反馈与建议</span>
+              <span class="link-meta">GitHub Issues</span>
             </a>
           </li>
           <li>
             <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
-              <span>开源许可证</span>
-              <span>Apache-2.0</span>
+              <span class="link-title">开源许可证</span>
+              <span class="link-meta">Apache License 2.0</span>
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/README.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">项目自述文档</span>
+              <span class="link-meta">README.md</span>
             </a>
           </li>
         </ul>
-      </section>
-
-      <section class="rail-card about-card" aria-labelledby="about-heading">
-        <h2 id="about-heading">关于语梭</h2>
-        <p>
-          语梭仅通过桌面端与移动端提供原生通信（聊天、群组、60 秒撤回、图片与文件传输、5 GB 个人云盘），传输层采用 TLS 1.3 X25519MLKEM768，并支持客户端可选的实验性 Polar-LAC 混合加密。
-        </p>
-        <p class="about-note">本站点为静态博客与分发页，不承载登录会话。</p>
-      </section>
-    </aside>
+      </div>
+    </section>
   </main>
 
   <footer class="site-footer">
     <div class="container footer-inner">
-      <div class="footer-left">
-        <img src="./assets/yusuo-icon-indigo.svg" alt="" width="20" height="20" loading="lazy">
+      <div class="footer-brand">
+        <img src="./assets/yusuo-icon-indigo.svg" alt="" width="22" height="22" loading="lazy">
         <span>语梭 Yusuo</span>
       </div>
-      <div class="footer-right">
-        <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache License 2.0</a>
-        <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">GitHub</a>
+      <div class="footer-meta">
+        <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
+          Apache-2.0
+        </a>
+        <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
+          GitHub
+        </a>
         <span>备案办理中</span>
       </div>
     </div>
@@ -199,7 +386,7 @@
           <p id="post-dialog-meta" class="dialog-meta"></p>
           <h2 id="post-dialog-title"></h2>
         </div>
-        <div class="dialog-header-actions">
+        <div class="dialog-actions">
           <button id="copy-post-link" class="btn-mini" type="button">复制链接</button>
           <form method="dialog">
             <button class="btn-mini" type="submit" aria-label="关闭文章">关闭</button>
@@ -209,7 +396,7 @@
       <div id="post-dialog-body" class="dialog-body"></div>
       <footer class="dialog-footer">
         <form method="dialog">
-          <button class="btn-secondary" type="submit">返回日志列表</button>
+          <button class="btn btn-secondary btn-compact" type="submit">关闭阅读</button>
         </form>
       </footer>
     </article>

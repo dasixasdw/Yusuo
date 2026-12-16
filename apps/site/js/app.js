@@ -1,3 +1,5 @@
+import { initQuantumEmblem } from "./quantum-emblem.js";
+
 const DEFAULT_REPO = "dasixasdw/Yusuo";
 const CACHE_KEY = "yusuo_github_release_cache_v1";
 const CACHE_TTL_MS = 10 * 60 * 1000;
@@ -99,7 +101,7 @@ function writeCachedLiveManifest(repo, manifest) {
       JSON.stringify({ repo, fetchedAt: Date.now(), manifest }),
     );
   } catch {
-    // Ignore restricted storage environments.
+    // Ignore storage limitations.
   }
 }
 
@@ -178,7 +180,7 @@ async function fetchLiveFromGitHub(repo) {
       prerelease: false,
       html_url: latest.url,
       tags_url: `${baseHtml}/tags`,
-      body: `已同步最新 Git 标签 ${latest.name}（commit ${latest.commit_sha}）。发布含安装包的 Release 后，各平台下载链接会自动出现。`,
+      body: `已从 GitHub 同步最新标签 ${latest.name}（commit ${latest.commit_sha}）。发布附带安装包的 Release 后，各平台下载按钮将自动启用。`,
       recent_tags: recentTags,
       platforms: { windows: null, macos: null, android: null, ios: null },
       assets: [],
@@ -197,7 +199,7 @@ async function fetchLiveFromGitHub(repo) {
       prerelease: false,
       html_url: `${baseHtml}/releases`,
       tags_url: `${baseHtml}/tags`,
-      body: "已连通 GitHub 仓库，目前尚未推送首个版本标签。发布新 Tag / Release 后会自动出现在这里。",
+      body: "已连通 GitHub 仓库，目前尚未推送首个版本标签。推送 Tag 并发布 Release 后，各端安装包会自动同步显示在这里。",
       recent_tags: [],
       platforms: { windows: null, macos: null, android: null, ios: null },
       assets: [],
@@ -207,12 +209,13 @@ async function fetchLiveFromGitHub(repo) {
   throw new Error(`GitHub API HTTP ${relRes.status}/${tagsRes.status}`);
 }
 
-function createExternalLink(text, href) {
+function createExternalLink(text, href, className = "") {
   const anchor = document.createElement("a");
   anchor.textContent = text;
   anchor.href = href;
   anchor.target = "_blank";
   anchor.rel = "noopener noreferrer";
+  if (className) anchor.className = className;
   return anchor;
 }
 
@@ -220,29 +223,39 @@ function renderRelease(manifest, statusText, statusState) {
   const visitorPlatform = detectVisitorPlatform();
   const repo = manifest.repository || DEFAULT_REPO;
 
-  const tagEl = document.getElementById("release-tag");
-  const statusEl = document.getElementById("release-status");
-  const dateEl = document.getElementById("release-date");
-  const primaryLink = document.getElementById("primary-dl-link");
-  const detectedNote = document.getElementById("detected-platform-note");
-  const notesEl = document.getElementById("release-notes");
-  const platformList = document.getElementById("platform-list");
+  const heroTag = document.getElementById("hero-tag");
+  const heroStatus = document.getElementById("hero-sync-status");
+  const heroDlLink = document.getElementById("hero-dl-link");
+  const heroHint = document.getElementById("hero-platform-hint");
+
+  const releaseDate = document.getElementById("release-date");
+  const releasePageLink = document.getElementById("release-page-link");
+  const releaseTitle = document.getElementById("release-title");
+  const releaseSourceBadge = document.getElementById("release-source-badge");
+  const releaseNotes = document.getElementById("release-notes");
+  const platformGrid = document.getElementById("platform-grid");
   const assetsList = document.getElementById("assets-list");
   const tagsList = document.getElementById("tags-list");
 
-  tagEl.textContent = manifest.tag_name || "待发布 Tag";
-  statusEl.textContent = statusText;
-  statusEl.dataset.state = statusState;
+  heroTag.textContent = manifest.tag_name || "预备发布";
+  heroStatus.textContent = statusText;
+  heroStatus.dataset.state = statusState;
+  releaseSourceBadge.textContent = statusText;
 
   const publishedText = formatDate(manifest.published_at);
   const syncedText = formatDate(manifest.synced_at);
   if (publishedText) {
-    dateEl.textContent = `发布于 ${publishedText}`;
+    releaseDate.textContent = `发布时间 ${publishedText}（同步自 ${repo}）`;
   } else if (syncedText) {
-    dateEl.textContent = `最近同步 ${syncedText}`;
+    releaseDate.textContent = `最近同步 ${syncedText}（仓库 ${repo}）`;
   } else {
-    dateEl.textContent = `仓库 ${repo}`;
+    releaseDate.textContent = `同步来源 ${repo}`;
   }
+
+  releasePageLink.href = manifest.html_url || `https://github.com/${repo}/releases`;
+  releaseTitle.textContent = manifest.tag_name
+    ? `${manifest.release_name || manifest.tag_name} 发行说明`
+    : "发行说明";
 
   const platforms = manifest.platforms || {};
   const recommendedAsset = visitorPlatform ? platforms[visitorPlatform] : null;
@@ -250,54 +263,73 @@ function renderRelease(manifest, statusText, statusState) {
   if (recommendedAsset?.download_url) {
     const label = PLATFORM_LABELS[visitorPlatform];
     const sizeText = formatBytes(recommendedAsset.size);
-    primaryLink.href = recommendedAsset.download_url;
-    primaryLink.textContent = `下载 ${label} 安装包${sizeText ? ` (${sizeText})` : ""}`;
-    detectedNote.textContent = `当前设备 ${label}，文件 ${recommendedAsset.name}`;
+    heroDlLink.href = recommendedAsset.download_url;
+    heroDlLink.target = "_blank";
+    heroDlLink.rel = "noopener noreferrer";
+    heroDlLink.textContent = `下载 ${label} 安装包${sizeText ? ` (${sizeText})` : ""}`;
+    heroHint.textContent = `已识别当前设备为 ${label}，版本 ${manifest.tag_name}，文件 ${recommendedAsset.name}`;
   } else if (manifest.has_release && manifest.tag_name) {
-    primaryLink.href = manifest.html_url || `https://github.com/${repo}/releases`;
-    primaryLink.textContent = `查看 ${manifest.tag_name} 发行页`;
-    detectedNote.textContent = visitorPlatform
-      ? `当前设备 ${PLATFORM_LABELS[visitorPlatform]}，此标签暂未上传对应安装包`
-      : "此标签暂未上传安装包";
+    heroDlLink.href = manifest.html_url || `https://github.com/${repo}/releases`;
+    heroDlLink.target = "_blank";
+    heroDlLink.rel = "noopener noreferrer";
+    heroDlLink.textContent = `查看 ${manifest.tag_name} 发行版`;
+    heroHint.textContent = visitorPlatform
+      ? `已识别当前设备为 ${PLATFORM_LABELS[visitorPlatform]}，当前标签暂未上传对应平台安装包`
+      : "当前标签暂未上传安装包附件";
   } else {
-    primaryLink.href = manifest.tags_url || `https://github.com/${repo}/tags`;
-    primaryLink.textContent = "前往 GitHub 查看版本标签";
-    detectedNote.textContent = visitorPlatform
-      ? `当前设备 ${PLATFORM_LABELS[visitorPlatform]}，等待首个 Tag 发布`
-      : "等待首个 Tag 发布";
+    heroDlLink.href = "#downloads";
+    heroDlLink.removeAttribute("target");
+    heroDlLink.removeAttribute("rel");
+    heroDlLink.textContent = "查看各平台下载状态";
+    heroHint.textContent = visitorPlatform
+      ? `已识别当前设备为 ${PLATFORM_LABELS[visitorPlatform]}，等待推送首个 GitHub Tag`
+      : "等待推送首个 GitHub Tag";
   }
 
-  for (const row of platformList.querySelectorAll("li[data-platform]")) {
-    const key = row.dataset.platform;
-    row.dataset.current = String(key === visitorPlatform);
-    const action = row.querySelector(".plat-action");
-    action.textContent = "";
+  for (const card of platformGrid.querySelectorAll(".platform-card[data-platform]")) {
+    const key = card.dataset.platform;
+    const isCurrent = key === visitorPlatform;
+    card.dataset.current = String(isCurrent);
+    const badge = card.querySelector(".current-badge");
+    if (badge) badge.hidden = !isCurrent;
+
+    const slot = card.querySelector(".platform-action-slot");
+    slot.textContent = "";
 
     const asset = platforms[key];
     if (asset?.download_url) {
       const sizeText = formatBytes(asset.size);
-      action.append(createExternalLink(`下载${sizeText ? ` (${sizeText})` : ""}`, asset.download_url));
-    } else if (key === "ios") {
-      action.textContent = "App Store / TestFlight";
+      slot.append(
+        createExternalLink(
+          `下载安装包${sizeText ? ` (${sizeText})` : ""}`,
+          asset.download_url,
+          "platform-dl-btn",
+        ),
+      );
     } else {
-      action.textContent = "待发布";
+      const span = document.createElement("span");
+      span.className = "pending-label";
+      span.textContent = key === "ios" ? "将经 App Store / TestFlight 分发" : "等待首个发行版上传";
+      slot.append(span);
     }
   }
 
-  notesEl.textContent = manifest.body || "该版本暂无发行说明。";
+  releaseNotes.textContent = manifest.body || "该版本暂无发行说明。";
 
   assetsList.textContent = "";
   const assets = Array.isArray(manifest.assets) ? manifest.assets : [];
   if (assets.length === 0) {
     const li = document.createElement("li");
-    li.textContent = "暂无安装包附件";
+    li.textContent = "当前版本暂无安装包附件";
     assetsList.append(li);
   } else {
     for (const asset of assets) {
       const li = document.createElement("li");
       li.append(createExternalLink(asset.name, asset.download_url));
       const meta = document.createElement("code");
-      meta.textContent = formatBytes(asset.size);
+      const sizeStr = formatBytes(asset.size);
+      const digestStr = asset.digest ? ` / ${asset.digest.slice(0, 19)}…` : "";
+      meta.textContent = `${sizeStr}${digestStr}`;
       li.append(meta);
       assetsList.append(li);
     }
@@ -323,7 +355,7 @@ function renderRelease(manifest, statusText, statusState) {
   }
 }
 
-async function initReleaseRail() {
+async function initReleaseSync() {
   const syncBtn = document.getElementById("sync-btn");
   let fallbackManifest = {
     repository: DEFAULT_REPO,
@@ -331,7 +363,7 @@ async function initReleaseRail() {
     tag_name: null,
     html_url: `https://github.com/${DEFAULT_REPO}/releases`,
     tags_url: `https://github.com/${DEFAULT_REPO}/tags`,
-    body: "等待同步版本信息。",
+    body: "等待同步版本清单。",
     platforms: {},
     assets: [],
     recent_tags: [],
@@ -340,7 +372,7 @@ async function initReleaseRail() {
   try {
     fallbackManifest = await loadStaticManifest();
     const state = fallbackManifest.has_release ? "live" : "idle";
-    const label = fallbackManifest.has_release ? "站点快照" : "等待首个 Tag";
+    const label = fallbackManifest.has_release ? "站点同步快照" : "等待首个 Tag";
     renderRelease(fallbackManifest, label, state);
   } catch {
     renderRelease(fallbackManifest, "尝试直连 GitHub", "warn");
@@ -357,13 +389,13 @@ async function initReleaseRail() {
         live = await fetchLiveFromGitHub(repo);
         writeCachedLiveManifest(repo, live);
       }
-      const label = live.has_release ? "GitHub 实时同步" : "已连通（暂无 Tag）";
+      const label = live.has_release ? "已与 GitHub 实时同步" : "已连通 GitHub（暂无 Tag）";
       renderRelease(live, label, "live");
     } catch {
-      renderRelease(fallbackManifest, "已回退站点快照", "warn");
+      renderRelease(fallbackManifest, "GitHub 暂不可达，已用站点快照", "warn");
     } finally {
       syncBtn.disabled = false;
-      syncBtn.textContent = "刷新 Tag";
+      syncBtn.textContent = "同步最新 Tag";
     }
   }
 
@@ -372,6 +404,49 @@ async function initReleaseRail() {
   });
 
   await syncWithGitHub(false);
+}
+
+function setupMobileNavAutoClose() {
+  const nav = document.getElementById("mobile-nav");
+  if (!nav) return;
+  for (const link of nav.querySelectorAll("a")) {
+    link.addEventListener("click", () => {
+      if (typeof nav.hidePopover === "function") {
+        try {
+          nav.hidePopover();
+        } catch {
+          // Ignore if already hidden.
+        }
+      }
+    });
+  }
+}
+
+function setupQuantumStage() {
+  const canvas = document.getElementById("quantum-emblem");
+  const metaEl = document.getElementById("quantum-meta");
+  const pulseBtn = document.getElementById("quantum-pulse-btn");
+  const modeBtn = document.getElementById("quantum-mode-btn");
+
+  const controller = initQuantumEmblem(canvas, {
+    onReady: ({ count }) => {
+      metaEl.textContent = `离散晶格 ${count} 量子点`;
+    },
+  });
+
+  if (!controller) return;
+
+  pulseBtn?.addEventListener("click", () => {
+    controller.triggerPulse();
+  });
+
+  modeBtn?.addEventListener("click", () => {
+    const next = controller.getMode() === "coherent" ? "dispersed" : "coherent";
+    controller.setMode(next);
+    const isDispersed = next === "dispersed";
+    modeBtn.setAttribute("aria-pressed", String(isDispersed));
+    modeBtn.textContent = isDispersed ? "凝聚态" : "离散态";
+  });
 }
 
 function setupDialogLightDismissFallback(dialog) {
@@ -490,16 +565,8 @@ async function initBlog() {
         ? posts
         : posts.filter((post) => post.category === activeCategory);
 
-    countEl.textContent = `共 ${visible.length} 篇`;
+    countEl.textContent = `记录架构演进与工程笔记，共 ${visible.length} 篇`;
     streamEl.textContent = "";
-
-    if (visible.length === 0) {
-      const p = document.createElement("p");
-      p.className = "empty-note";
-      p.textContent = "该分类下暂无文章。";
-      streamEl.append(p);
-      return;
-    }
 
     for (const post of visible) {
       const article = document.createElement("article");
@@ -513,10 +580,10 @@ async function initBlog() {
       const cat = document.createElement("span");
       cat.className = "post-category";
       cat.textContent = post.category;
-      const readTime = document.createElement("span");
-      readTime.textContent = `约 ${post.reading_minutes} 分钟`;
-      meta.append(time, cat, readTime);
+      meta.append(time, cat);
 
+      const content = document.createElement("div");
+      content.className = "post-content";
       const h3 = document.createElement("h3");
       const titleBtn = document.createElement("button");
       titleBtn.type = "button";
@@ -528,37 +595,18 @@ async function initBlog() {
       const summary = document.createElement("p");
       summary.className = "post-summary";
       summary.textContent = post.summary;
+      content.append(h3, summary);
 
-      const firstParagraph = post.sections?.[0]?.paragraphs?.[0];
       const actions = document.createElement("div");
-      actions.className = "post-entry-actions";
-
+      actions.className = "post-actions";
       const readBtn = document.createElement("button");
       readBtn.type = "button";
-      readBtn.className = "read-more-btn";
+      readBtn.className = "btn btn-secondary btn-compact";
       readBtn.textContent = "阅读全文";
       readBtn.addEventListener("click", () => openPost(post));
+      actions.append(readBtn);
 
-      const permalink = document.createElement("a");
-      permalink.className = "permalink-link";
-      permalink.href = `#post/${encodeURIComponent(post.id)}`;
-      permalink.textContent = "直达链接";
-      permalink.addEventListener("click", (event) => {
-        event.preventDefault();
-        openPost(post);
-      });
-
-      actions.append(readBtn, permalink);
-      article.append(meta, h3, summary);
-
-      if (firstParagraph) {
-        const preview = document.createElement("p");
-        preview.className = "post-preview";
-        preview.textContent = firstParagraph;
-        article.append(preview);
-      }
-
-      article.append(actions);
+      article.append(meta, content, actions);
       streamEl.append(article);
     }
   }
@@ -576,4 +624,6 @@ async function initBlog() {
   openFromHash();
 }
 
-void Promise.all([initReleaseRail(), initBlog()]);
+setupMobileNavAutoClose();
+setupQuantumStage();
+void Promise.all([initReleaseSync(), initBlog()]);
