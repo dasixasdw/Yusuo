@@ -741,4 +741,78 @@ mod tests {
         assert_eq!(emptied.unread_count, 0);
         Ok(())
     }
+
+    #[tokio::test]
+    async fn test_cloud_auth_gates_and_registration_validation(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        // 未登录时云端能力统一返回 UNAUTHORIZED，绝不把请求发出。
+        assert!(matches!(
+            core.list_drive_files().await,
+            Err(crate::CoreError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            core.admin_system_health().await,
+            Err(crate::CoreError::Unauthorized(_))
+        ));
+        assert!(matches!(
+            core.ai_chat_collect(serde_json::json!([{"role": "user", "content": "hi"}]))
+                .await,
+            Err(crate::CoreError::Unauthorized(_))
+        ));
+        // 注册前置校验在本地完成（不触发网络请求）。
+        assert!(core
+            .register_account("ab", "long-enough-pass", "昵称", None)
+            .await
+            .is_err());
+        assert!(core
+            .register_account("valid_user", "short", "昵称", None)
+            .await
+            .is_err());
+        assert!(core
+            .register_account("valid_user", "long-enough-pass", "  ", None)
+            .await
+            .is_err());
+        assert!(core.login_with_password("", "").await.is_err());
+        assert!(core
+            .ai_chat_collect(serde_json::json!({"bad": true}))
+            .await
+            .is_err());
+
+        // 设备身份在首次登录前生成并持久化，之后复用同一设备 ID 与公钥长度。
+        let identity = core.ensure_device_identity()?;
+        assert!(matches!(
+            identity["platform"].as_str(),
+            Some("windows" | "macos")
+        ));
+        let ed = identity["ed25519_pub"]
+            .as_str()
+            .ok_or("missing ed25519_pub")?;
+        let ml = identity["mldsa65_pub"]
+            .as_str()
+            .ok_or("missing mldsa65_pub")?;
+        assert_eq!(ed.len(), 44);
+        assert_eq!(ml.len(), 2604);
+        assert_eq!(core.ensure_device_identity()?, identity);
+
+        // 普通用户角色不能调用超管接口（本地先行拒绝）。
+        core.set_active_session(
+            "test-token".to_string(),
+            "user-1".to_string(),
+            "alice".to_string(),
+            "user".to_string(),
+        );
+        assert!(matches!(
+            core.admin_system_health().await,
+            Err(crate::CoreError::Forbidden(_))
+        ));
+        let expired = core.login_with_password("", "").await;
+        assert!(expired.is_err());
+        Ok(())
+    }
 }

@@ -43,6 +43,8 @@ pub struct CloudLoginResult {
     pub device: Value,
     /// 实测网关回传的 TLS 协商组。
     pub negotiated_tls_group: String,
+    /// 会话令牌有效秒数（服务端默认 900 秒）。
+    pub expires_in_seconds: i64,
 }
 
 /// 面向云端网关的异步 HTTP 客户端。
@@ -167,7 +169,132 @@ impl CloudApiClient {
             user: val.get("user").cloned().unwrap_or(Value::Null),
             device: val.get("device").cloned().unwrap_or(Value::Null),
             negotiated_tls_group: tls_group,
+            expires_in_seconds: val
+                .get("expires_in_seconds")
+                .and_then(Value::as_i64)
+                .unwrap_or(900),
         })
+    }
+
+    /// 注册普通用户账号 `POST /v1/auth/register`（密码至少 10 位，用户名 3–64 位）。
+    pub async fn register_account(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+        email: Option<&str>,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/auth/register", self.base_url());
+        let mut payload = json!({
+            "username": username,
+            "password": password,
+            "display_name": display_name,
+        });
+        if let Some(mail) = email.map(str::trim).filter(|value| !value.is_empty()) {
+            payload["email"] = json!(mail);
+        }
+        let resp = self.http.post(url).json(&payload).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 注销当前会话令牌 `POST /v1/auth/logout`。
+    pub async fn logout(&self, access_token: &str) -> CoreResult<()> {
+        let url = format!("{}/v1/auth/logout", self.base_url());
+        let resp = self.http.post(url).bearer_auth(access_token).send().await?;
+        let _ = self.parse_json_response(resp).await?;
+        Ok(())
+    }
+
+    /// 调用云端唯一 AI 网关 `POST /v1/ai/chat` 并聚合 SSE `delta` 文本。
+    ///
+    /// WHY: 桌面核心先以完整文本返回给 UI 展示（底层仍走标准 SSE 流），后续可在事件层扩展逐字增量。
+    pub async fn ai_chat_collect(&self, access_token: &str, messages: Value) -> CoreResult<Value> {
+        let url = format!("{}/v1/ai/chat", self.base_url());
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .header("Accept", "text/event-stream")
+            .json(&json!({ "messages": messages }))
+            .send()
+            .await?;
+        let tls_group = self.capture_tls_header(&resp);
+        let status = resp.status().as_u16();
+        let text = resp.text().await?;
+        if !(200..300).contains(&status) {
+            if let Ok(env) = serde_json::from_str::<CloudErrorEnvelope>(&text) {
+                return Err(CoreError::CloudApi {
+                    status,
+                    code: env.code,
+                    message: env.message,
+                });
+            }
+            return Err(CoreError::CloudApi {
+                status,
+                code: "COMMON_INTERNAL_ERROR".to_string(),
+                message: "云端 AI 服务暂不可用".to_string(),
+            });
+        }
+        let mut content = String::new();
+        let mut model: Option<String> = None;
+        let mut total_tokens: i64 = 0;
+        for block in text.replace("\r\n", "\n").split("\n\n") {
+            let mut event_name = "message";
+            let mut data_lines: Vec<&str> = Vec::new();
+            for line in block.lines() {
+                if let Some(rest) = line.strip_prefix("event:") {
+                    event_name = rest.trim();
+                } else if let Some(rest) = line.strip_prefix("data:") {
+                    data_lines.push(rest.trim());
+                }
+            }
+            if data_lines.is_empty() {
+                continue;
+            }
+            let data: Value = serde_json::from_str(&data_lines.join("\n")).unwrap_or(Value::Null);
+            match event_name {
+                "delta" => {
+                    if let Some(piece) = data.get("content").and_then(Value::as_str) {
+                        content.push_str(piece);
+                    }
+                }
+                "done" => {
+                    model = data
+                        .get("model")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    total_tokens = data
+                        .get("total_tokens")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                }
+                "error" => {
+                    let code = data
+                        .get("code")
+                        .and_then(Value::as_str)
+                        .unwrap_or("AI_UPSTREAM_UNAVAILABLE")
+                        .to_string();
+                    let message = data
+                        .get("message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("云端 AI 服务暂不可用。")
+                        .to_string();
+                    return Err(CoreError::CloudApi {
+                        status: 503,
+                        code,
+                        message,
+                    });
+                }
+                _ => {}
+            }
+        }
+        Ok(json!({
+            "content": content,
+            "model": model,
+            "total_tokens": total_tokens,
+            "tls_group": tls_group,
+        }))
     }
 
     /// 单次 O(1) 拉取全会话增量变更 `GET /v1/sync/delta`。
@@ -246,6 +373,38 @@ impl CloudApiClient {
     /// 拉取超级管理员系统健康与存储水位 `GET /v1/admin/system/health`。
     pub async fn admin_system_health(&self, access_token: &str) -> CoreResult<Value> {
         let url = format!("{}/v1/admin/system/health", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 读取超管 AI 配置脱敏视图 `GET /v1/admin/ai-config`。
+    pub async fn admin_ai_config(&self, access_token: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/admin/ai-config", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 超管分页检索全站用户 `GET /v1/admin/users`。
+    pub async fn admin_list_users(&self, access_token: &str, limit: usize) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/admin/users?offset=0&limit={}",
+            self.base_url(),
+            limit.clamp(1, 100)
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 超管检索全站安全审计日志 `GET /v1/admin/audit-logs`。
+    pub async fn admin_audit_logs(&self, access_token: &str, limit: usize) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/admin/audit-logs?limit={}",
+            self.base_url(),
+            limit.clamp(1, 100)
+        );
         let resp = self.http.get(url).bearer_auth(access_token).send().await?;
         let (val, _) = self.parse_json_response(resp).await?;
         Ok(val)

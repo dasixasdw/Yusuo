@@ -28,6 +28,9 @@ export interface SystemStatus {
   negotiated_tls_group: string;
   local_api_address: string | null;
   media_cache: LruCacheStats;
+  display_name?: string | null;
+  must_change_password?: boolean;
+  token_expires_at_ms?: number | null;
 }
 
 export interface LocalConversation {
@@ -156,6 +159,118 @@ export interface TlsSwitchResult {
   local_data_preserved: boolean;
 }
 
+export interface StorageQuota {
+  quota_bytes: number;
+  used_bytes: number;
+  reserved_bytes: number;
+  available_bytes: number;
+  access_mode: string;
+}
+
+export interface DriveFileItem {
+  id: string;
+  parent_id: string | null;
+  name: string;
+  is_folder: boolean;
+  is_vault: boolean;
+  status: string;
+  sha256: string | null;
+  mime_type: string | null;
+  size_bytes: number;
+  content_endpoint: string | null;
+  trashed_at: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface DriveFilesPayload {
+  items: DriveFileItem[];
+  quota: StorageQuota;
+}
+
+export interface AiChatMessage {
+  role: "system" | "user" | "assistant";
+  content: string;
+}
+
+export interface AiChatResult {
+  content: string;
+  model?: string | null;
+  total_tokens?: number;
+  tls_group?: string;
+}
+
+export interface AdminHealth {
+  database_ready: boolean;
+  storage_ready: boolean;
+  storage_backend: string;
+  storage_access_mode: string;
+  storage_bucket_used_bytes: number;
+  storage_bucket_capacity_bytes: number;
+  storage_bucket_usage_ratio: number;
+  storage_watermark_level: string;
+  scheduler_running: boolean;
+  ai_enabled: boolean;
+  ai_default_model: string;
+  total_users: number;
+  active_users: number;
+  active_super_admins: number;
+  active_devices: number;
+  audit_log_count: number;
+  host_disk_total_gb?: number;
+  host_disk_free_gb?: number;
+}
+
+export interface AdminAiConfig {
+  enabled: boolean;
+  provider_preset: string;
+  base_url: string;
+  default_model: string;
+  temperature?: number;
+  max_tokens?: number;
+  daily_user_request_limit?: number;
+  daily_user_token_limit?: number;
+  content_moderation_enabled?: boolean;
+  has_api_key: boolean;
+  api_key_masked?: string | null;
+  updated_at?: string | null;
+}
+
+export interface AdminUserSummary {
+  id: string;
+  username: string;
+  display_name: string;
+  role: string;
+  status: string;
+  must_change_password: boolean;
+  drive_quota_bytes: number;
+  drive_used_bytes: number;
+}
+
+export interface AdminUsersPayload {
+  items: AdminUserSummary[];
+  total: number;
+  has_more: boolean;
+}
+
+export interface AdminAuditLog {
+  id: string;
+  actor_user_id: string;
+  actor_device_id?: string | null;
+  action: string;
+  target_type: string;
+  target_id: string;
+  has_hybrid_signature?: boolean;
+  client_ip?: string | null;
+  tls_group?: string | null;
+  created_at: string;
+}
+
+export interface AdminAuditPayload {
+  items: AdminAuditLog[];
+  has_more: boolean;
+}
+
 export interface CoreBridge {
   readonly isTauriRuntime: boolean;
   getSystemStatus(): Promise<SystemStatus>;
@@ -204,6 +319,20 @@ export interface CoreBridge {
   deleteConversation(conversationId: string): Promise<boolean>;
   switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult>;
   clearMediaCache(): Promise<number>;
+  registerAccount(
+    username: string,
+    password: string,
+    displayName: string,
+    email?: string,
+  ): Promise<unknown>;
+  loginAccount(username: string, password: string): Promise<SystemStatus>;
+  logoutAccount(): Promise<void>;
+  listDriveFiles(): Promise<DriveFilesPayload>;
+  aiChat(messages: AiChatMessage[]): Promise<AiChatResult>;
+  adminSystemHealth(): Promise<AdminHealth>;
+  adminAiConfig(): Promise<AdminAiConfig>;
+  adminListUsers(limit?: number): Promise<AdminUsersPayload>;
+  adminAuditLogs(limit?: number): Promise<AdminAuditPayload>;
 }
 
 function detectTauriRuntime(): boolean {
@@ -483,6 +612,52 @@ class TauriCoreBridge implements CoreBridge {
   public clearMediaCache(): Promise<number> {
     return invoke<number>("clear_media_cache");
   }
+
+  public registerAccount(
+    username: string,
+    password: string,
+    displayName: string,
+    email?: string,
+  ): Promise<unknown> {
+    return invoke<unknown>("register_account", {
+      username,
+      password,
+      displayName,
+      email: email ?? null,
+    });
+  }
+
+  public loginAccount(username: string, password: string): Promise<SystemStatus> {
+    return invoke<SystemStatus>("login_account", { username, password });
+  }
+
+  public logoutAccount(): Promise<void> {
+    return invoke<void>("logout_account");
+  }
+
+  public listDriveFiles(): Promise<DriveFilesPayload> {
+    return invoke<DriveFilesPayload>("list_drive_files");
+  }
+
+  public aiChat(messages: AiChatMessage[]): Promise<AiChatResult> {
+    return invoke<AiChatResult>("ai_chat", { messages });
+  }
+
+  public adminSystemHealth(): Promise<AdminHealth> {
+    return invoke<AdminHealth>("admin_system_health");
+  }
+
+  public adminAiConfig(): Promise<AdminAiConfig> {
+    return invoke<AdminAiConfig>("admin_ai_config");
+  }
+
+  public adminListUsers(limit = 50): Promise<AdminUsersPayload> {
+    return invoke<AdminUsersPayload>("admin_list_users", { limit });
+  }
+
+  public adminAuditLogs(limit = 30): Promise<AdminAuditPayload> {
+    return invoke<AdminAuditPayload>("admin_audit_logs", { limit });
+  }
 }
 
 /**
@@ -493,8 +668,13 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   private tlsProfile: TlsProfile = "x25519mlkem768";
   private loggedIn = true;
   private currentUsername = "alice";
+  private displayName = "语梭用户";
   // SECURITY: 默认以普通用户身份预览，仅 super_admin 角色才可见超级管理员控制面板
   private currentRole: "user" | "super_admin" = "user";
+  private accounts = new Map<string, { password: string; displayName: string }>([
+    ["alice", { password: "yusuo-demo-pass", displayName: "语梭用户" }],
+    ["admin", { password: "admin-demo-pass", displayName: "超级管理员" }],
+  ]);
   private profile: UserProfile = {
     display_name: "语梭用户",
     signature: "本地优先，安全沟通。",
@@ -696,6 +876,9 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       tls_profile: this.tlsProfile,
       negotiated_tls_group: this.tlsProfile,
       local_api_address: isNarrow ? null : "http://127.0.0.1:54321",
+      display_name: this.loggedIn ? this.displayName : null,
+      must_change_password: false,
+      token_expires_at_ms: this.loggedIn ? Date.now() + 900_000 : null,
       media_cache: {
         cap_bytes: isNarrow ? 1024 ** 3 : 5 * 1024 ** 3,
         used_bytes: this.cacheBytes,
@@ -1248,6 +1431,199 @@ class BrowserPreviewCoreBridge implements CoreBridge {
     this.cacheBytes = 0;
     this.cacheItems = 0;
     return cleared;
+  }
+
+  public async registerAccount(
+    username: string,
+    password: string,
+    displayName: string,
+  ): Promise<unknown> {
+    const clean = username.trim();
+    if (!/^[a-zA-Z0-9_.-]{3,64}$/.test(clean)) {
+      throw new Error("用户名需为 3–64 位字母、数字或 _ . -");
+    }
+    if (password.length < 10 || password.length > 128) {
+      throw new Error("口令长度需为 10–128 位");
+    }
+    if (!displayName.trim()) throw new Error("昵称不能为空");
+    if (this.accounts.has(clean)) throw new Error("用户名、邮箱或手机号已被注册");
+    this.accounts.set(clean, { password, displayName: displayName.trim() });
+    return { id: `preview-user-${clean}`, username: clean, display_name: displayName.trim(), role: "user" };
+  }
+
+  public async loginAccount(username: string, password: string): Promise<SystemStatus> {
+    const clean = username.trim();
+    if (!clean || !password) throw new Error("请输入账号与口令");
+    const account = this.accounts.get(clean);
+    if (!account || account.password !== password) throw new Error("用户名或密码错误。");
+    this.loggedIn = true;
+    this.currentUsername = clean;
+    this.displayName = account.displayName;
+    this.currentRole = clean === "admin" ? "super_admin" : "user";
+    return this.getSystemStatus();
+  }
+
+  public async logoutAccount(): Promise<void> {
+    this.loggedIn = false;
+  }
+
+  public async listDriveFiles(): Promise<DriveFilesPayload> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再试。");
+    const now = new Date().toISOString();
+    return {
+      items: [
+        {
+          id: "preview-folder-1",
+          parent_id: null,
+          name: "抗量子架构资料",
+          is_folder: true,
+          is_vault: false,
+          status: "active",
+          sha256: null,
+          mime_type: null,
+          size_bytes: 0,
+          content_endpoint: null,
+          trashed_at: null,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "preview-file-1",
+          parent_id: null,
+          name: "Stage6-验收报告.md",
+          is_folder: false,
+          is_vault: false,
+          status: "active",
+          sha256: "a".repeat(64),
+          mime_type: "text/markdown",
+          size_bytes: 18_432,
+          content_endpoint: "/v1/files/preview-file-1/content",
+          trashed_at: null,
+          created_at: now,
+          updated_at: now,
+        },
+        {
+          id: "preview-file-2",
+          parent_id: null,
+          name: "网关压测日志.zip",
+          is_folder: false,
+          is_vault: false,
+          status: "active",
+          sha256: "b".repeat(64),
+          mime_type: "application/zip",
+          size_bytes: 3_145_728,
+          content_endpoint: "/v1/files/preview-file-2/content",
+          trashed_at: null,
+          created_at: now,
+          updated_at: now,
+        },
+      ],
+      quota: {
+        quota_bytes: 5 * 1024 ** 3,
+        used_bytes: 3_164_160,
+        reserved_bytes: 0,
+        available_bytes: 5 * 1024 ** 3 - 3_164_160,
+        access_mode: "server_proxy",
+      },
+    };
+  }
+
+  public async aiChat(messages: AiChatMessage[]): Promise<AiChatResult> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再试。");
+    const last = [...messages].reverse().find((m) => m.role === "user")?.content ?? "";
+    return {
+      content: `（浏览器预览模式）已收到你的问题：**${last.slice(0, 80)}**\n\n真实桌面端会通过 \`POST /v1/ai/chat\` 经唯一云端 OpenAI 网关返回模型回答。`,
+      model: "preview-demo",
+      total_tokens: 0,
+      tls_group: this.tlsProfile,
+    };
+  }
+
+  public async adminSystemHealth(): Promise<AdminHealth> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再试。");
+    if (this.currentRole !== "super_admin") throw new Error("仅超级管理员可访问该管理接口。");
+    return {
+      database_ready: true,
+      storage_ready: true,
+      storage_backend: "cos",
+      storage_access_mode: "server_proxy",
+      storage_bucket_used_bytes: 19_327_352_832,
+      storage_bucket_capacity_bytes: 100 * 1024 ** 3,
+      storage_bucket_usage_ratio: 0.18,
+      storage_watermark_level: "normal",
+      scheduler_running: true,
+      ai_enabled: false,
+      ai_default_model: "deepseek-chat",
+      total_users: 12,
+      active_users: 11,
+      active_super_admins: 1,
+      active_devices: 19,
+      audit_log_count: 128,
+      host_disk_total_gb: 60,
+      host_disk_free_gb: 41.2,
+    };
+  }
+
+  public async adminAiConfig(): Promise<AdminAiConfig> {
+    await this.adminSystemHealth();
+    return {
+      enabled: false,
+      provider_preset: "deepseek",
+      base_url: "https://api.deepseek.com/v1",
+      default_model: "deepseek-chat",
+      temperature: 0.7,
+      max_tokens: 4096,
+      daily_user_request_limit: 200,
+      daily_user_token_limit: 200000,
+      content_moderation_enabled: true,
+      has_api_key: false,
+      api_key_masked: null,
+      updated_at: null,
+    };
+  }
+
+  public async adminListUsers(limit = 50): Promise<AdminUsersPayload> {
+    await this.adminSystemHealth();
+    const items: AdminUserSummary[] = [
+      {
+        id: "preview-admin",
+        username: "admin",
+        display_name: "超级管理员",
+        role: "super_admin",
+        status: "active",
+        must_change_password: false,
+        drive_quota_bytes: 5 * 1024 ** 3,
+        drive_used_bytes: 0,
+      },
+      {
+        id: "preview-alice",
+        username: "alice",
+        display_name: "语梭用户",
+        role: "user",
+        status: "active",
+        must_change_password: false,
+        drive_quota_bytes: 5 * 1024 ** 3,
+        drive_used_bytes: 3_164_160,
+      },
+    ];
+    return { items: items.slice(0, limit), total: items.length, has_more: false };
+  }
+
+  public async adminAuditLogs(limit = 30): Promise<AdminAuditPayload> {
+    await this.adminSystemHealth();
+    const items: AdminAuditLog[] = [
+      {
+        id: "preview-audit-1",
+        actor_user_id: "preview-admin",
+        action: "password_login",
+        target_type: "device",
+        target_id: "preview-device",
+        has_hybrid_signature: false,
+        tls_group: "x25519mlkem768",
+        created_at: new Date().toISOString(),
+      },
+    ];
+    return { items: items.slice(0, limit), has_more: false };
   }
 }
 

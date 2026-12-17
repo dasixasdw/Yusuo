@@ -92,6 +92,7 @@ pub fn build_local_api_router(core: Arc<YusuoCore>, raw_token: &str, bound_port:
         )
         .route("/v1/messages/:id/recall", post(handle_recall_message))
         .route("/v1/search", get(handle_search))
+        .route("/v1/files", get(handle_list_drive_files))
         .route("/v1/audit-logs", get(handle_audit_logs))
         .route("/v1/events", get(handle_sse_events))
         .route("/mcp", post(handle_mcp_http))
@@ -187,6 +188,13 @@ async fn handle_search(
 async fn handle_audit_logs(State(core): State<Arc<YusuoCore>>) -> Response {
     match core.list_local_audit_logs(100) {
         Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_list_drive_files(State(core): State<Arc<YusuoCore>>) -> Response {
+    match core.list_drive_files().await {
+        Ok(payload) => Json(payload).into_response(),
         Err(err) => core_err_to_response(err),
     }
 }

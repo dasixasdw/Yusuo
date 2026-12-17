@@ -55,6 +55,8 @@ enum Commands {
         #[arg(long, default_value_t = 30)]
         limit: usize,
     },
+    /// 列出云端 5 GB 个人云盘文件与配额（经本机桌面核心的私有存储代理）。
+    Files,
     /// 无界面模式启动共享 Rust Core 与 127.0.0.1 本地 HTTP / SSE / MCP 服务。
     Serve {
         /// 显式声明无界面后台运行模式。
@@ -195,6 +197,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 req = req.query(&[("conversation_id", cid)]);
             }
             let resp: Value = req.send().await?.error_for_status()?.json().await?;
+            print_output(&resp, cli.json)?;
+        }
+        Commands::Files => {
+            let disc = load_discovery(cli.discovery_file)?;
+            let client = build_local_http_client()?;
+            let resp: Value = client
+                .get(format!("{}/v1/files", disc.base_url()))
+                .header("X-Yusuo-Token", &disc.token)
+                .send()
+                .await?
+                .error_for_status()?
+                .json()
+                .await?;
             print_output(&resp, cli.json)?;
         }
         Commands::Serve {

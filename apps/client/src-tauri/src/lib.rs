@@ -375,6 +375,97 @@ fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
     parse_yusuo_deep_link(&raw_url)
 }
 
+/// 注册普通用户账号（成功后由前端继续调用 `login_account` 自动登录）。
+#[tauri::command]
+async fn register_account(
+    state: State<'_, ClientAppState>,
+    username: String,
+    password: String,
+    display_name: String,
+    email: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .register_account(&username, &password, &display_name, email.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+/// 账号口令登录云端并建立 15 分钟内存会话。
+#[tauri::command]
+async fn login_account(
+    state: State<'_, ClientAppState>,
+    username: String,
+    password: String,
+) -> Result<SystemStatus, String> {
+    state
+        .core
+        .login_with_password(&username, &password)
+        .await
+        .map_err(map_err)
+}
+
+/// 注销云端会话并清除内存令牌（本地聊天记录与草稿保留）。
+#[tauri::command]
+async fn logout_account(state: State<'_, ClientAppState>) -> Result<(), String> {
+    state.core.logout().await.map_err(map_err)
+}
+
+/// 读取云端 5 GB 个人云盘文件列表与配额。
+#[tauri::command]
+async fn list_drive_files(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state.core.list_drive_files().await.map_err(map_err)
+}
+
+/// 调用云端唯一 AI 网关并返回聚合后的回答文本。
+#[tauri::command]
+async fn ai_chat(
+    state: State<'_, ClientAppState>,
+    messages: serde_json::Value,
+) -> Result<serde_json::Value, String> {
+    state.core.ai_chat_collect(messages).await.map_err(map_err)
+}
+
+/// 超管：读取系统健康与对象存储水位。
+#[tauri::command]
+async fn admin_system_health(
+    state: State<'_, ClientAppState>,
+) -> Result<serde_json::Value, String> {
+    state.core.admin_system_health().await.map_err(map_err)
+}
+
+/// 超管：读取唯一 AI 提供商脱敏配置。
+#[tauri::command]
+async fn admin_ai_config(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state.core.admin_ai_config().await.map_err(map_err)
+}
+
+/// 超管：分页列出全站用户。
+#[tauri::command]
+async fn admin_list_users(
+    state: State<'_, ClientAppState>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .admin_list_users(limit.unwrap_or(50))
+        .await
+        .map_err(map_err)
+}
+
+/// 超管：检索全站安全审计日志。
+#[tauri::command]
+async fn admin_audit_logs(
+    state: State<'_, ClientAppState>,
+    limit: Option<usize>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .admin_audit_logs(limit.unwrap_or(30))
+        .await
+        .map_err(map_err)
+}
+
 /// 当本地 SQLite 尚为空库时注入个人备忘（文件传输助手）与演示研发群，方便首开体验 FTS5 检索与 Markdown。
 fn seed_initial_local_workspace(core: &YusuoCore) {
     let existing = core.list_conversations().unwrap_or_default();
@@ -550,6 +641,15 @@ pub fn run() {
             list_favorites,
             remove_favorite,
             forward_messages,
+            register_account,
+            login_account,
+            logout_account,
+            list_drive_files,
+            ai_chat,
+            admin_system_health,
+            admin_ai_config,
+            admin_list_users,
+            admin_audit_logs,
             parse_deep_link,
         ]);
 

@@ -369,6 +369,15 @@ pub struct SystemStatus {
     pub current_username: Option<String>,
     /// 当前用户角色（`super_admin` / `admin` / `user`）。
     pub current_role: Option<String>,
+    /// 当前登录用户的展示昵称（未登录时为 None）。
+    #[serde(default)]
+    pub display_name: Option<String>,
+    /// 是否必须首次修改口令（服务端下发的强制标记）。
+    #[serde(default)]
+    pub must_change_password: bool,
+    /// 访问令牌过期时间（UTC 毫秒；未登录或未知时为 None）。
+    #[serde(default)]
+    pub token_expires_at_ms: Option<i64>,
     /// 当前本地增量同步游标 `local_sync_cursor`。
     pub local_sync_cursor: i64,
     /// 用户选择的抗量子 TLS 传输栈。

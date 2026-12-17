@@ -5,10 +5,16 @@
  */
 
 import type {
+  AdminAiConfig,
+  AdminAuditLog,
+  AdminHealth,
+  AdminUserSummary,
+  AiChatMessage,
   AttachmentMeta,
   ClientPreferences,
   ConversationDraft,
   CoreBridge,
+  DriveFileItem,
   ForwardBundle,
   LocalConversation,
   LocalFavorite,
@@ -16,6 +22,7 @@ import type {
   LocalSticker,
   MessageReaction,
   SearchHit,
+  StorageQuota,
   SystemStatus,
   TlsProfile,
   UserProfile,
@@ -325,6 +332,27 @@ export class YusuoAppShell {
   private forwardTargetIds = new Set<string>();
   private pendingDeleteIds: string[] | null = null;
   private openBundle: ForwardBundle | null = null;
+  private authMode: "login" | "register" = "login";
+  private authUsername = "";
+  private authPassword = "";
+  private authDisplayName = "";
+  private authConfirm = "";
+  private authError = "";
+  private authBusy = false;
+  private driveFiles: DriveFileItem[] = [];
+  private driveQuota: StorageQuota | null = null;
+  private driveLoading = false;
+  private driveError = "";
+  private driveLoaded = false;
+  private aiBusy = false;
+  private aiError = "";
+  private adminHealth: AdminHealth | null = null;
+  private adminConfig: AdminAiConfig | null = null;
+  private adminUsers: AdminUserSummary[] = [];
+  private adminAudit: AdminAuditLog[] = [];
+  private adminLoading = false;
+  private adminError = "";
+  private adminLoaded = false;
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -391,6 +419,10 @@ export class YusuoAppShell {
       }
     });
     await this.refreshAll(true);
+    if (this.status && !this.status.logged_in) {
+      this.showLoginScreen = true;
+      this.render();
+    }
   }
 
   private showToast(text: string): void {
@@ -1118,6 +1150,182 @@ export class YusuoAppShell {
     window.setTimeout(() => row.classList.remove("is-quote-highlight"), 1800);
   }
 
+  // -------------------- 注册 / 登录 / 登出与云端数据（云盘 / AI / 超管） --------------------
+
+  private formatAuthError(err: unknown): string {
+    if (err instanceof Error) return err.message;
+    if (typeof err === "string") return err.replace(/^\[[A-Z0-9_]+\]\s*/, "");
+    return String(err);
+  }
+
+  private async submitAuthForm(): Promise<void> {
+    if (this.authBusy) return;
+    const username = this.authUsername.trim();
+    const password = this.authPassword;
+    this.authError = "";
+    if (!username || !password) {
+      this.authError = "请输入账号与口令";
+      this.render();
+      return;
+    }
+    if (this.authMode === "register") {
+      if (!/^[a-zA-Z0-9_.-]{3,64}$/.test(username)) {
+        this.authError = "用户名需为 3–64 位字母、数字或 _ . -";
+        this.render();
+        return;
+      }
+      if (password.length < 10) {
+        this.authError = "口令至少 10 位";
+        this.render();
+        return;
+      }
+      if (password !== this.authConfirm) {
+        this.authError = "两次输入的口令不一致";
+        this.render();
+        return;
+      }
+      if (!this.authDisplayName.trim()) {
+        this.authError = "请输入昵称";
+        this.render();
+        return;
+      }
+    }
+    this.authBusy = true;
+    this.render();
+    try {
+      if (this.authMode === "register") {
+        await this.bridge.registerAccount(username, password, this.authDisplayName.trim());
+      }
+      const status = await this.bridge.loginAccount(username, password);
+      this.status = status;
+      this.authBusy = false;
+      this.authPassword = "";
+      this.authConfirm = "";
+      this.authError = "";
+      this.showLoginScreen = false;
+      this.selectionMode = false;
+      this.selectedMessageIds.clear();
+      await this.refreshAll(true);
+      this.showToast(
+        status.must_change_password
+          ? "登录成功（服务端标记需尽快修改初始口令）"
+          : "登录成功，欢迎回来",
+      );
+    } catch (err) {
+      this.authBusy = false;
+      this.authError = this.formatAuthError(err);
+      this.render();
+    }
+  }
+
+  private async logoutToLogin(): Promise<void> {
+    try {
+      await this.bridge.logoutAccount();
+    } catch (err) {
+      this.showToast(`退出登录时云端返回异常：${this.formatAuthError(err)}`);
+    }
+    this.status = await this.bridge.getSystemStatus();
+    this.showLoginScreen = true;
+    this.authMode = "login";
+    this.authPassword = "";
+    this.authConfirm = "";
+    this.authError = "";
+    this.activeTab = "chat";
+    this.selectionMode = false;
+    this.selectedMessageIds.clear();
+    this.messageActionId = null;
+    this.driveLoaded = false;
+    this.driveFiles = [];
+    this.driveQuota = null;
+    this.driveError = "";
+    this.adminLoaded = false;
+    this.adminHealth = null;
+    this.adminConfig = null;
+    this.adminUsers = [];
+    this.adminAudit = [];
+    this.adminError = "";
+    this.aiError = "";
+    this.render();
+  }
+
+  private async loadDrive(): Promise<void> {
+    if (this.driveLoading) return;
+    this.driveLoading = true;
+    this.driveError = "";
+    this.render();
+    try {
+      const payload = await this.bridge.listDriveFiles();
+      this.driveFiles = Array.isArray(payload?.items) ? payload.items : [];
+      this.driveQuota = payload?.quota ?? null;
+      this.driveLoaded = true;
+    } catch (err) {
+      this.driveError = this.formatAuthError(err);
+    } finally {
+      this.driveLoading = false;
+      this.render();
+    }
+  }
+
+  private async submitAiPrompt(): Promise<void> {
+    if (this.aiBusy) return;
+    const input = this.root.querySelector<HTMLInputElement>("#ai-input");
+    const q = input?.value.trim() ?? "";
+    if (!q) return;
+    if (!this.status?.logged_in) {
+      this.aiError = "请先登录云端账号后再使用云端 AI。";
+      this.render();
+      return;
+    }
+    this.aiTranscript.push({ role: "user", text: q });
+    this.aiPrompt = "";
+    this.aiBusy = true;
+    this.aiError = "";
+    this.render();
+    try {
+      const history: AiChatMessage[] = this.aiTranscript
+        .slice(-20)
+        .map((m) => ({ role: m.role, content: m.text }));
+      const res = await this.bridge.aiChat(history);
+      const content =
+        typeof res?.content === "string" && res.content.trim()
+          ? res.content
+          : "模型返回了空回答，请稍后重试。";
+      this.aiTranscript.push({ role: "assistant", text: content });
+    } catch (err) {
+      this.aiError = this.formatAuthError(err);
+    } finally {
+      this.aiBusy = false;
+      this.render();
+      const stream = this.root.querySelector<HTMLElement>("#ai-stream");
+      if (stream) stream.scrollTop = stream.scrollHeight;
+    }
+  }
+
+  private async loadAdmin(): Promise<void> {
+    if (this.adminLoading || !this.isSuperAdmin()) return;
+    this.adminLoading = true;
+    this.adminError = "";
+    this.render();
+    try {
+      const [health, config, users, audit] = await Promise.all([
+        this.bridge.adminSystemHealth(),
+        this.bridge.adminAiConfig(),
+        this.bridge.adminListUsers(50),
+        this.bridge.adminAuditLogs(30),
+      ]);
+      this.adminHealth = health;
+      this.adminConfig = config;
+      this.adminUsers = Array.isArray(users?.items) ? users.items : [];
+      this.adminAudit = Array.isArray(audit?.items) ? audit.items : [];
+      this.adminLoaded = true;
+    } catch (err) {
+      this.adminError = this.formatAuthError(err);
+    } finally {
+      this.adminLoading = false;
+      this.render();
+    }
+  }
+
   private buildMentionsJson(text: string, conversationType: string): string | null {
     const matched = MENTION_CANDIDATES.filter(
       (candidate) =>
@@ -1173,7 +1381,8 @@ export class YusuoAppShell {
     const st = this.status;
     const currentTls = st?.tls_profile ?? "x25519mlkem768";
     const serverUrl = st?.server_url ?? "https://yusuo.online";
-
+    const isRegister = this.authMode === "register";
+    const busy = this.authBusy;
     return `
       <main class="login-stage">
         <section class="login-card" aria-labelledby="login-heading">
@@ -1187,38 +1396,63 @@ export class YusuoAppShell {
             </div>
           </div>
 
+          <div class="auth-tabs" role="tablist" aria-label="登录或注册账号">
+            <button type="button" role="tab" class="auth-tab" data-auth-mode="login" aria-selected="${!isRegister}">登录</button>
+            <button type="button" role="tab" class="auth-tab" data-auth-mode="register" aria-selected="${isRegister}">注册新账号</button>
+          </div>
+
           <div class="field-row">
             <label class="field-label" for="login-server">服务端入口（支持域名与 IP 双协议）</label>
-            <input id="login-server" class="field-control" type="url" value="${escapeHtml(serverUrl)}" />
+            <input id="login-server" class="field-control" type="url" value="${escapeHtml(serverUrl)}" readonly />
           </div>
 
           <div class="field-row">
             <span class="field-label">传输层抗量子 TLS 算法选择</span>
             <div class="segmented-row" role="group" aria-label="抗量子 TLS 传输栈">
-              <button type="button" class="seg-btn" data-login-tls="x25519mlkem768" aria-pressed="${currentTls === "x25519mlkem768"}">
+              <button type="button" class="seg-btn" data-login-tls="x25519mlkem768" aria-pressed="${currentTls === "x25519mlkem768"}" ${busy ? "disabled" : ""}>
                 X25519MLKEM768 (:443 推荐)
               </button>
-              <button type="button" class="seg-btn" data-login-tls="x25519-polarlac" aria-pressed="${currentTls === "x25519-polarlac"}">
+              <button type="button" class="seg-btn" data-login-tls="x25519-polarlac" aria-pressed="${currentTls === "x25519-polarlac"}" ${busy ? "disabled" : ""}>
                 X25519 + Polar-LAC (:8443 实验)
               </button>
             </div>
           </div>
 
-          <div class="field-row">
-            <label class="field-label" for="login-user">账号</label>
-            <input id="login-user" class="field-control" type="text" value="admin" autocomplete="username" />
-          </div>
-
-          <div class="field-row">
-            <label class="field-label" for="login-pass">口令</label>
-            <input id="login-pass" class="field-control" type="password" placeholder="输入账号密码或进入本地离线模式" autocomplete="current-password" />
-          </div>
-
-          <div style="display:flex;gap:0.55rem;flex-wrap:wrap;margin-top:0.35rem;">
-            <button type="button" class="btn-primary" id="btn-enter-workspace" style="flex:1;">
-              确认 TLS 配置并进入工作台
+          <form id="auth-form" class="auth-form" novalidate>
+            <div class="field-row">
+              <label class="field-label" for="login-user">账号 / 用户名</label>
+              <input id="login-user" class="field-control" type="text" value="${escapeHtml(this.authUsername)}" placeholder="3–64 位字母、数字或 _ . -" autocomplete="username" maxlength="64" />
+            </div>
+            ${
+              isRegister
+                ? `<div class="field-row">
+                     <label class="field-label" for="login-display-name">昵称</label>
+                     <input id="login-display-name" class="field-control" type="text" value="${escapeHtml(this.authDisplayName)}" placeholder="显示给好友的昵称" autocomplete="nickname" maxlength="64" />
+                   </div>`
+                : ""
+            }
+            <div class="field-row">
+              <label class="field-label" for="login-pass">口令</label>
+              <input id="login-pass" class="field-control" type="password" value="${escapeHtml(this.authPassword)}" placeholder="${isRegister ? "至少 10 位口令" : "输入账号口令"}" autocomplete="${isRegister ? "new-password" : "current-password"}" maxlength="128" />
+            </div>
+            ${
+              isRegister
+                ? `<div class="field-row">
+                     <label class="field-label" for="login-confirm">确认口令</label>
+                     <input id="login-confirm" class="field-control" type="password" value="${escapeHtml(this.authConfirm)}" placeholder="再次输入口令" autocomplete="new-password" maxlength="128" />
+                   </div>`
+                : ""
+            }
+            ${this.authError ? `<p class="auth-error" role="alert">${escapeHtml(this.authError)}</p>` : ""}
+            <button type="submit" class="btn-primary auth-submit" id="btn-auth-submit" ${busy ? "disabled" : ""}>
+              ${busy ? "正在连接云端…" : isRegister ? "注册并登录" : "登录并进入工作台"}
             </button>
+          </form>
+          <div class="auth-foot">
+            <button type="button" class="link-btn" id="btn-auth-switch" ${busy ? "disabled" : ""}>${isRegister ? "已有账号？去登录" : "没有账号？立即注册"}</button>
+            <button type="button" class="link-btn" id="btn-enter-offline" ${busy ? "disabled" : ""}>暂不登录，继续本地离线体验</button>
           </div>
+          <p class="settings-hint" style="margin:0;">登录令牌仅保存在本机内存（15 分钟短效），口令不会落盘；本地 SQLite 聊天记录与草稿保持不变。</p>
         </section>
       </main>
     `;
@@ -1672,6 +1906,84 @@ export class YusuoAppShell {
   }
 
   private renderDriveView(): string {
+    if (!this.status?.logged_in) {
+      return `
+        <section class="main-pane" aria-label="5 GB 个人云盘">
+          <header class="pane-header">
+            <div>
+              <h1 class="pane-title">个人 5 GB 永久云盘</h1>
+              <div class="pane-subtitle">访问模式：server_proxy（私有读写桶，仅服务端内网代理，客户端零直连暴露）</div>
+            </div>
+          </header>
+          <div class="page-scroll">
+            <div class="favorites-empty">
+              <span class="favorites-empty-icon" aria-hidden="true">☁️</span>
+              <strong>登录后查看云端个人云盘</strong>
+              <p>登录云端账号后，客户端将通过 /v1/files 服务端代理读取你的 5 GB 个人云盘配额与文件列表。</p>
+              <button type="button" class="btn-primary" data-goto-login>去登录</button>
+            </div>
+          </div>
+        </section>
+      `;
+    }
+    const quota = this.driveQuota;
+    const quotaBytes = quota?.quota_bytes ?? 0;
+    const usedBytes = quota?.used_bytes ?? 0;
+    const reservedBytes = quota?.reserved_bytes ?? 0;
+    const availableBytes = quota?.available_bytes ?? 0;
+    const usedPct = quotaBytes > 0 ? Math.min(100, (usedBytes / quotaBytes) * 100) : 0;
+    const fileRows = this.driveFiles
+      .map((file) => {
+        const updatedMs = new Date(file.updated_at).getTime();
+        const icon = file.is_folder
+          ? "📁"
+          : file.is_vault
+            ? "🔐"
+            : file.status !== "active"
+              ? "🗑️"
+              : "📄";
+        const sub = file.is_folder
+          ? "文件夹"
+          : `${file.mime_type ?? "application/octet-stream"} · ${formatBytes(file.size_bytes)} · ${file.status}`;
+        return `
+          <div class="drive-file-row">
+            <span class="drive-file-icon" aria-hidden="true">${icon}</span>
+            <div class="drive-file-main">
+              <span class="drive-file-name">${escapeHtml(file.name)}</span>
+              <span class="drive-file-sub">${escapeHtml(sub)}</span>
+            </div>
+            <span class="drive-file-meta">${Number.isFinite(updatedMs) ? formatDateTime(updatedMs) : ""}</span>
+          </div>
+        `;
+      })
+      .join("");
+    const body = this.driveError
+      ? `<div class="cloud-error-banner" role="alert"><strong>云盘加载失败：</strong>${escapeHtml(this.driveError)} <button type="button" class="btn-secondary" id="btn-drive-retry">重试</button></div>`
+      : !this.driveLoaded
+        ? `<p class="settings-empty">正在通过服务端代理读取 5 GB 个人云盘…</p>`
+        : `
+          <div class="panel-section">
+            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;flex-wrap:wrap;">
+              <strong>配额使用概览（服务端 FOR UPDATE 强一致行锁）</strong>
+              <span style="font-family:var(--font-mono);font-size:0.84rem;">${formatBytes(usedBytes)} / ${formatBytes(quotaBytes)}</span>
+            </div>
+            <div class="meter-track"><div class="meter-fill" style="inline-size:${usedPct.toFixed(1)}%;"></div></div>
+            <div class="panel-grid">
+              <div class="stat-tile"><span class="stat-label">已用配额（含回收站）</span><span class="stat-value">${formatBytes(usedBytes)}</span></div>
+              <div class="stat-tile"><span class="stat-label">上传预占</span><span class="stat-value">${formatBytes(reservedBytes)}</span></div>
+              <div class="stat-tile"><span class="stat-label">可用剩余</span><span class="stat-value">${formatBytes(availableBytes)}</span></div>
+              <div class="stat-tile"><span class="stat-label">存储访问模式</span><span class="stat-value">${escapeHtml(quota?.access_mode ?? "server_proxy")}</span></div>
+            </div>
+          </div>
+          <div class="panel-section">
+            <h2 class="panel-heading">云盘文件（${this.driveFiles.length}）</h2>
+            ${
+              this.driveFiles.length > 0
+                ? `<div class="drive-file-list">${fileRows}</div>`
+                : `<p class="settings-empty">云盘里还没有文件。可在服务端通过 /v1/files/uploads/init 上传文件后刷新查看。</p>`
+            }
+          </div>
+        `;
     return `
       <section class="main-pane" aria-label="5 GB 个人云盘">
         <header class="pane-header">
@@ -1679,22 +1991,9 @@ export class YusuoAppShell {
             <h1 class="pane-title">个人 5 GB 永久云盘</h1>
             <div class="pane-subtitle">访问模式：server_proxy（私有读写桶，仅服务端内网代理，客户端零直连暴露）</div>
           </div>
-          <button type="button" class="btn-primary" id="btn-drive-hint">发起分片上传</button>
+          <button type="button" class="btn-primary" id="btn-drive-refresh" ${this.driveLoading ? "disabled" : ""}>${this.driveLoading ? "加载中…" : "刷新云盘"}</button>
         </header>
-        <div class="page-scroll">
-          <div class="panel-section">
-            <div style="display:flex;justify-content:space-between;align-items:center;gap:0.75rem;">
-              <strong>配额使用概览（PostgreSQL FOR UPDATE 强一致行锁）</strong>
-              <span style="font-family:var(--font-mono);font-size:0.84rem;">0.62 GiB / 5.00 GiB</span>
-            </div>
-            <div class="meter-track"><div class="meter-fill" style="inline-size:12.4%;"></div></div>
-            <div class="panel-grid">
-              <div class="stat-tile"><span class="stat-label">同用户 SHA-256 秒传</span><span class="stat-value">已启用</span></div>
-              <div class="stat-tile"><span class="stat-label">回收站保护期</span><span class="stat-value">14 天</span></div>
-              <div class="stat-tile"><span class="stat-label">量子保险箱密文</span><span class="stat-value">X25519+ML-KEM</span></div>
-            </div>
-          </div>
-        </div>
+        <div class="page-scroll drive-scroll">${body}</div>
       </section>
     `;
   }
@@ -1717,51 +2016,102 @@ export class YusuoAppShell {
             <h1 class="pane-title">云端 AI 助手</h1>
             <div class="pane-subtitle">经 POST /v1/ai/chat SSE 流式转发 · 唯一托管 OpenAI 兼容 Key</div>
           </div>
+          <span class="role-chip">${this.status?.logged_in ? `已登录 · ${escapeHtml(this.status.current_username ?? "")}` : "未登录"}</span>
         </header>
-        <div class="message-stream">${items}</div>
+        <div class="message-stream" id="ai-stream">
+          ${items || `<p class="settings-empty">向云端 AI 提问（代码评审、运维排障、总结）。回答经唯一云端 OpenAI 兼容网关返回，并计入你的每日额度。</p>`}
+          ${this.aiBusy ? `<article class="msg-row"><div class="msg-head"><span>语梭云端 AI</span></div><div class="msg-bubble">正在思考中…</div></article>` : ""}
+        </div>
+        ${this.aiError ? `<p class="auth-error" role="alert" style="margin:0 1.25rem;">${escapeHtml(this.aiError)}</p>` : ""}
         <form class="composer-bar" id="ai-form">
-          <input id="ai-input" class="field-control" style="flex:1;" type="text" placeholder="向云端 AI 提问（代码评审、运维排障、总结）..." value="${escapeHtml(this.aiPrompt)}" />
-          <button type="submit" class="btn-primary">发送</button>
+          <input id="ai-input" class="field-control" style="flex:1;" type="text" placeholder="${this.status?.logged_in ? "向云端 AI 提问（代码评审、运维排障、总结）..." : "请先登录云端账号后使用 AI 助手"}" value="${escapeHtml(this.aiPrompt)}" ${this.aiBusy ? "disabled" : ""} />
+          <button type="submit" class="btn-primary" ${this.aiBusy || !this.status?.logged_in ? "disabled" : ""}>${this.aiBusy ? "生成中…" : "发送"}</button>
         </form>
       </section>
     `;
   }
 
   private renderAdminView(): string {
-    return `
-      <section class="main-pane" aria-label="超级管理员控制台">
+    const header = `
         <header class="pane-header">
           <div>
             <h1 class="pane-title">超级管理员控制台</h1>
-            <div class="pane-subtitle">所有写操作强校验 Ed25519 + ML-DSA-65 二次签名并落盘不可篡改审计表</div>
+            <div class="pane-subtitle">云端真实数据 · 写操作需 Ed25519 + ML-DSA-65 二次签名（Stage 9 能力）</div>
           </div>
+          <button type="button" class="btn-primary" id="btn-admin-refresh" ${this.adminLoading ? "disabled" : ""}>${this.adminLoading ? "加载中…" : "刷新数据"}</button>
         </header>
+    `;
+    const health = this.adminHealth;
+    const config = this.adminConfig;
+    if (!this.adminLoaded || !health || !config) {
+      const body = this.adminError
+        ? `<div class="cloud-error-banner" role="alert"><strong>加载超管数据失败：</strong>${escapeHtml(this.adminError)} <button type="button" class="btn-secondary" id="btn-admin-retry">重试</button></div>`
+        : `<p class="settings-empty">正在读取超管系统健康、AI 配置、用户清单与审计日志…</p>`;
+      return `<section class="main-pane" aria-label="超级管理员控制台">${header}<div class="page-scroll">${body}</div></section>`;
+    }
+    const ratioPercent = Math.min(100, health.storage_bucket_usage_ratio * 100);
+    const userRows = this.adminUsers
+      .map(
+        (user) => `
+          <div class="manage-conv-row">
+            <div class="manage-conv-info">
+              <div class="manage-conv-title">${escapeHtml(user.display_name)} <span class="settings-hint">@${escapeHtml(user.username)}</span></div>
+              <div class="manage-conv-sub">${escapeHtml(user.role)} · ${escapeHtml(user.status)} · 云盘 ${formatBytes(user.drive_used_bytes)} / ${formatBytes(user.drive_quota_bytes)}${user.must_change_password ? " · 待首次改密" : ""}</div>
+            </div>
+          </div>
+        `,
+      )
+      .join("");
+    const auditRows = this.adminAudit
+      .map(
+        (log) => `
+          <div class="manage-conv-row">
+            <div class="manage-conv-info">
+              <div class="manage-conv-title">${escapeHtml(log.action)}</div>
+              <div class="manage-conv-sub">${escapeHtml(log.target_type)}:${escapeHtml(log.target_id)}${log.tls_group ? ` · ${escapeHtml(log.tls_group)}` : ""}${log.has_hybrid_signature ? " · 混合签名" : ""}</div>
+            </div>
+            <span class="settings-hint">${formatDateTime(new Date(log.created_at).getTime() || Date.now())}</span>
+          </div>
+        `,
+      )
+      .join("");
+    return `
+      <section class="main-pane" aria-label="超级管理员控制台">
+        ${header}
         <div class="page-scroll">
           <div class="panel-section">
-            <h2 style="font-size:0.96rem;">100 GB 私有对象存储四级水位与服务健康</h2>
+            <h2 style="font-size:0.96rem;">100 GB 私有对象存储水位与服务健康</h2>
+            <div class="meter-track"><div class="meter-fill" style="inline-size:${ratioPercent.toFixed(1)}%;"></div></div>
             <div class="panel-grid">
-              <div class="stat-tile"><span class="stat-label">对象存储模式</span><span class="stat-value">server_proxy</span></div>
-              <div class="stat-tile"><span class="stat-label">总桶水位状态</span><span class="stat-value" style="color:var(--accent-secure);">normal (18.4%)</span></div>
-              <div class="stat-tile"><span class="stat-label">APScheduler 清理引擎</span><span class="stat-value">5 Jobs 运行中</span></div>
-              <div class="stat-tile"><span class="stat-label">最后 1 个活跃超管保护</span><span class="stat-value">已锁定</span></div>
+              <div class="stat-tile"><span class="stat-label">数据库 / 存储</span><span class="stat-value">${health.database_ready ? "就绪" : "异常"} / ${health.storage_ready ? "就绪" : "异常"}</span></div>
+              <div class="stat-tile"><span class="stat-label">对象存储后端 / 模式</span><span class="stat-value">${escapeHtml(health.storage_backend)} · ${escapeHtml(health.storage_access_mode)}</span></div>
+              <div class="stat-tile"><span class="stat-label">总桶水位（${escapeHtml(health.storage_watermark_level)}）</span><span class="stat-value">${formatBytes(health.storage_bucket_used_bytes)} / ${formatBytes(health.storage_bucket_capacity_bytes)} · ${ratioPercent.toFixed(1)}%</span></div>
+              <div class="stat-tile"><span class="stat-label">APScheduler 清理引擎</span><span class="stat-value">${health.scheduler_running ? "运行中" : "已停止"}</span></div>
+              <div class="stat-tile"><span class="stat-label">用户（活跃 / 超管）</span><span class="stat-value">${health.total_users} / ${health.active_users} / ${health.active_super_admins}</span></div>
+              <div class="stat-tile"><span class="stat-label">活跃设备 / 审计日志</span><span class="stat-value">${health.active_devices} / ${health.audit_log_count}</span></div>
+              <div class="stat-tile"><span class="stat-label">AI 网关</span><span class="stat-value">${health.ai_enabled ? "已启用" : "未启用"} · ${escapeHtml(health.ai_default_model)}</span></div>
+              <div class="stat-tile"><span class="stat-label">宿主机磁盘</span><span class="stat-value">${typeof health.host_disk_free_gb === "number" ? `剩余 ${health.host_disk_free_gb.toFixed(1)} GiB` : "—"}</span></div>
             </div>
           </div>
           <div class="panel-section">
-            <h2 style="font-size:0.96rem;">唯一云端 OpenAI 兼容提供商热配置（无需重启）</h2>
+            <h2 style="font-size:0.96rem;">唯一云端 OpenAI 兼容提供商配置（只读 · 脱敏）</h2>
             <div class="panel-grid">
-              <div class="field-row">
-                <label class="field-label" for="admin-base-url">Base URL</label>
-                <input id="admin-base-url" class="field-control" value="https://api.deepseek.com/v1" />
-              </div>
-              <div class="field-row">
-                <label class="field-label" for="admin-model">默认模型</label>
-                <input id="admin-model" class="field-control" value="deepseek-chat" />
-              </div>
+              <div class="stat-tile"><span class="stat-label">启用状态</span><span class="stat-value">${config.enabled ? "已启用" : "未启用"}</span></div>
+              <div class="stat-tile"><span class="stat-label">供应商预设</span><span class="stat-value">${escapeHtml(config.provider_preset)}</span></div>
+              <div class="stat-tile"><span class="stat-label">默认模型</span><span class="stat-value">${escapeHtml(config.default_model)}</span></div>
+              <div class="stat-tile"><span class="stat-label">API Key</span><span class="stat-value">${config.has_api_key ? escapeHtml(config.api_key_masked ?? "已配置（脱敏）") : "未配置"}</span></div>
+              <div class="stat-tile"><span class="stat-label">Base URL</span><span class="stat-value stat-value-wrap">${escapeHtml(config.base_url)}</span></div>
+              <div class="stat-tile"><span class="stat-label">每日用户限额</span><span class="stat-value">${config.daily_user_request_limit ?? "—"} 次 / ${config.daily_user_token_limit ?? "—"} tokens</span></div>
             </div>
-            <div style="display:flex;gap:0.55rem;flex-wrap:wrap;">
-              <button type="button" class="btn-primary" id="btn-admin-save-hint">经 ML-DSA 二次签名保存并热生效</button>
-              <button type="button" class="btn-secondary" id="btn-admin-cleanup-hint">触发 SOP 2 立即清理</button>
-            </div>
+            <p class="settings-hint">热更新配置、立即清理与用户管理写入均需设备 Ed25519 + ML-DSA-65 混合二次签名；客户端签名能力将在 Stage 9 接入，当前控制台为云端实时只读视图。</p>
+          </div>
+          <div class="panel-section">
+            <h2 class="panel-heading">全站用户（${this.adminUsers.length}）</h2>
+            <div class="manage-conv-list">${userRows || `<p class="settings-empty">暂无用户</p>`}</div>
+          </div>
+          <div class="panel-section">
+            <h2 class="panel-heading">安全审计日志（最近 ${this.adminAudit.length} 条）</h2>
+            <div class="manage-conv-list">${auditRows || `<p class="settings-empty">暂无审计日志</p>`}</div>
           </div>
         </div>
       </section>
@@ -1792,7 +2142,14 @@ export class YusuoAppShell {
             <h1 class="pane-title">我</h1>
             <div class="pane-subtitle">个人资料、消息与客户端偏好</div>
           </div>
-          <button type="button" class="btn-secondary" data-open-settings="general">打开设置</button>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <button type="button" class="btn-secondary" data-open-settings="general">打开设置</button>
+            ${
+              st?.logged_in
+                ? `<button type="button" class="btn-secondary" data-logout-account>退出登录</button>`
+                : `<button type="button" class="btn-primary" data-goto-login>去登录</button>`
+            }
+          </div>
         </header>
         <div class="me-layout">
           <div class="me-content">
@@ -2551,11 +2908,46 @@ export class YusuoAppShell {
       });
     });
 
-    this.root.querySelector<HTMLButtonElement>("#btn-enter-workspace")?.addEventListener("click", () => {
+    this.root.querySelectorAll<HTMLButtonElement>("[data-auth-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const mode = btn.dataset.authMode === "register" ? "register" : "login";
+        if (this.authMode === mode) return;
+        this.authMode = mode;
+        this.authError = "";
+        this.render();
+      });
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-auth-switch")?.addEventListener("click", () => {
+      this.authMode = this.authMode === "login" ? "register" : "login";
+      this.authError = "";
+      this.render();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-enter-offline")?.addEventListener("click", () => {
       this.showLoginScreen = false;
       this.render();
-      this.showToast(`已启用 ${this.status?.tls_profile ?? "x25519mlkem768"} 通道进入工作台`);
+      this.showToast("已进入本地离线体验模式，未登录云端账号");
     });
+    const bindValue = (selector: string, apply: (value: string) => void): void => {
+      const el = this.root.querySelector<HTMLInputElement>(selector);
+      el?.addEventListener("input", () => apply(el.value));
+    };
+    bindValue("#login-user", (value) => {
+      this.authUsername = value;
+    });
+    bindValue("#login-pass", (value) => {
+      this.authPassword = value;
+    });
+    bindValue("#login-display-name", (value) => {
+      this.authDisplayName = value;
+    });
+    bindValue("#login-confirm", (value) => {
+      this.authConfirm = value;
+    });
+    this.root.querySelector<HTMLFormElement>("#auth-form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submitAuthForm();
+    });
+    this.root.querySelector<HTMLInputElement>("#login-user")?.focus();
   }
 
   private bindProfileDialogEvents(): void {
@@ -2868,7 +3260,34 @@ export class YusuoAppShell {
           this.mobileInThread = false;
         }
         this.render();
+        if (nextTab === "drive" && this.status?.logged_in) void this.loadDrive();
+        if (nextTab === "admin" && this.isSuperAdmin()) void this.loadAdmin();
       });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-goto-login]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.showLoginScreen = true;
+        this.authError = "";
+        this.render();
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-logout-account]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        void this.logoutToLogin();
+      });
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-drive-refresh")?.addEventListener("click", () => {
+      void this.loadDrive();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-drive-retry")?.addEventListener("click", () => {
+      void this.loadDrive();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-admin-refresh")?.addEventListener("click", () => {
+      void this.loadAdmin();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-admin-retry")?.addEventListener("click", () => {
+      void this.loadAdmin();
     });
 
     this.root.querySelector<HTMLButtonElement>("#btn-rail-tls")?.addEventListener("click", () => {
@@ -3499,30 +3918,10 @@ export class YusuoAppShell {
       }
     });
 
-    // AI 面板交互
+    // AI 面板：经核心聚合调用云端唯一 OpenAI 网关（POST /v1/ai/chat）。
     this.root.querySelector<HTMLFormElement>("#ai-form")?.addEventListener("submit", (e) => {
       e.preventDefault();
-      const input = this.root.querySelector<HTMLInputElement>("#ai-input");
-      if (!input || !input.value.trim()) return;
-      const q = input.value.trim();
-      this.aiTranscript.push({ role: "user", text: q });
-      this.aiTranscript.push({
-        role: "assistant",
-        text: `已收到请求（\`${q.slice(0, 32)}\`）。连接真实云端后将经 \`POST /v1/ai/chat\` 流式返回模型输出。`,
-      });
-      this.aiPrompt = "";
-      this.render();
-    });
-
-    // 云盘/超管演示反馈
-    this.root.querySelector<HTMLButtonElement>("#btn-drive-hint")?.addEventListener("click", () => {
-      this.showToast("将通过 POST /v1/files/uploads/init 经服务端内网代理写入私有桶");
-    });
-    this.root.querySelector<HTMLButtonElement>("#btn-admin-save-hint")?.addEventListener("click", () => {
-      this.showToast("已触发 PUT /v1/admin/ai-config（需设备 Ed25519 + ML-DSA-65 二次签名）");
-    });
-    this.root.querySelector<HTMLButtonElement>("#btn-admin-cleanup-hint")?.addEventListener("click", () => {
-      this.showToast("已触发 POST /v1/admin/system/cleanup-now 双层清理任务");
+      void this.submitAiPrompt();
     });
 
     // 设置：3 态主题切换（Modern Web Guidance）

@@ -112,7 +112,35 @@ struct SessionMemoryState {
     user_id: Option<String>,
     username: Option<String>,
     role: Option<String>,
+    display_name: Option<String>,
+    must_change_password: bool,
+    token_expires_at_ms: Option<i64>,
     local_api_address: Option<String>,
+}
+
+/// 标准 Base64（带 `=` 填充）编码，用于构造设备公钥注册载荷。
+fn base64_encode(bytes: &[u8]) -> String {
+    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+    let mut out = String::with_capacity(bytes.len().div_ceil(3) * 4);
+    for chunk in bytes.chunks(3) {
+        let b0 = chunk[0] as u32;
+        let b1 = chunk.get(1).copied().unwrap_or(0) as u32;
+        let b2 = chunk.get(2).copied().unwrap_or(0) as u32;
+        let triple = (b0 << 16) | (b1 << 8) | b2;
+        out.push(ALPHABET[((triple >> 18) & 63) as usize] as char);
+        out.push(ALPHABET[((triple >> 12) & 63) as usize] as char);
+        out.push(if chunk.len() > 1 {
+            ALPHABET[((triple >> 6) & 63) as usize] as char
+        } else {
+            '='
+        });
+        out.push(if chunk.len() > 2 {
+            ALPHABET[(triple & 63) as usize] as char
+        } else {
+            '='
+        });
+    }
+    out
 }
 
 /// 语梭跨端共享本地核心实例。
@@ -217,16 +245,293 @@ impl YusuoCore {
             guard.user_id = None;
             guard.username = None;
             guard.role = None;
+            guard.display_name = None;
+            guard.must_change_password = false;
+            guard.token_expires_at_ms = None;
         }
+    }
+
+    /// 读取当前活动会话的云端令牌；未登录或已过期时返回 `401 UNAUTHORIZED`。
+    fn require_active_token(&self) -> CoreResult<String> {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+        let token = guard.access_token.clone().ok_or_else(|| {
+            CoreError::Unauthorized("尚未登录云端账号，请先登录后再试。".to_string())
+        })?;
+        if let Some(expires_at) = guard.token_expires_at_ms {
+            if Utc::now().timestamp_millis() >= expires_at {
+                return Err(CoreError::Unauthorized(
+                    "登录会话已过期，请重新登录。".to_string(),
+                ));
+            }
+        }
+        Ok(token)
+    }
+
+    /// 要求当前会话具备超级管理员角色（服务端仍会再次强制鉴权）。
+    fn require_super_admin(&self) -> CoreResult<()> {
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+        match guard.role.as_deref() {
+            Some("super_admin") => Ok(()),
+            _ => Err(CoreError::Forbidden(
+                "仅超级管理员可访问该管理接口。".to_string(),
+            )),
+        }
+    }
+
+    /// 生成并持久化本机设备注册身份（设备 ID + 公钥注册载荷）。
+    ///
+    /// TODO(P3): 当前阶段仅生成与服务端 Schema 长度一致的设备公钥占位；
+    /// 真实 Ed25519 密钥对生成与 ML-DSA-65 签名在 Stage 9 `openHiTLS` 能力令牌中替换。
+    pub fn ensure_device_identity(&self) -> CoreResult<Value> {
+        if let Some(raw) = self.store.get_config("device.identity")? {
+            if let Ok(existing) = serde_json::from_str::<Value>(&raw) {
+                if existing.get("device_id").is_some()
+                    && existing.get("ed25519_pub").is_some()
+                    && existing.get("mldsa65_pub").is_some()
+                {
+                    return Ok(existing);
+                }
+            }
+        }
+        let platform = match self.platform {
+            PlatformKind::Mobile => {
+                if cfg!(target_os = "ios") {
+                    "ios"
+                } else {
+                    "android"
+                }
+            }
+            PlatformKind::Desktop => {
+                if cfg!(target_os = "macos") {
+                    "macos"
+                } else {
+                    "windows"
+                }
+            }
+        };
+        let mut ed25519_pub = Vec::with_capacity(32);
+        while ed25519_pub.len() < 32 {
+            ed25519_pub.extend_from_slice(Uuid::now_v7().as_bytes());
+        }
+        ed25519_pub.truncate(32);
+        let mut mldsa65_pub = Vec::with_capacity(1952);
+        while mldsa65_pub.len() < 1952 {
+            mldsa65_pub.extend_from_slice(Uuid::now_v7().as_bytes());
+        }
+        mldsa65_pub.truncate(1952);
+        let identity = json!({
+            "device_id": Uuid::now_v7().to_string(),
+            "platform": platform,
+            "device_name": format!("语梭 {} 客户端", if platform == "ios" || platform == "android" { "移动端" } else { "桌面端" }),
+            "ed25519_pub": base64_encode(&ed25519_pub),
+            "mldsa65_pub": base64_encode(&mldsa65_pub),
+            "allow_p2p": true,
+        });
+        self.store
+            .set_config("device.identity", &identity.to_string())?;
+        Ok(identity)
+    }
+
+    /// 注册普通用户账号（成功后由 UI 继续调用 `login_with_password` 完成自动登录）。
+    pub async fn register_account(
+        &self,
+        username: &str,
+        password: &str,
+        display_name: &str,
+        email: Option<&str>,
+    ) -> CoreResult<Value> {
+        let username = username.trim();
+        let display_name = display_name.trim();
+        if !(3..=64).contains(&username.len())
+            || !username
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '_' | '.' | '-'))
+        {
+            return Err(CoreError::Validation(
+                "用户名需为 3–64 位字母、数字或 _ . -".to_string(),
+            ));
+        }
+        if !(10..=128).contains(&password.len()) {
+            return Err(CoreError::Validation("口令长度需为 10–128 位".to_string()));
+        }
+        if display_name.is_empty() || display_name.chars().count() > 64 {
+            return Err(CoreError::Validation(
+                "昵称不能为空且不超过 64 个字符".to_string(),
+            ));
+        }
+        let registered = self
+            .cloud
+            .register_account(username, password, display_name, email)
+            .await?;
+        self.emit_local_event(
+            "auth.registered",
+            json!({ "username": username, "user_id": registered.get("id") }),
+        );
+        Ok(registered)
+    }
+
+    /// 使用账号口令登录云端并写入内存会话（15 分钟短效令牌，不落盘明文）。
+    pub async fn login_with_password(
+        &self,
+        username: &str,
+        password: &str,
+    ) -> CoreResult<SystemStatus> {
+        let username = username.trim();
+        if username.is_empty() || password.is_empty() {
+            return Err(CoreError::Validation("请输入账号与口令".to_string()));
+        }
+        let device = self.ensure_device_identity()?;
+        let result = self
+            .cloud
+            .password_login(username, password, device)
+            .await?;
+        let user = &result.user;
+        let user_id = user
+            .get("id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let resolved_username = user
+            .get("username")
+            .and_then(Value::as_str)
+            .unwrap_or(username)
+            .to_string();
+        let role = user
+            .get("role")
+            .and_then(Value::as_str)
+            .unwrap_or("user")
+            .to_string();
+        let display_name = user
+            .get("display_name")
+            .and_then(Value::as_str)
+            .map(ToString::to_string);
+        let must_change_password = user
+            .get("must_change_password")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let expires_at_ms =
+            Utc::now().timestamp_millis() + result.expires_in_seconds.max(1) * 1_000;
+        {
+            let mut guard = self
+                .session
+                .write()
+                .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+            guard.access_token = Some(result.access_token);
+            guard.user_id = Some(user_id);
+            guard.username = Some(resolved_username.clone());
+            guard.role = Some(role.clone());
+            guard.display_name = display_name;
+            guard.must_change_password = must_change_password;
+            guard.token_expires_at_ms = Some(expires_at_ms);
+        }
+        self.emit_local_event(
+            "auth.login",
+            json!({
+                "username": resolved_username,
+                "role": role,
+                "must_change_password": must_change_password,
+                "expires_at_ms": expires_at_ms,
+            }),
+        );
+        self.system_status()
+    }
+
+    /// 登出当前云端会话：通知服务端注销令牌并清除本机内存会话（本地聊天记录保留）。
+    pub async fn logout(&self) -> CoreResult<()> {
+        let token = self
+            .session
+            .read()
+            .ok()
+            .and_then(|guard| guard.access_token.clone());
+        if let Some(token) = token {
+            // OPS: 网络异常不阻塞本地登出；令牌本身 15 分钟自动过期。
+            let _ = self.cloud.logout(&token).await;
+        }
+        self.clear_active_session();
+        self.emit_local_event("auth.logout", json!({}));
+        Ok(())
+    }
+
+    /// 读取云端 5 GB 个人云盘文件列表与配额（需要已登录）。
+    pub async fn list_drive_files(&self) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.cloud.list_drive_files(&token).await
+    }
+
+    /// 聚合调用云端唯一 AI 网关（需要已登录，返回 `content/model/total_tokens`）。
+    pub async fn ai_chat_collect(&self, messages: Value) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        let Some(items) = messages.as_array() else {
+            return Err(CoreError::Validation(
+                "AI 对话 messages 必须是消息数组".to_string(),
+            ));
+        };
+        if items.is_empty() || items.len() > 64 {
+            return Err(CoreError::Validation(
+                "AI 对话消息数量需为 1–64 条".to_string(),
+            ));
+        }
+        for item in items {
+            let content = item.get("content").and_then(Value::as_str).unwrap_or("");
+            if content.trim().is_empty() || content.chars().count() > 32_000 {
+                return Err(CoreError::Validation(
+                    "AI 对话消息内容不能为空且不超过 32000 字符".to_string(),
+                ));
+            }
+        }
+        self.cloud.ai_chat_collect(&token, messages).await
+    }
+
+    /// 超管读取系统健康与对象存储水位。
+    pub async fn admin_system_health(&self) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_system_health(&token).await
+    }
+
+    /// 超管读取唯一 AI 提供商脱敏配置。
+    pub async fn admin_ai_config(&self) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_ai_config(&token).await
+    }
+
+    /// 超管分页检索全站用户。
+    pub async fn admin_list_users(&self, limit: usize) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_list_users(&token, limit).await
+    }
+
+    /// 超管检索全站安全审计日志。
+    pub async fn admin_audit_logs(&self, limit: usize) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_audit_logs(&token, limit).await
     }
 
     /// 返回完整系统实时状态快照（供 `GET /v1/system/status`、CLI 与 UI 顶栏使用）。
     pub fn system_status(&self) -> CoreResult<SystemStatus> {
-        let session = self
+        let mut session = self
             .session
             .read()
             .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?
             .clone();
+        let expired = session
+            .token_expires_at_ms
+            .map(|expires_at| Utc::now().timestamp_millis() >= expires_at)
+            .unwrap_or(false);
+        // OPS: 15 分钟短效令牌过期后自动退回未登录态，本地 SQLite 消息与草稿保持完整。
+        if expired {
+            self.clear_active_session();
+            session = SessionMemoryState::default();
+        }
         let tls_profile = self.store.get_tls_profile()?;
         let local_sync_cursor = self.store.get_sync_cursor()?;
         let media_cache = self.media_cache.stats()?;
@@ -238,6 +543,9 @@ impl YusuoCore {
             logged_in: session.access_token.is_some(),
             current_username: session.username,
             current_role: session.role,
+            display_name: session.display_name,
+            must_change_password: session.must_change_password,
+            token_expires_at_ms: session.token_expires_at_ms,
             local_sync_cursor,
             tls_profile,
             negotiated_tls_group: self.cloud.last_negotiated_tls_group(),
