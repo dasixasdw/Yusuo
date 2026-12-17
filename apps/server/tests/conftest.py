@@ -74,6 +74,7 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
         UserFavorite,
         UserSticker,
     )
+    from yusuo_server.modules.sandbox.models import GroupSandbox, SandboxExecLog
     from yusuo_server.modules.storage.models import ChatAttachment, DriveFile
     from yusuo_server.modules.sync.models import SyncEvent
     from yusuo_server.modules.users.models import User
@@ -101,6 +102,8 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     assert GroupJoinRequest.__tablename__ == "group_join_requests"
     assert UserFavorite.__tablename__ == "user_favorites"
     assert UserSticker.__tablename__ == "user_stickers"
+    assert GroupSandbox.__tablename__ == "group_sandboxes"
+    assert SandboxExecLog.__tablename__ == "sandbox_exec_logs"
 
     engine = build_async_engine(test_settings)
     async with engine.begin() as conn:

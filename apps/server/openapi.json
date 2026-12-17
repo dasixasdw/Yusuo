@@ -3548,6 +3548,78 @@
         "title": "RevokeDeviceRequest",
         "type": "object"
       },
+      "SandboxExecRequest": {
+        "description": "`/terminal` 指令执行请求体。",
+        "properties": {
+          "command": {
+            "maxLength": 4096,
+            "minLength": 1,
+            "title": "Command",
+            "type": "string"
+          }
+        },
+        "required": [
+          "command"
+        ],
+        "title": "SandboxExecRequest",
+        "type": "object"
+      },
+      "SandboxExecResponse": {
+        "description": "`/terminal` 单次执行结果（同时写入 sandbox_exec_logs 审计）。",
+        "properties": {
+          "command": {
+            "title": "Command",
+            "type": "string"
+          },
+          "duration_ms": {
+            "title": "Duration Ms",
+            "type": "integer"
+          },
+          "exit_code": {
+            "title": "Exit Code",
+            "type": "integer"
+          },
+          "group_id": {
+            "format": "uuid",
+            "title": "Group Id",
+            "type": "string"
+          },
+          "log_id": {
+            "format": "uuid",
+            "title": "Log Id",
+            "type": "string"
+          },
+          "status": {
+            "default": "completed",
+            "title": "Status",
+            "type": "string"
+          },
+          "stderr": {
+            "title": "Stderr",
+            "type": "string"
+          },
+          "stdout": {
+            "title": "Stdout",
+            "type": "string"
+          },
+          "truncated": {
+            "title": "Truncated",
+            "type": "boolean"
+          }
+        },
+        "required": [
+          "log_id",
+          "group_id",
+          "command",
+          "exit_code",
+          "duration_ms",
+          "stdout",
+          "stderr",
+          "truncated"
+        ],
+        "title": "SandboxExecResponse",
+        "type": "object"
+      },
       "SandboxPermLevel": {
         "description": "群组沙箱权限等级（供 Stage 8 群沙箱复用）。",
         "enum": [
@@ -3557,6 +3629,202 @@
         ],
         "title": "SandboxPermLevel",
         "type": "string"
+      },
+      "SandboxPreflightMetrics": {
+        "description": "三维容量预检的只读数值指标。",
+        "properties": {
+          "active_sandboxes": {
+            "title": "Active Sandboxes",
+            "type": "integer"
+          },
+          "available_memory_mb": {
+            "title": "Available Memory Mb",
+            "type": "number"
+          },
+          "bucket_total_gb": {
+            "title": "Bucket Total Gb",
+            "type": "number"
+          },
+          "bucket_usage_pct": {
+            "title": "Bucket Usage Pct",
+            "type": "number"
+          },
+          "bucket_used_gb": {
+            "title": "Bucket Used Gb",
+            "type": "number"
+          },
+          "group_quota_gb": {
+            "title": "Group Quota Gb",
+            "type": "number"
+          },
+          "host_disk_free_gb": {
+            "title": "Host Disk Free Gb",
+            "type": "number"
+          },
+          "max_active_sandboxes": {
+            "title": "Max Active Sandboxes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "group_quota_gb",
+          "bucket_total_gb",
+          "bucket_used_gb",
+          "bucket_usage_pct",
+          "host_disk_free_gb",
+          "active_sandboxes",
+          "max_active_sandboxes",
+          "available_memory_mb"
+        ],
+        "title": "SandboxPreflightMetrics",
+        "type": "object"
+      },
+      "SandboxPreflightResponse": {
+        "description": "群组沙箱准入预检响应。",
+        "properties": {
+          "allowed": {
+            "title": "Allowed",
+            "type": "boolean"
+          },
+          "level": {
+            "description": "ok / warning / rejected",
+            "title": "Level",
+            "type": "string"
+          },
+          "message": {
+            "title": "Message",
+            "type": "string"
+          },
+          "metrics": {
+            "$ref": "#/components/schemas/SandboxPreflightMetrics"
+          },
+          "reason_code": {
+            "title": "Reason Code",
+            "type": "string"
+          }
+        },
+        "required": [
+          "allowed",
+          "level",
+          "reason_code",
+          "message",
+          "metrics"
+        ],
+        "title": "SandboxPreflightResponse",
+        "type": "object"
+      },
+      "SandboxStatusResponse": {
+        "description": "群组沙箱状态、5 GB 配额与运行容器摘要。",
+        "properties": {
+          "container_id": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Container Id"
+          },
+          "created_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Created At"
+          },
+          "egress_policy": {
+            "title": "Egress Policy",
+            "type": "string"
+          },
+          "enabled": {
+            "title": "Enabled",
+            "type": "boolean"
+          },
+          "group_id": {
+            "format": "uuid",
+            "title": "Group Id",
+            "type": "string"
+          },
+          "image_tag": {
+            "title": "Image Tag",
+            "type": "string"
+          },
+          "last_active_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Last Active At"
+          },
+          "quota_bytes": {
+            "title": "Quota Bytes",
+            "type": "integer"
+          },
+          "reserved_bytes": {
+            "title": "Reserved Bytes",
+            "type": "integer"
+          },
+          "runner_available": {
+            "default": false,
+            "title": "Runner Available",
+            "type": "boolean"
+          },
+          "snapshot_key": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Snapshot Key"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "updated_at": {
+            "anyOf": [
+              {
+                "format": "date-time",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Updated At"
+          },
+          "used_bytes": {
+            "title": "Used Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "group_id",
+          "enabled",
+          "status",
+          "image_tag",
+          "quota_bytes",
+          "used_bytes",
+          "reserved_bytes",
+          "egress_policy"
+        ],
+        "title": "SandboxStatusResponse",
+        "type": "object"
       },
       "SaveAttachmentToDriveRequest": {
         "description": "经同地域免费内网 CopyObject 将聊天附件一键转存至个人 5 GB 云盘请求。",
@@ -8755,6 +9023,316 @@
         "summary": "Join Group By Invite",
         "tags": [
           "chat"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/enable": {
+      "post": {
+        "description": "群主自助开启 5 GB 群组沙箱（容量不足时返回 409 SANDBOX_CAPACITY_REJECTED）。",
+        "operationId": "sandbox_enable_v1_groups__group_id__sandbox_enable_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Enable",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/exec": {
+      "post": {
+        "description": "执行 `/terminal` 非交互式命令并写入 sandbox_exec_logs 审计表。",
+        "operationId": "sandbox_exec_v1_groups__group_id__sandbox_exec_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxExecRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxExecResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Exec",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/preflight": {
+      "get": {
+        "description": "三维容量准入预检：对象存储水位 / 宿主机磁盘 / 活跃沙箱槽位（含 E2EE 互斥）。",
+        "operationId": "sandbox_preflight_v1_groups__group_id__sandbox_preflight_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxPreflightResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Preflight",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/status": {
+      "get": {
+        "description": "查看群组沙箱状态、5 GB 配额占用与容器运行时可用性。",
+        "operationId": "sandbox_status_v1_groups__group_id__sandbox_status_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Status",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/stop": {
+      "post": {
+        "description": "群主/管理员手动停止容器并进入 sleeping（保留工作区数据卷）。",
+        "operationId": "sandbox_stop_v1_groups__group_id__sandbox_stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Stop",
+        "tags": [
+          "sandbox"
         ]
       }
     },

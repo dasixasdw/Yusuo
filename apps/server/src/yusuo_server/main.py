@@ -35,6 +35,7 @@ from yusuo_server.modules.chat.router import router as chat_router
 from yusuo_server.modules.chat.service import ConversationSeqLockRegistry
 from yusuo_server.modules.realtime.router import router as realtime_router
 from yusuo_server.modules.realtime.ws_manager import RealtimeHub, WsTicketStore
+from yusuo_server.modules.sandbox.router import router as sandbox_router
 from yusuo_server.modules.storage.cleanup_jobs import StorageCleanupManager
 from yusuo_server.modules.storage.cos_client import StorageGateway, build_storage_gateway
 from yusuo_server.modules.storage.drive_service import (
@@ -175,6 +176,7 @@ def create_app(
     application.include_router(sync_router)
     application.include_router(realtime_router)
     application.include_router(chat_router)
+    application.include_router(sandbox_router)
 
     @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
     async def healthz() -> HealthzResponse:

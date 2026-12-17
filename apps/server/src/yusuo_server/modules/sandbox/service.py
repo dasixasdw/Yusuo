@@ -1,0 +1,357 @@
+"""
+模块职责: 群组 5 GB 远程沙箱业务服务（预检、群主开启、状态查询、休眠与 `/terminal` 执行留痕）。
+关键依赖: AsyncSession、StorageGateway、SandboxRunner、chat 模型与 auth.dependencies。
+安全不变量:
+  1. 仅活跃群成员可访问；开启与停止需群主/管理员权限，执行命令需 sandbox_perms = exec；
+  2. E2EE 群与沙箱严格互斥；容量预检拒绝时以 SANDBOX_CAPACITY_REJECTED 返回结构化反馈；
+  3. 所有 `/terminal` 执行写入 sandbox_exec_logs，交互式命令引导至本地 PTY 终端。
+运维关联: 后续由 15 分钟空闲巡检调用 stop 并回传对象存储快照（Stage 8 迭代）。
+"""
+
+from __future__ import annotations
+
+import asyncio
+import shutil
+import uuid
+from contextlib import suppress
+from datetime import UTC, datetime
+from typing import Any
+
+from sqlalchemy import func, select
+from sqlalchemy.ext.asyncio import AsyncSession
+
+from yusuo_server.core.config import Settings
+from yusuo_server.core.errors import AppError, ErrorCode
+from yusuo_server.core.ids import new_uuid7
+from yusuo_server.modules.auth.dependencies import AuthContext
+from yusuo_server.modules.chat.models import (
+    Conversation,
+    ConversationMember,
+    ConversationType,
+    MemberRole,
+)
+from yusuo_server.modules.sandbox.models import (
+    SANDBOX_BASE_IMAGE,
+    SANDBOX_QUOTA_BYTES,
+    GroupSandbox,
+    SandboxExecLog,
+    SandboxStatus,
+)
+from yusuo_server.modules.sandbox.preflight import (
+    MAX_ACTIVE_SANDBOXES,
+    PreflightInputs,
+    PreflightResult,
+    evaluate_sandbox_preflight,
+)
+from yusuo_server.modules.sandbox.runner import (
+    SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+    SandboxRunner,
+    SandboxRunnerError,
+    is_interactive_command,
+)
+from yusuo_server.modules.sandbox.schemas import (
+    SandboxExecResponse,
+    SandboxPreflightMetrics,
+    SandboxPreflightResponse,
+    SandboxStatusResponse,
+)
+from yusuo_server.modules.storage.cos_client import StorageGateway
+
+#: TODO(P2): 宿主可用内存探测在轻量 Linux 上接入 /proc/meminfo；无探测能力时按 4 GiB 保守放行。
+DEFAULT_AVAILABLE_MEMORY_MB = 4096.0
+
+
+def _utc_now() -> datetime:
+    """返回带 UTC 时区的当前时间。"""
+    return datetime.now(UTC)
+
+
+def _disk_free_gb_sync() -> float:
+    """读取宿主机当前工作盘可用容量（GiB）。"""
+    return round(shutil.disk_usage(".").free / 1024**3, 2)
+
+
+class SandboxService:
+    """请求作用域的群组沙箱业务门面。"""
+
+    def __init__(
+        self,
+        *,
+        session: AsyncSession,
+        settings: Settings,
+        storage_gateway: StorageGateway,
+        runner: SandboxRunner,
+    ) -> None:
+        self._session = session
+        self._settings = settings
+        self._storage = storage_gateway
+        self._runner = runner
+
+    async def _load_group_and_member(
+        self, group_id: uuid.UUID, user_id: uuid.UUID
+    ) -> tuple[Conversation, ConversationMember]:
+        """校验目标为未解散群组且调用者为活跃成员。"""
+        conv = await self._session.get(Conversation, group_id)
+        if conv is None or conv.type != ConversationType.GROUP.value:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="目标群组不存在", status_code=404
+            )
+        if conv.dissolved_at is not None:
+            raise AppError(code=ErrorCode.CONFLICT, message="该群组已解散", status_code=409)
+        member = (
+            await self._session.execute(
+                select(ConversationMember).where(
+                    ConversationMember.conversation_id == group_id,
+                    ConversationMember.user_id == user_id,
+                    ConversationMember.left_at.is_(None),
+                )
+            )
+        ).scalar_one_or_none()
+        if member is None:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN, message="你不是该群组的活跃成员", status_code=403
+            )
+        return conv, member
+
+    async def _build_preflight(self, conv: Conversation) -> PreflightResult:
+        """实时采集三维容量指标并运行纯函数预检评估器。"""
+        bucket_capacity = int(self._settings.cos_bucket_capacity_gb) * 1024**3
+        snapshot = await self._storage.compute_bucket_usage(bucket_capacity)
+        disk_free_gb = await asyncio.to_thread(_disk_free_gb_sync)
+        active = int(
+            (
+                await self._session.execute(
+                    select(func.count())
+                    .select_from(GroupSandbox)
+                    .where(
+                        GroupSandbox.status.in_(
+                            (SandboxStatus.RUNNING.value, SandboxStatus.STARTING.value)
+                        )
+                    )
+                )
+            ).scalar_one()
+        )
+        record = await self._session.get(GroupSandbox, conv.id)
+        inputs = PreflightInputs(
+            e2ee_enabled=bool(conv.e2ee_enabled),
+            bucket_used_bytes=int(snapshot.total_bytes),
+            bucket_capacity_bytes=int(snapshot.capacity_bytes or bucket_capacity),
+            host_disk_free_gb=disk_free_gb,
+            active_sandboxes=active,
+            max_active_sandboxes=MAX_ACTIVE_SANDBOXES,
+            available_memory_mb=DEFAULT_AVAILABLE_MEMORY_MB,
+            group_quota_bytes=record.quota_bytes if record is not None else SANDBOX_QUOTA_BYTES,
+        )
+        return evaluate_sandbox_preflight(inputs)
+
+    async def get_preflight(self, group_id: uuid.UUID, auth: AuthContext) -> SandboxPreflightResponse:
+        """返回群组沙箱三维容量准入预检结果。"""
+        conv, _ = await self._load_group_and_member(group_id, auth.user.id)
+        result = await self._build_preflight(conv)
+        return SandboxPreflightResponse(
+            allowed=result.allowed,
+            level=result.level,
+            reason_code=result.reason_code,
+            message=result.message,
+            metrics=SandboxPreflightMetrics(**result.metrics),
+        )
+
+    async def _to_status_response(self, record: GroupSandbox | None) -> SandboxStatusResponse:
+        """把 ORM 记录（或 None）映射为状态响应，并附带 Runner 可用性。"""
+        try:
+            runner_available = await self._runner.is_available()
+        except SandboxRunnerError:
+            runner_available = False
+        if record is None:
+            return SandboxStatusResponse(
+                group_id=uuid.UUID(int=0),
+                enabled=False,
+                status=SandboxStatus.DISABLED.value,
+                image_tag=SANDBOX_BASE_IMAGE,
+                quota_bytes=SANDBOX_QUOTA_BYTES,
+                used_bytes=0,
+                reserved_bytes=0,
+                egress_policy="public",
+                runner_available=runner_available,
+            )
+        return SandboxStatusResponse(
+            group_id=record.group_id,
+            enabled=record.status != SandboxStatus.DISABLED.value,
+            status=record.status,
+            image_tag=record.image_tag,
+            quota_bytes=record.quota_bytes,
+            used_bytes=record.used_bytes,
+            reserved_bytes=record.reserved_bytes,
+            egress_policy=record.egress_policy,
+            container_id=record.container_id,
+            snapshot_key=record.snapshot_key,
+            last_active_at=record.last_active_at,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            runner_available=runner_available,
+        )
+
+    async def get_status(self, group_id: uuid.UUID, auth: AuthContext) -> SandboxStatusResponse:
+        """查询群组沙箱状态；未开启时返回 disabled 默认视图。"""
+        _, _ = await self._load_group_and_member(group_id, auth.user.id)
+        record = await self._session.get(GroupSandbox, group_id)
+        response = await self._to_status_response(record)
+        if record is None:
+            response.group_id = group_id
+        return response
+
+    async def enable(self, group_id: uuid.UUID, auth: AuthContext) -> SandboxStatusResponse:
+        """群主自助开启该群 5 GB 沙箱（幂等；开启后进入 sleeping 待唤醒状态）。"""
+        conv, member = await self._load_group_and_member(group_id, auth.user.id)
+        if member.role != MemberRole.OWNER.value:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="仅群主可为群组开启 5 GB 远程沙箱",
+                status_code=403,
+            )
+        # SECURITY: E2EE 群与云端沙箱严格互斥，先于任何数据库写入直接拒绝。
+        if conv.e2ee_enabled:
+            raise AppError(
+                code=ErrorCode.SANDBOX_E2EE_CONFLICT,
+                message="该群已开启端到端加密（E2EE），无法同时开启群组远程沙箱",
+                status_code=409,
+            )
+        preflight = await self._build_preflight(conv)
+        if not preflight.allowed:
+            raise AppError(
+                code=ErrorCode.SANDBOX_CAPACITY_REJECTED,
+                message=preflight.message,
+                status_code=409,
+                details={"reason_code": preflight.reason_code, **preflight.metrics},
+            )
+        record = await self._session.get(GroupSandbox, group_id)
+        now = _utc_now()
+        if record is None:
+            record = GroupSandbox(
+                group_id=group_id,
+                status=SandboxStatus.SLEEPING.value,
+                image_tag=SANDBOX_BASE_IMAGE,
+                quota_bytes=SANDBOX_QUOTA_BYTES,
+                used_bytes=0,
+                reserved_bytes=0,
+                egress_policy="public",
+                created_at=now,
+                updated_at=now,
+            )
+            self._session.add(record)
+            await self._session.commit()
+        elif record.status == SandboxStatus.DISABLED.value:
+            record.status = SandboxStatus.SLEEPING.value
+            record.updated_at = now
+            await self._session.commit()
+        return await self._to_status_response(record)
+
+    async def stop(self, group_id: uuid.UUID, auth: AuthContext) -> SandboxStatusResponse:
+        """群主/管理员手动休眠沙箱：停止本地容器并保留 5 GB 数据卷。"""
+        _, member = await self._load_group_and_member(group_id, auth.user.id)
+        if member.role not in (MemberRole.OWNER.value, MemberRole.ADMIN.value):
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="仅群主或管理员可停止群组沙箱",
+                status_code=403,
+            )
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
+            )
+        if record.container_id:
+            # OPS: 容器可能已被宿主机回收，仍允许将状态收敛为 sleeping 以便下次冷启。
+            with suppress(SandboxRunnerError):
+                await self._runner.stop(record.container_id)
+        record.container_id = None
+        record.status = SandboxStatus.SLEEPING.value
+        record.updated_at = _utc_now()
+        await self._session.commit()
+        return await self._to_status_response(record)
+
+    async def exec_command(
+        self, group_id: uuid.UUID, auth: AuthContext, command: str
+    ) -> SandboxExecResponse:
+        """以非交互方式在沙箱工作区执行 `/terminal` 命令并记录审计日志。"""
+        _, member = await self._load_group_and_member(group_id, auth.user.id)
+        is_manager = member.role in (MemberRole.OWNER.value, MemberRole.ADMIN.value)
+        if not is_manager and member.sandbox_perms != "exec":
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="需要该群的沙箱 exec 权限才能执行 /terminal 命令",
+                status_code=403,
+            )
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None or record.status == SandboxStatus.DISABLED.value:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
+            )
+        if record.status == SandboxStatus.SUSPENDED.value:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN, message="该群沙箱已被管理员暂停，请联系超级管理员。", status_code=403
+            )
+        if is_interactive_command(command):
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="检测到交互式命令（vim/htop/tmux 等），请使用本地终端 `yusuo sandbox shell <group_id>`。",
+                status_code=400,
+            )
+        now = _utc_now()
+        if record.status != SandboxStatus.RUNNING.value or not record.container_id:
+            try:
+                container_id = await self._runner.run(
+                    group_id=str(group_id), image_tag=record.image_tag
+                )
+            except SandboxRunnerError as exc:
+                raise AppError(
+                    code=ErrorCode.SERVICE_UNAVAILABLE,
+                    message=f"沙箱容器启动失败：{exc}",
+                    status_code=503,
+                ) from exc
+            record.container_id = container_id
+            record.status = SandboxStatus.RUNNING.value
+            record.last_active_at = now
+            record.updated_at = now
+            await self._session.commit()
+        try:
+            result = await self._runner.exec(
+                record.container_id,
+                command,
+                timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+            )
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.SERVICE_UNAVAILABLE,
+                message="沙箱命令执行失败，请稍后重试。",
+                status_code=503,
+            ) from exc
+        log_id = new_uuid7()
+        log = SandboxExecLog(
+            id=log_id,
+            group_id=group_id,
+            actor_user_id=auth.user.id,
+            command=command,
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            created_at=now,
+        )
+        self._session.add(log)
+        record.last_active_at = now
+        record.updated_at = now
+        await self._session.commit()
+        return SandboxExecResponse(
+            log_id=log_id,
+            group_id=group_id,
+            command=command,
+            exit_code=result.exit_code,
+            duration_ms=result.duration_ms,
+            stdout=result.stdout,
+            stderr=result.stderr,
+            truncated=result.truncated,
+        )
+
+    @staticmethod
+    def _default_public_status_note() -> dict[str, Any]:
+        """保留运维扩展字段占位（当前无附加说明）。"""
+        return {}

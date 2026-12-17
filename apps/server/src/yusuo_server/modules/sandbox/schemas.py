@@ -1,0 +1,75 @@
+"""
+模块职责: 定义群组远程沙箱 REST API 的 Pydantic v2 请求/响应 Schema。
+关键依赖: Pydantic v2。
+安全不变量: 只暴露沙箱元数据与执行摘要，绝不返回 Docker Socket、宿主机路径或任何云端凭据。
+运维关联: 字段与 docs/05-sandbox-ai-and-admin/01-group-remote-sandbox.md 第七节契约一致。
+"""
+
+from __future__ import annotations
+
+import uuid
+from datetime import datetime
+
+from pydantic import BaseModel, Field
+
+
+class SandboxPreflightMetrics(BaseModel):
+    """三维容量预检的只读数值指标。"""
+
+    group_quota_gb: float
+    bucket_total_gb: float
+    bucket_used_gb: float
+    bucket_usage_pct: float
+    host_disk_free_gb: float
+    active_sandboxes: int
+    max_active_sandboxes: int
+    available_memory_mb: float
+
+
+class SandboxPreflightResponse(BaseModel):
+    """群组沙箱准入预检响应。"""
+
+    allowed: bool
+    level: str = Field(..., description="ok / warning / rejected")
+    reason_code: str
+    message: str
+    metrics: SandboxPreflightMetrics
+
+
+class SandboxStatusResponse(BaseModel):
+    """群组沙箱状态、5 GB 配额与运行容器摘要。"""
+
+    group_id: uuid.UUID
+    enabled: bool
+    status: str
+    image_tag: str
+    quota_bytes: int
+    used_bytes: int
+    reserved_bytes: int
+    egress_policy: str
+    container_id: str | None = None
+    snapshot_key: str | None = None
+    last_active_at: datetime | None = None
+    created_at: datetime | None = None
+    updated_at: datetime | None = None
+    runner_available: bool = False
+
+
+class SandboxExecRequest(BaseModel):
+    """`/terminal` 指令执行请求体。"""
+
+    command: str = Field(..., min_length=1, max_length=4096)
+
+
+class SandboxExecResponse(BaseModel):
+    """`/terminal` 单次执行结果（同时写入 sandbox_exec_logs 审计）。"""
+
+    log_id: uuid.UUID
+    group_id: uuid.UUID
+    command: str
+    exit_code: int
+    duration_ms: int
+    stdout: str
+    stderr: str
+    truncated: bool
+    status: str = "completed"
