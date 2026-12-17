@@ -15,6 +15,7 @@ from __future__ import annotations
 
 import asyncio
 import posixpath
+import shlex
 import time
 from dataclasses import dataclass
 from typing import Protocol
@@ -56,6 +57,16 @@ class SandboxExecResult:
     truncated: bool
 
 
+@dataclass(frozen=True)
+class SandboxFileEntry:
+    """工作区目录项（只读元数据）。"""
+
+    name: str
+    path: str
+    is_dir: bool
+    size_bytes: int
+
+
 class SandboxRunner(Protocol):
     """容器运行时抽象层（便于测试 FakeRunner 与增长期切换 gVisor / Worker 集群）。"""
 
@@ -77,6 +88,22 @@ class SandboxRunner(Protocol):
         self, container_id: str, command: str, timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS
     ) -> SandboxExecResult:
         """在运行中的容器内执行非交互式命令。"""
+        ...
+
+    async def list_files(self, container_id: str, directory: str) -> list[SandboxFileEntry]:
+        """列出工作区某个目录的直接子项。"""
+        ...
+
+    async def put_file(self, container_id: str, target_path: str, data: bytes) -> None:
+        """原子写入工作区文件（覆盖同名文件）。"""
+        ...
+
+    async def read_file(self, container_id: str, target_path: str) -> bytes:
+        """读取工作区文件原始字节。"""
+        ...
+
+    async def delete_file(self, container_id: str, target_path: str) -> None:
+        """删除工作区内的文件或目录（工作区根目录受保护）。"""
         ...
 
 
@@ -206,7 +233,11 @@ class DockerSandboxRunner:
         self._max_output_bytes = max_output_bytes
 
     async def _invoke(
-        self, args: list[str], *, timeout_seconds: float
+        self,
+        args: list[str],
+        *,
+        timeout_seconds: float,
+        input_bytes: bytes | None = None,
     ) -> tuple[int, bytes, bytes]:
         """执行 docker CLI 子命令并返回 (exit_code, stdout_bytes, stderr_bytes)。"""
         try:
@@ -219,7 +250,9 @@ class DockerSandboxRunner:
         except (FileNotFoundError, PermissionError) as exc:
             raise SandboxRunnerError("Docker Engine 不可用（未安装或守护进程未启动）") from exc
         try:
-            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=timeout_seconds)
+            stdout, stderr = await asyncio.wait_for(
+                process.communicate(input=input_bytes), timeout=timeout_seconds
+            )
         except TimeoutError as exc:
             process.kill()
             await process.wait()
@@ -293,3 +326,117 @@ class DockerSandboxRunner:
             duration_ms=int((time.monotonic() - started) * 1000),
             truncated=out_truncated or err_truncated,
         )
+
+    async def list_files(self, container_id: str, directory: str) -> list[SandboxFileEntry]:
+        """通过容器内 GNU find 列出目录子项（仅限 /workspace 根内路径）。"""
+        if not directory.startswith(f"{SANDBOX_WORKSPACE_ROOT}/") and directory != SANDBOX_WORKSPACE_ROOT:
+            raise SandboxRunnerError("工作区路径越界")
+        script = (
+            f"find {shlex.quote(directory)} -mindepth 1 -maxdepth 1 "
+            "-printf '%y\\t%s\\t%f\\n' 2>/dev/null | head -c 262144"
+        )
+        code, stdout, stderr = await self._invoke(
+            [
+                "exec",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "/bin/sh",
+                "-lc",
+                script,
+            ],
+            timeout_seconds=20,
+        )
+        if code != 0:
+            reason = stderr[:200].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"读取工作区目录失败：{reason or 'exec 返回非零退出码'}")
+        entries: list[SandboxFileEntry] = []
+        for line in stdout.decode("utf-8", errors="replace").splitlines():
+            parts = line.split("\t", 2)
+            if len(parts) != 3 or not parts[2]:
+                continue
+            kind, size_text, name = parts
+            try:
+                size_bytes = int(size_text)
+            except ValueError:
+                size_bytes = 0
+            child_path = posixpath.join(directory, name)
+            entries.append(
+                SandboxFileEntry(
+                    name=name, path=child_path, is_dir=kind == "d", size_bytes=size_bytes
+                )
+            )
+        return sorted(entries, key=lambda item: (not item.is_dir, item.name))
+
+    async def put_file(self, container_id: str, target_path: str, data: bytes) -> None:
+        """经 stdin 将字节写入容器工作区文件（不经宿主机共享目录，避免路径逃逸）。"""
+        if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
+            raise SandboxRunnerError("工作区目标路径越界")
+        code, _, stderr = await self._invoke(
+            [
+                "exec",
+                "-i",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "/bin/sh",
+                "-c",
+                'mkdir -p "$(dirname "$1")" && cat > "$1"',
+                "sh",
+                target_path,
+            ],
+            timeout_seconds=30,
+            input_bytes=data,
+        )
+        if code != 0:
+            reason = stderr[:200].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+
+    async def read_file(self, container_id: str, target_path: str) -> bytes:
+        """读取工作区文件原始字节。"""
+        if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
+            raise SandboxRunnerError("工作区目标路径越界")
+        code, stdout, stderr = await self._invoke(
+            [
+                "exec",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "cat",
+                target_path,
+            ],
+            timeout_seconds=30,
+        )
+        if code != 0:
+            reason = stderr[:200].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"读取工作区文件失败：{reason}")
+        return stdout
+
+    async def delete_file(self, container_id: str, target_path: str) -> None:
+        """删除工作区文件或目录；SECURITY: 绝不允许删除 /workspace 根目录。"""
+        if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/") or target_path == SANDBOX_WORKSPACE_ROOT:
+            raise SandboxRunnerError("受保护的工作区路径不可删除")
+        code, _, stderr = await self._invoke(
+            [
+                "exec",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "rm",
+                "-rf",
+                "--",
+                target_path,
+            ],
+            timeout_seconds=30,
+        )
+        if code != 0:
+            reason = stderr[:200].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"删除工作区文件失败：{reason}")

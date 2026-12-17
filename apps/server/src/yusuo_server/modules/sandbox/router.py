@@ -10,7 +10,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Request
+from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.db import get_db_session
@@ -19,6 +19,9 @@ from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunn
 from yusuo_server.modules.sandbox.schemas import (
     SandboxExecRequest,
     SandboxExecResponse,
+    SandboxFileListResponse,
+    SandboxFileUploadRequest,
+    SandboxFileUploadResponse,
     SandboxPreflightResponse,
     SandboxStatusResponse,
 )
@@ -115,3 +118,63 @@ async def sandbox_exec(
 ) -> SandboxExecResponse:
     """执行 `/terminal` 非交互式命令并写入 sandbox_exec_logs 审计表。"""
     return await service.exec_command(group_id, auth, payload.command)
+
+
+@router.get(
+    "/v1/groups/{group_id}/sandbox/files",
+    response_model=SandboxFileListResponse,
+)
+async def sandbox_list_files(
+    group_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    path: Annotated[str, Query(max_length=512)] = "/",
+) -> SandboxFileListResponse:
+    """浏览工作区目录树（需要该群活跃成员身份）。"""
+    return await service.list_files(group_id, auth, path)
+
+
+@router.post(
+    "/v1/groups/{group_id}/sandbox/files",
+    response_model=SandboxFileUploadResponse,
+)
+async def sandbox_upload_file(
+    group_id: uuid.UUID,
+    payload: SandboxFileUploadRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxFileUploadResponse:
+    """上传 BASE64 文件到工作区（需 write/exec 权限，≤8 MiB）。"""
+    return await service.upload_file(group_id, auth, payload.path, payload.content_base64)
+
+
+@router.get("/v1/groups/{group_id}/sandbox/files/download")
+async def sandbox_download_file(
+    group_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    path: Annotated[str, Query(min_length=1, max_length=512)],
+) -> Response:
+    """下载工作区文件原始字节（禁止目录穿越与下载根目录）。"""
+    filename, data = await service.download_file(group_id, auth, path)
+    safe_name = filename.replace('"', "").replace("\\", "_").replace("\r", "").replace("\n", "")
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+        },
+    )
+
+
+@router.delete("/v1/groups/{group_id}/sandbox/files", status_code=204)
+async def sandbox_delete_file(
+    group_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    path: Annotated[str, Query(min_length=1, max_length=512)],
+) -> Response:
+    """删除工作区文件或目录（需 write/exec 权限；根目录受保护）。"""
+    await service.delete_file(group_id, auth, path)
+    return Response(status_code=204)

@@ -11,6 +11,9 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import binascii
+import posixpath
 import shutil
 import uuid
 from contextlib import suppress
@@ -45,12 +48,17 @@ from yusuo_server.modules.sandbox.preflight import (
 )
 from yusuo_server.modules.sandbox.runner import (
     SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+    SANDBOX_WORKSPACE_ROOT,
     SandboxRunner,
     SandboxRunnerError,
     is_interactive_command,
+    sanitize_workspace_path,
 )
 from yusuo_server.modules.sandbox.schemas import (
     SandboxExecResponse,
+    SandboxFileEntryResponse,
+    SandboxFileListResponse,
+    SandboxFileUploadResponse,
     SandboxPreflightMetrics,
     SandboxPreflightResponse,
     SandboxStatusResponse,
@@ -59,6 +67,8 @@ from yusuo_server.modules.storage.cos_client import StorageGateway
 
 #: TODO(P2): 宿主可用内存探测在轻量 Linux 上接入 /proc/meminfo；无探测能力时按 4 GiB 保守放行。
 DEFAULT_AVAILABLE_MEMORY_MB = 4096.0
+#: 单次通过 REST 上传的工作区文件大小上限（8 MiB，超限建议使用分片预签名直传）。
+MAX_SANDBOX_FILE_BYTES = 8 * 1024 * 1024
 
 
 def _utc_now() -> datetime:
@@ -355,3 +365,187 @@ class SandboxService:
     def _default_public_status_note() -> dict[str, Any]:
         """保留运维扩展字段占位（当前无附加说明）。"""
         return {}
+
+    async def _load_enabled_sandbox(
+        self, group_id: uuid.UUID, user_id: uuid.UUID
+    ) -> tuple[ConversationMember, GroupSandbox]:
+        """校验调用者为活跃群成员且该群沙箱已开启（非 disabled）。"""
+        _, member = await self._load_group_and_member(group_id, user_id)
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None or record.status == SandboxStatus.DISABLED.value:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
+            )
+        return member, record
+
+    async def _ensure_running(self, record: GroupSandbox) -> str:
+        """返回运行中的容器 ID；sleeping 状态先经 Runner 冷启动。"""
+        if record.status == SandboxStatus.RUNNING.value and record.container_id:
+            return record.container_id
+        if record.status == SandboxStatus.SUSPENDED.value:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="该群沙箱已被管理员暂停，请联系超级管理员。",
+                status_code=403,
+            )
+        now = _utc_now()
+        try:
+            container_id = await self._runner.run(
+                group_id=str(record.group_id), image_tag=record.image_tag
+            )
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.SERVICE_UNAVAILABLE,
+                message=f"沙箱容器启动失败：{exc}",
+                status_code=503,
+            ) from exc
+        record.container_id = container_id
+        record.status = SandboxStatus.RUNNING.value
+        record.last_active_at = now
+        record.updated_at = now
+        await self._session.commit()
+        return container_id
+
+    @staticmethod
+    def _has_workspace_write_permission(member: ConversationMember) -> bool:
+        """群主/管理员或 sandbox_perms 为 write/exec 的成员可写工作区。"""
+        return member.role in (MemberRole.OWNER.value, MemberRole.ADMIN.value) or (
+            member.sandbox_perms in ("write", "exec")
+        )
+
+    async def list_files(
+        self, group_id: uuid.UUID, auth: AuthContext, path: str = "/"
+    ) -> SandboxFileListResponse:
+        """浏览工作区目录（仅活跃群成员，read 即可）。"""
+        _, record = await self._load_enabled_sandbox(group_id, auth.user.id)
+        try:
+            target = sanitize_workspace_path(path)
+        except ValueError as exc:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message=str(exc), status_code=400
+            ) from exc
+        container_id = await self._ensure_running(record)
+        try:
+            entries = await self._runner.list_files(container_id, target)
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.SERVICE_UNAVAILABLE,
+                message=f"浏览工作区失败：{exc}",
+                status_code=503,
+            ) from exc
+        return SandboxFileListResponse(
+            path=target,
+            items=[
+                SandboxFileEntryResponse(
+                    name=entry.name, path=entry.path, is_dir=entry.is_dir, size_bytes=entry.size_bytes
+                )
+                for entry in entries
+            ],
+        )
+
+    async def upload_file(
+        self, group_id: uuid.UUID, auth: AuthContext, path: str, content_base64: str
+    ) -> SandboxFileUploadResponse:
+        """上传 BASE64 文件到工作区指定路径（需 write/exec 权限，≤8 MiB）。"""
+        member, record = await self._load_enabled_sandbox(group_id, auth.user.id)
+        if not self._has_workspace_write_permission(member):
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="需要该群沙箱 write 或 exec 权限才能上传文件",
+                status_code=403,
+            )
+        try:
+            target = sanitize_workspace_path(path)
+        except ValueError as exc:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message=str(exc), status_code=400
+            ) from exc
+        if target == SANDBOX_WORKSPACE_ROOT:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="上传目标必须为工作区内的文件路径",
+                status_code=400,
+            )
+        try:
+            data = base64.b64decode(content_base64, validate=True)
+        except (binascii.Error, ValueError) as exc:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message="文件内容必须为合法 Base64", status_code=400
+            ) from exc
+        if len(data) > MAX_SANDBOX_FILE_BYTES:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="单次上传文件不能超过 8 MiB",
+                status_code=400,
+            )
+        container_id = await self._ensure_running(record)
+        try:
+            await self._runner.put_file(container_id, target, data)
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.SERVICE_UNAVAILABLE,
+                message=f"上传工作区文件失败：{exc}",
+                status_code=503,
+            ) from exc
+        record.last_active_at = _utc_now()
+        record.updated_at = _utc_now()
+        await self._session.commit()
+        return SandboxFileUploadResponse(path=target, size_bytes=len(data))
+
+    async def download_file(
+        self, group_id: uuid.UUID, auth: AuthContext, path: str
+    ) -> tuple[str, bytes]:
+        """下载工作区文件原始字节，返回 (文件名, 内容)。"""
+        _, record = await self._load_enabled_sandbox(group_id, auth.user.id)
+        try:
+            target = sanitize_workspace_path(path)
+        except ValueError as exc:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message=str(exc), status_code=400
+            ) from exc
+        if target == SANDBOX_WORKSPACE_ROOT:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message="不能下载工作区根目录", status_code=400
+            )
+        container_id = await self._ensure_running(record)
+        try:
+            data = await self._runner.read_file(container_id, target)
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND,
+                message="工作区文件不存在或无法读取",
+                status_code=404,
+            ) from exc
+        return posixpath.basename(target), data
+
+    async def delete_file(self, group_id: uuid.UUID, auth: AuthContext, path: str) -> None:
+        """删除工作区文件或目录（需 write/exec 权限；根目录受保护）。"""
+        member, record = await self._load_enabled_sandbox(group_id, auth.user.id)
+        if not self._has_workspace_write_permission(member):
+            raise AppError(
+                code=ErrorCode.FORBIDDEN,
+                message="需要该群沙箱 write 或 exec 权限才能删除文件",
+                status_code=403,
+            )
+        try:
+            target = sanitize_workspace_path(path)
+        except ValueError as exc:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message=str(exc), status_code=400
+            ) from exc
+        if target == SANDBOX_WORKSPACE_ROOT:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST, message="受保护的工作区根目录不可删除", status_code=400
+            )
+        container_id = await self._ensure_running(record)
+        try:
+            await self._runner.delete_file(container_id, target)
+        except SandboxRunnerError as exc:
+            raise AppError(
+                code=ErrorCode.SERVICE_UNAVAILABLE,
+                message=f"删除工作区文件失败：{exc}",
+                status_code=503,
+            ) from exc
+        record.last_active_at = _utc_now()
+        record.updated_at = _utc_now()
+        await self._session.commit()

@@ -73,3 +73,33 @@ class SandboxExecResponse(BaseModel):
     stderr: str
     truncated: bool
     status: str = "completed"
+
+
+class SandboxFileEntryResponse(BaseModel):
+    """工作区目录项元数据。"""
+
+    name: str
+    path: str
+    is_dir: bool
+    size_bytes: int
+
+
+class SandboxFileListResponse(BaseModel):
+    """工作区目录浏览响应。"""
+
+    path: str
+    items: list[SandboxFileEntryResponse]
+
+
+class SandboxFileUploadRequest(BaseModel):
+    """工作区文件上传请求（Base64 内容，上限 8 MiB）。"""
+
+    path: str = Field(..., min_length=1, max_length=512)
+    content_base64: str = Field(..., max_length=12 * 1024 * 1024)
+
+
+class SandboxFileUploadResponse(BaseModel):
+    """工作区文件上传成功响应。"""
+
+    path: str
+    size_bytes: int

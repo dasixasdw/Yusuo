@@ -3620,6 +3620,98 @@
         "title": "SandboxExecResponse",
         "type": "object"
       },
+      "SandboxFileEntryResponse": {
+        "description": "工作区目录项元数据。",
+        "properties": {
+          "is_dir": {
+            "title": "Is Dir",
+            "type": "boolean"
+          },
+          "name": {
+            "title": "Name",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "name",
+          "path",
+          "is_dir",
+          "size_bytes"
+        ],
+        "title": "SandboxFileEntryResponse",
+        "type": "object"
+      },
+      "SandboxFileListResponse": {
+        "description": "工作区目录浏览响应。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SandboxFileEntryResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "items"
+        ],
+        "title": "SandboxFileListResponse",
+        "type": "object"
+      },
+      "SandboxFileUploadRequest": {
+        "description": "工作区文件上传请求（Base64 内容，上限 8 MiB）。",
+        "properties": {
+          "content_base64": {
+            "maxLength": 12582912,
+            "title": "Content Base64",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "path",
+          "content_base64"
+        ],
+        "title": "SandboxFileUploadRequest",
+        "type": "object"
+      },
+      "SandboxFileUploadResponse": {
+        "description": "工作区文件上传成功响应。",
+        "properties": {
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size_bytes"
+        ],
+        "title": "SandboxFileUploadResponse",
+        "type": "object"
+      },
       "SandboxPermLevel": {
         "description": "群组沙箱权限等级（供 Stage 8 群沙箱复用）。",
         "enum": [
@@ -9151,6 +9243,276 @@
           }
         },
         "summary": "Sandbox Exec",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files": {
+      "delete": {
+        "description": "删除工作区文件或目录（需 write/exec 权限；根目录受保护）。",
+        "operationId": "sandbox_delete_file_v1_groups__group_id__sandbox_files_delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "204": {
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Delete File",
+        "tags": [
+          "sandbox"
+        ]
+      },
+      "get": {
+        "description": "浏览工作区目录树（需要该群活跃成员身份）。",
+        "operationId": "sandbox_list_files_v1_groups__group_id__sandbox_files_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": false,
+            "schema": {
+              "default": "/",
+              "maxLength": 512,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxFileListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox List Files",
+        "tags": [
+          "sandbox"
+        ]
+      },
+      "post": {
+        "description": "上传 BASE64 文件到工作区（需 write/exec 权限，≤8 MiB）。",
+        "operationId": "sandbox_upload_file_v1_groups__group_id__sandbox_files_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxFileUploadRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxFileUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Upload File",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/download": {
+      "get": {
+        "description": "下载工作区文件原始字节（禁止目录穿越与下载根目录）。",
+        "operationId": "sandbox_download_file_v1_groups__group_id__sandbox_files_download_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Download File",
         "tags": [
           "sandbox"
         ]
