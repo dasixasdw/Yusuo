@@ -4,21 +4,30 @@
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1.0, viewport-fit=cover">
   <meta name="color-scheme" content="light dark">
-  <title>语梭 Yusuo — 发行版下载、技术日志与项目主页</title>
+  <script>
+    try {
+      const saved = localStorage.getItem("yusuo_color_scheme");
+      if (saved === "light" || saved === "dark") {
+        document.querySelector('meta[name="color-scheme"]').content = saved;
+      }
+    } catch {}
+  </script>
+  <title>语梭 Yusuo — 个人开源抗量子通信与远程工作区项目</title>
   <meta
     name="description"
-    content="语梭 Yusuo 官方发布页与开发日志：桌面端与移动端本地优先通信、抗量子混合加密，自动同步 GitHub 最新 Tag 安装包。"
+    content="语梭 Yusuo（dasixasdw 个人开源项目）：桌面与移动端本地优先通信、双抗量子 TLS 1.3、ML-DSA-65 身份、P2P 直连与群组 5 GB 远程沙箱。"
   >
   <link rel="icon" type="image/svg+xml" href="./assets/yusuo-icon-indigo.svg">
-  <link rel="stylesheet" href="./styles/main.css?v=20261217c">
-  <script type="module" src="./js/app.js?v=20261217c"></script>
+  <link rel="stylesheet" href="./styles/main.css?v=20261217d">
+  <script type="module" src="./js/app.js?v=20261217d"></script>
 </head>
 <body>
+  <div id="scroll-progress" class="scroll-progress" aria-hidden="true"></div>
   <a class="skip-link" href="#main-content">跳至正文内容</a>
 
   <header class="site-header">
     <div class="container header-inner">
-      <a class="brand" href="#top" aria-label="语梭 Yusuo 首页">
+      <a class="brand" href="#top" aria-label="语梭 Yusuo 返回顶部">
         <img
           class="brand-mark"
           src="./assets/yusuo-icon-indigo.svg"
@@ -27,69 +36,96 @@
           height="32"
           fetchpriority="high"
         >
-        <span class="brand-title">语梭 Yusuo</span>
+        <span class="brand-text">
+          <span class="brand-title">语梭 Yusuo</span>
+          <span class="brand-byline">by dasixasdw</span>
+        </span>
       </a>
 
       <nav class="desktop-nav" aria-label="主导航">
         <ul>
-          <li><a href="#downloads">发行版</a></li>
-          <li><a href="#highlights">特性</a></li>
-          <li><a href="#blog">开发日志</a></li>
-          <li><a href="#links">项目链接</a></li>
-          <li>
-            <a class="nav-github" href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
-              GitHub
-            </a>
-          </li>
+          <li><a href="#top">概览</a></li>
+          <li><a href="#architecture">架构探索</a></li>
+          <li><a href="#releases">进度与下载</a></li>
+          <li><a href="#notes">开发手记</a></li>
+          <li><a href="#docs">文档与源码</a></li>
         </ul>
       </nav>
 
-      <button
-        class="mobile-menu-btn"
-        type="button"
-        popovertarget="mobile-nav"
-        aria-label="打开导航菜单"
-      >
-        菜单
-      </button>
+      <div class="header-tools">
+        <button
+          id="theme-toggle"
+          class="icon-btn theme-toggle"
+          type="button"
+          aria-label="切换明暗主题"
+          title="切换明暗主题"
+        >
+          <svg class="theme-icon theme-icon-sun" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <circle cx="12" cy="12" r="4" fill="none" stroke="currentColor" stroke-width="1.8"/>
+            <path stroke="currentColor" stroke-width="1.8" stroke-linecap="round" d="M12 2.5v2.2M12 19.3v2.2M4.9 4.9l1.6 1.6M17.5 17.5l1.6 1.6M2.5 12h2.2M19.3 12h2.2M4.9 19.1l1.6-1.6M17.5 6.5l1.6-1.6"/>
+          </svg>
+          <svg class="theme-icon theme-icon-moon" viewBox="0 0 24 24" width="18" height="18" aria-hidden="true">
+            <path fill="none" stroke="currentColor" stroke-width="1.8" stroke-linejoin="round" d="M20.2 14.5A8.5 8.5 0 0 1 9.5 3.8a8.5 8.5 0 1 0 10.7 10.7Z"/>
+          </svg>
+          <span class="sr-only theme-label-to-light">切换至浅色模式</span>
+          <span class="sr-only theme-label-to-dark">切换至深色模式</span>
+        </button>
+
+        <a
+          class="nav-github"
+          href="https://github.com/dasixasdw/Yusuo"
+          target="_blank"
+          rel="noopener noreferrer"
+        >
+          GitHub
+        </a>
+
+        <button
+          class="mobile-menu-btn"
+          type="button"
+          popovertarget="mobile-nav"
+          aria-expanded="false"
+          aria-label="打开导航菜单"
+        >
+          菜单
+        </button>
+      </div>
     </div>
 
     <nav id="mobile-nav" class="mobile-nav" popover="auto" aria-label="移动端导航">
       <ul>
-        <li><a href="#downloads">发行版下载</a></li>
-        <li><a href="#highlights">核心特性</a></li>
-        <li><a href="#blog">开发日志</a></li>
-        <li><a href="#links">项目链接</a></li>
+        <li><a href="#top">项目概览</a></li>
+        <li><a href="#architecture">架构探索</a></li>
+        <li><a href="#releases">进度与下载</a></li>
+        <li><a href="#notes">开发手记</a></li>
+        <li><a href="#docs">工程文档与源码</a></li>
         <li>
-          <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">GitHub 源码</a>
+          <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">GitHub 仓库</a>
         </li>
       </ul>
     </nav>
   </header>
 
   <main id="main-content">
-    <section id="top" class="hero">
+    <section id="top" class="hero" tabindex="-1">
       <div class="container hero-grid">
         <div class="hero-copy">
           <div class="release-pill-row" aria-live="polite">
-            <span id="hero-tag" class="tag-pill">检查版本中</span>
-            <span id="hero-sync-status" class="status-pill" data-state="idle">正在同步 GitHub</span>
+            <span class="solo-pill">个人开源项目</span>
+            <span id="hero-tag" class="tag-pill">架构定稿</span>
+            <span id="hero-sync-status" class="status-pill" data-state="idle">同步 GitHub 中</span>
           </div>
 
-          <h1>桌面与移动端原生通信，本地优先与抗量子演进。</h1>
+          <h1>一台轻量服务器起步的抗量子通信与远程工作区。</h1>
 
           <p class="hero-lead">
-            语梭是一款面向 Windows、macOS、iOS 与 Android 的本地优先通信客户端。
-            本页提供最新 GitHub 发行版安装包、架构说明与开发日志，不承载网页端会话。
+            这是我正在独立设计与构建的开源项目：面向 Windows、macOS、iOS 与 Android 的本地优先原生通信软件，
+            把双抗量子 TLS 1.3、ML&#8209;DSA&#8209;65 设备信任、局域网/P2P 直连以及群组 5 GB 远程沙箱，克制地落在一台 2C4G 服务器与共享 Rust 核心上。
           </p>
 
           <div class="hero-actions">
-            <a
-              id="hero-dl-link"
-              class="btn btn-primary"
-              href="#downloads"
-            >
-              获取最新版本
+            <a id="hero-primary-cta" class="btn btn-primary" href="#architecture">
+              探索架构与交互演示
             </a>
             <a
               class="btn btn-secondary"
@@ -97,24 +133,29 @@
               target="_blank"
               rel="noopener noreferrer"
             >
-              查看 GitHub 仓库
+              浏览 GitHub 源码
+            </a>
+            <a class="btn btn-ghost-link" href="#notes">
+              开发手记
             </a>
           </div>
 
-          <p id="hero-platform-hint" class="hero-hint">正在识别当前设备并拉取最新 GitHub Tag</p>
+          <p id="hero-platform-hint" class="hero-hint">
+            网页仅作项目展示、开发日志与安装包同步，不承载聊天会话。
+          </p>
 
-          <dl class="hero-specs" aria-label="发行规格">
+          <dl class="hero-specs" aria-label="项目关键规格">
             <div>
-              <dt>通信端</dt>
-              <dd>桌面端与移动端原生运行</dd>
+              <dt>共享核心</dt>
+              <dd>Rust + 本地 SQLite FTS5</dd>
             </div>
             <div>
               <dt>抗量子套件</dt>
-              <dd>X25519MLKEM768 / 可选 Polar-LAC</dd>
+              <dd>X25519MLKEM768 / Polar&#8209;LAC</dd>
             </div>
             <div>
-              <dt>开源协议</dt>
-              <dd>Apache License 2.0</dd>
+              <dt>当前进度</dt>
+              <dd>13 份规范已定稿，启动 P0 服务端</dd>
             </div>
           </dl>
         </div>
@@ -141,22 +182,220 @@
           <figcaption id="quantum-caption" class="quantum-bar">
             <div class="quantum-readout">
               <span id="quantum-meta" class="quantum-metric">离散晶格加载中</span>
-              <span class="quantum-tip">点击或滑动扰动粒子</span>
+              <span class="quantum-tip">点击或滑动扰动粒子晶格</span>
             </div>
             <div class="quantum-controls">
               <button id="quantum-pulse-btn" class="stage-btn" type="button">冲击波</button>
               <button id="quantum-mode-btn" class="stage-btn" type="button" aria-pressed="false">银河离散态</button>
+              <button id="quantum-pause-btn" class="stage-btn" type="button">暂停</button>
             </div>
           </figcaption>
         </figure>
       </div>
     </section>
 
-    <section id="downloads" class="section release-section" aria-labelledby="downloads-heading">
+    <section id="architecture" class="section section-tinted" tabindex="-1" aria-labelledby="architecture-heading">
       <div class="container">
-        <div class="release-header">
+        <div class="section-head">
           <div>
-            <h2 id="downloads-heading">客户端安装包</h2>
+            <h2 id="architecture-heading">架构探索与交互演示</h2>
+            <p class="section-sub">
+              选择不同子系统查看设计取舍，并直接试玩右侧的交互模型。
+            </p>
+          </div>
+          <a
+            class="btn btn-ghost-link btn-compact"
+            href="https://github.com/dasixasdw/Yusuo/blob/main/docs/README.md"
+            target="_blank"
+            rel="noopener noreferrer"
+          >
+            完整 13 份设计规范
+          </a>
+        </div>
+
+        <div class="arch-tabs" data-tabs="architecture">
+          <div
+            class="arch-tablist"
+            role="tablist"
+            focusgroup="tablist nomemory"
+            aria-label="语梭核心架构模块"
+          >
+            <button
+              type="button"
+              role="tab"
+              id="tab-sandbox"
+              class="arch-tab"
+              aria-selected="true"
+              focusgroupstart
+            >
+              群组 5 GB 远程沙箱
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-messaging"
+              class="arch-tab"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              本地优先聊天与 P2P
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-pqc"
+              class="arch-tab"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              双抗量子 TLS 与 ML-DSA
+            </button>
+            <button
+              type="button"
+              role="tab"
+              id="tab-programmable"
+              class="arch-tab"
+              aria-selected="false"
+              tabindex="-1"
+            >
+              桌面本地 API 与轻量服务端
+            </button>
+          </div>
+
+          <div class="arch-panels">
+            <!-- Panel 1: Group 5 GB Remote Sandbox -->
+            <div role="tabpanel" aria-labelledby="tab-sandbox" tabindex="0">
+              <div class="arch-panel-inner">
+                <div class="arch-copy">
+                  <h3>把群聊变成 5 GB 远程协同工作区</h3>
+                  <p>
+                    任意群主均可自助开启群组沙箱，服务端开启前会实时评估 100 GB 对象存储水位、宿主机系统盘与 2C4G 活跃并发槽位并给出明确反馈。
+                    活跃容器挂载 5 GB 稀疏 ext4 环回镜像硬封顶，空闲 15 分钟自动回传对象存储并休眠释放内存。
+                  </p>
+                  <ul class="detail-points">
+                    <li><strong>对话框直接执行</strong>：群成员输入 <code>/terminal ls -la</code>，实时流式回传终端输出卡片。</li>
+                    <li><strong>工作区文件上传</strong>：支持分片断点上传、路径穿越清洗，以及聊天附件内网免流量一键转存工作区。</li>
+                    <li><strong>本地终端与进阶协同</strong>：复用 443 / 8443 抗量子通道，支持 <code>yusuo sandbox shell</code> 本地 PTY、<code>tmux</code> 多人结对围观与 VS Code / Cursor Remote-SSH。</li>
+                  </ul>
+                </div>
+
+                <div class="demo-console" aria-label="群组远程沙箱指令演示">
+                  <div class="demo-console-bar">
+                    <span class="console-title">group-dev · 5 GB ext4 · 0.5 vCPU</span>
+                    <button id="sandbox-copy-cmd" class="console-copy-btn" type="button">复制命令</button>
+                  </div>
+                  <div class="demo-cmd-pills" role="group" aria-label="选择示例命令">
+                    <button type="button" class="demo-cmd-btn" data-cmd="ls" aria-pressed="true">/terminal ls -la</button>
+                    <button type="button" class="demo-cmd-btn" data-cmd="status" aria-pressed="false">/terminal status</button>
+                    <button type="button" class="demo-cmd-btn" data-cmd="pair" aria-pressed="false">tmux 结对终端</button>
+                    <button type="button" class="demo-cmd-btn" data-cmd="ssh" aria-pressed="false">Remote-SSH</button>
+                  </div>
+                  <pre id="sandbox-output" class="console-screen" aria-live="polite"></pre>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 2: Local-first Chat & P2P -->
+            <div role="tabpanel" aria-labelledby="tab-messaging" hidden="until-found">
+              <div class="arch-panel-inner">
+                <div class="arch-copy">
+                  <h3>14 项现代聊天体验 + 零服务器局域网/P2P 直连</h3>
+                  <p>
+                    服务端用 PostgreSQL 守住权威序号、严格 60 秒撤回与 <code>O(1)</code> 统一增量同步；客户端用本地 SQLite FTS5 完成离线中文全文检索，
+                    并通过本地 <code>peer_cache</code> 缓存的好友公钥在断外网时也能完成局域网抗量子 QUIC 直连。
+                  </p>
+                  <ul class="detail-points">
+                    <li><strong>办公高频细节齐全</strong>：<code>@提及</code>、会话置顶与免打扰、表情回应、个人备忘助手、Markdown 代码高亮、群置顶与审批禁言、Opus 短语音、小群零写放大已读明细。</li>
+                    <li><strong>严格 60 秒撤回</strong>：以服务端时钟为准清空正文与附件权限，自动联动引用回复与群置顶，并在发送端内存保留 2 分钟重新编辑。</li>
+                    <li><strong>隐私与兜底兼顾</strong>：提供隐藏公网 IP 开关；离线或对称 NAT 打洞失败 2 秒内自动切回服务端中转与 TPNS 推送。</li>
+                  </ul>
+                </div>
+
+                <div class="demo-card" aria-label="三级通信路径交互预览">
+                  <div class="demo-card-head">
+                    <span class="demo-card-title">三级自适应通信路径</span>
+                    <span class="demo-card-sub">点击切换查看路由与开销</span>
+                  </div>
+                  <div class="route-switcher" role="group" aria-label="切换通信层级">
+                    <button type="button" class="route-btn" data-route="lan" aria-pressed="true">层级 1 · 局域网直连</button>
+                    <button type="button" class="route-btn" data-route="wan" aria-pressed="false">层级 2 · 公网打洞</button>
+                    <button type="button" class="route-btn" data-route="relay" aria-pressed="false">层级 3 · 服务端兜底</button>
+                  </div>
+                  <div id="route-inspector" class="route-inspector" aria-live="polite"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 3: Dual PQC TLS & ML-DSA-65 -->
+            <div role="tabpanel" aria-labelledby="tab-pqc" hidden="until-found">
+              <div class="arch-panel-inner">
+                <div class="arch-copy">
+                  <h3>双抗量子 TLS 1.3 网关、ML-DSA 身份与特色密码套件</h3>
+                  <p>
+                    在不破坏兼容性的前提下落地真实可用的后量子密码实验：标准通道默认走 Caddy 的 <code>X25519MLKEM768</code>，
+                    实验通道通过 <code>openHiTLS + PQCP</code> 提供 <code>X25519 + Polar-LAC</code> 混合 TLS 1.3，客户端可在登录页或设置内安全切换。
+                  </p>
+                  <ul class="detail-points">
+                    <li><strong>低频强签名 + 高频轻令牌</strong>：设备登录、扫码跨端背书、高危操作审计与发版验签采用 <code>Ed25519 + ML-DSA-65</code>，日常请求使用 15 分钟 256-bit 抗量子对称令牌。</li>
+                    <li><strong>切换不丢本地缓存</strong>：软件内切换 TLS 算法时优雅关闭旧连接并自动退回登录页，保留本地 SQLite，一键本机密钥秒登并校验服务端实测协商组。</li>
+                    <li><strong>四项抗量子特色能力</strong>：5 GB 云盘量子保险箱与免口令分享、量子安全纹与握手测速、对话/文件 <code>.yusuo-proof</code> 联署存证以及桌面能力令牌。</li>
+                  </ul>
+                </div>
+
+                <div class="demo-card" aria-label="双 TLS 1.3 通道对比预览">
+                  <div class="demo-card-head">
+                    <span class="demo-card-title">TLS 1.3 通道配置对比</span>
+                    <span class="demo-card-sub">登录页与软件内可自由切换</span>
+                  </div>
+                  <div class="route-switcher" role="group" aria-label="切换 TLS 模式">
+                    <button type="button" class="tls-btn" data-tls="standard" aria-pressed="true">标准模式 (:443)</button>
+                    <button type="button" class="tls-btn" data-tls="polarlac" aria-pressed="false">Polar-LAC 实验 (:8443)</button>
+                  </div>
+                  <div id="tls-inspector" class="route-inspector" aria-live="polite"></div>
+                </div>
+              </div>
+            </div>
+
+            <!-- Panel 4: Programmable Desktop & Lite Server -->
+            <div role="tabpanel" aria-labelledby="tab-programmable" hidden="until-found">
+              <div class="arch-panel-inner">
+                <div class="arch-copy">
+                  <h3>桌面可编程节点 + 克制的单机服务端与唯一 AI 网关</h3>
+                  <p>
+                    桌面端将共享 Rust Core 常驻在本机回环地址，图形界面、CLI、脚本与经授权的外部 AI Agent（如 Antigravity / Cursor）共用同一套本地 API 与内置 MCP Server；
+                    云端收敛为唯一一套 OpenAI 兼容网关，由默认超级管理员统一配置与审计。
+                  </p>
+                  <ul class="detail-points">
+                    <li><strong>五层本地安全防线</strong>：仅绑 <code>127.0.0.1</code>、防 CSRF 与 DNS 重绑定、首次弹窗最小权限 Scope 授权、P3 升级 <code>ML-DSA-65</code> 能力令牌与本地审计日志。</li>
+                    <li><strong>单机 2C4G 轻量化底座</strong>：FastAPI + 同机 Docker PostgreSQL 17 + 100 GB 同地域免费内网对象存储 + 6 层 <code>APScheduler</code> 定时清理与水位护栏。</li>
+                    <li><strong>唯一云端 OpenAI 网关与超管</strong>：API Key 经 <code>AES-256-GCM</code> 加密落库、支持超管一键测通热生效；默认超管零硬编码初始密码，首次登录强制改密并绑定管理设备。</li>
+                  </ul>
+                </div>
+
+                <div class="demo-console" aria-label="桌面本地 API 与 CLI 示例">
+                  <div class="demo-console-bar">
+                    <span class="console-title">桌面端可编程接口 · 127.0.0.1:随机端口</span>
+                    <button id="api-copy-snippet" class="console-copy-btn" type="button">复制片段</button>
+                  </div>
+                  <div class="demo-cmd-pills" role="group" aria-label="切换调用示例">
+                    <button type="button" class="api-tab-btn" data-snippet="pwsh" aria-pressed="true">PowerShell 7</button>
+                    <button type="button" class="api-tab-btn" data-snippet="cli" aria-pressed="false">yusuo CLI</button>
+                    <button type="button" class="api-tab-btn" data-snippet="mcp" aria-pressed="false">内置 MCP</button>
+                  </div>
+                  <pre id="api-snippet-screen" class="console-screen" aria-live="polite"></pre>
+                </div>
+              </div>
+            </div>
+          </div>
+        </div>
+      </div>
+    </section>
+
+    <section id="releases" class="section" tabindex="-1" aria-labelledby="releases-heading">
+      <div class="container">
+        <div class="section-head">
+          <div>
+            <h2 id="releases-heading">个人开发进度与发行版同步</h2>
             <p id="release-date" class="section-sub">自动同步自 GitHub 仓库 dasixasdw/Yusuo</p>
           </div>
 
@@ -169,13 +408,53 @@
               target="_blank"
               rel="noopener noreferrer"
             >
-              GitHub 发行页
+              GitHub Releases
             </a>
           </div>
         </div>
 
+        <div class="milestone-done-bar">
+          <span class="done-dot" aria-hidden="true"></span>
+          <span>已完成基础里程碑：yusuo.online 静态发布页上线，7 大工程域 13 份开发规范已全部定稿。</span>
+        </div>
+
+        <ol class="roadmap-strip" aria-label="P0 到 P4 开发路线进度">
+          <li class="roadmap-step" data-phase="active">
+            <div class="step-top">
+              <span class="step-code">P0</span>
+              <span class="step-badge">当前阶段</span>
+            </div>
+            <h3>FastAPI + PG17 服务端</h3>
+            <p>超管初始化、唯一 AI 网关、基础聊天与 5 GB 云盘</p>
+          </li>
+          <li class="roadmap-step" data-phase="planned">
+            <div class="step-top">
+              <span class="step-code">P1</span>
+              <span class="step-badge">规划中</span>
+            </div>
+            <h3>Rust 核心与桌面 MVP</h3>
+            <p>SQLite FTS5、本地 API、14 项体验与超管面板</p>
+          </li>
+          <li class="roadmap-step" data-phase="planned">
+            <div class="step-top">
+              <span class="step-code">P2</span>
+              <span class="step-badge">规划中</span>
+            </div>
+            <h3>移动端与群组远程沙箱</h3>
+            <p>TPNS 推送、5 GB 沙箱 /terminal、PTY / tmux 与 MCP</p>
+          </li>
+          <li class="roadmap-step" data-phase="planned">
+            <div class="step-top">
+              <span class="step-code">P3–P4</span>
+              <span class="step-badge">规划中</span>
+            </div>
+            <h3>Polar-LAC 与 P2P 生态</h3>
+            <p>8443 双 TLS、量子保险箱/存证、Remote-SSH 与直连</p>
+          </li>
+        </ol>
+
         <div class="platform-container">
-          <ul id="platform-grid" class="platform-grid" aria-label="各平台客户端下载">
+          <ul id="platform-grid" class="platform-grid" aria-label="各平台客户端构建状态与下载">
             <li class="platform-card" data-platform="windows">
               <div class="platform-card-top">
                 <div class="platform-title-group">
@@ -186,9 +465,9 @@
                 </div>
                 <span class="current-badge" hidden>当前设备</span>
               </div>
-              <p class="platform-spec">Windows 10 / 11 (x64)</p>
+              <p class="platform-spec">Windows 10 / 11 (x64) · 含本地 API / CLI</p>
               <div class="platform-action-slot">
-                <span class="pending-label">等待首个发行版</span>
+                <span class="pending-label">P1 阶段推出首个安装包</span>
               </div>
             </li>
 
@@ -203,9 +482,9 @@
                 </div>
                 <span class="current-badge" hidden>当前设备</span>
               </div>
-              <p class="platform-spec">Apple Silicon / Intel</p>
+              <p class="platform-spec">Apple Silicon / Intel · 含本地 API / CLI</p>
               <div class="platform-action-slot">
-                <span class="pending-label">等待首个发行版</span>
+                <span class="pending-label">P1 阶段推出首个安装包</span>
               </div>
             </li>
 
@@ -220,9 +499,9 @@
                 </div>
                 <span class="current-badge" hidden>当前设备</span>
               </div>
-              <p class="platform-spec">Android 10+ APK 直装</p>
+              <p class="platform-spec">Android 10+ APK · 静态链接 Rust 核心</p>
               <div class="platform-action-slot">
-                <span class="pending-label">等待首个发行版</span>
+                <span class="pending-label">P2 阶段随移动端同步发布</span>
               </div>
             </li>
 
@@ -237,9 +516,9 @@
                 </div>
                 <span class="current-badge" hidden>当前设备</span>
               </div>
-              <p class="platform-spec">App Store / TestFlight</p>
+              <p class="platform-spec">App Store / TestFlight · 静态链接无子进程</p>
               <div class="platform-action-slot">
-                <span class="pending-label">即将上架 TestFlight</span>
+                <span class="pending-label">P2 阶段开放 TestFlight</span>
               </div>
             </li>
           </ul>
@@ -247,13 +526,13 @@
 
         <div class="release-notes-box">
           <div class="notes-head">
-            <h3 id="release-title">发行说明</h3>
+            <h3 id="release-title">版本清单状态</h3>
             <span id="release-source-badge" class="source-note">读取版本清单</span>
           </div>
           <p id="release-notes" class="notes-body">正在加载最新发行说明。</p>
 
           <details class="release-details">
-            <summary>查看全部安装包附件、校验摘要与最近 Git 标签</summary>
+            <summary>查看发行附件、校验摘要与最近 Git 标签</summary>
             <div class="details-columns">
               <div>
                 <h4>发行版附件</h4>
@@ -273,57 +552,28 @@
       </div>
     </section>
 
-    <section id="highlights" class="section" aria-labelledby="highlights-heading">
-      <div class="container spec-layout">
-        <div class="spec-intro">
-          <h2 id="highlights-heading">核心设计特性</h2>
-          <p>
-            不把浏览器当作重型客户端的替代品。语梭将本地存储、缓存与前沿密码算法留在原生设备端，让服务端保持克制与可靠。
-          </p>
-        </div>
-
-        <div class="spec-ledger">
-          <article class="spec-row">
-            <h3>实时聊天、群组与 60 秒严格撤回</h3>
-            <p>
-              单聊与群组共用会话序号增量同步。撤回严格以服务端时钟 60 秒为界，触发后立即清空云端正文与附件授权，并通知桌面与移动端同步抹除本地 SQLite 副本；单方删除消息或清空会话仅影响本人视图。
-            </p>
-          </article>
-
-          <article class="spec-row">
-            <h3>图片预览优化与 5 GB 个人云盘</h3>
-            <p>
-              客户端发送图片前自动生成轻量化 WebP 预览图，降低移动网络与服务器下行开销。文件直传前由服务端 PostgreSQL 事务预占 5 GB 配额并在上传后内网核验真实大小；聊天临时媒体定期自动清理，重要文件可一键内网转存到永久云盘。
-            </p>
-          </article>
-
-          <article class="spec-row">
-            <h3>桌面端本地 API、CLI 与内置 MCP</h3>
-            <p>
-              桌面客户端采用核心与界面分离设计，仅在本机回环地址开放受令牌保护的 HTTP API。图形界面、命令行脚本以及经授权的 AI 助手均通过同一套接口操作本地数据。
-            </p>
-          </article>
-
-          <article class="spec-row">
-            <h3>分层抗量子混合加密</h3>
-            <p>
-              网关层通过 TLS 1.3 原生协商 X25519MLKEM768；桌面与移动端另提供可选实验开关，在应用层启用基于 openHiTLS PQCP 的 X25519 + Polar-LAC 混合密钥交换，确保实验探索与经典安全性兼得。
-            </p>
-          </article>
-        </div>
-      </div>
-    </section>
-
-    <section id="blog" class="section section-tinted" aria-labelledby="blog-heading">
+    <section id="notes" class="section section-tinted" tabindex="-1" aria-labelledby="blog-heading">
       <div class="container">
         <div class="blog-header">
           <div>
-            <h2 id="blog-heading">开发日志</h2>
-            <p id="post-count" class="section-sub">正在加载日志……</p>
+            <h2 id="blog-heading">开发手记</h2>
+            <p id="post-count" class="section-sub">正在加载手记……</p>
           </div>
 
-          <div id="category-filters" class="category-filters" role="group" aria-label="按分类筛选开发日志">
-            <button type="button" class="filter-chip" data-category="all" aria-pressed="true">全部</button>
+          <div class="blog-controls">
+            <label class="search-field" for="post-search">
+              <span class="sr-only">搜索开发手记</span>
+              <input
+                id="post-search"
+                class="search-input"
+                type="search"
+                placeholder="搜索手记关键词…"
+                autocomplete="off"
+              >
+            </label>
+            <div id="category-filters" class="category-filters" role="group" aria-label="按分类筛选开发手记">
+              <button type="button" class="filter-chip" data-category="all" aria-pressed="true">全部</button>
+            </div>
           </div>
         </div>
 
@@ -333,50 +583,73 @@
       </div>
     </section>
 
-    <section id="links" class="section" aria-labelledby="links-heading">
+    <section id="docs" class="section" tabindex="-1" aria-labelledby="docs-heading">
       <div class="container links-layout">
         <div class="links-intro">
-          <h2 id="links-heading">项目链接与同步说明</h2>
+          <h2 id="docs-heading">工程文档与仓库入口</h2>
           <p>
-            仓库代码、发布记录与问题追踪均托管在 GitHub，遵循 Apache License 2.0 开放协议。
+            项目所有架构选型、数据库 DDL、协议契约与安全红线均以 Apache-2.0 协议公开在 GitHub。欢迎提 Issue 讨论或一起折腾。
           </p>
+
+          <div class="clone-box">
+            <code id="clone-cmd">git clone https://github.com/dasixasdw/Yusuo.git</code>
+            <button id="copy-clone-btn" class="btn-mini" type="button">复制</button>
+          </div>
+
+          <div class="quick-repo-links">
+            <a href="https://github.com/dasixasdw/Yusuo/issues" target="_blank" rel="noopener noreferrer">提交反馈与建议</a>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">Apache-2.0 许可证</a>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/README.md" target="_blank" rel="noopener noreferrer">项目 README</a>
+          </div>
         </div>
 
-        <ul class="project-links-grid">
+        <ul class="project-links-grid" aria-label="7 大工程域设计规范目录">
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">源代码仓库</span>
-              <span class="link-meta"><code>dasixasdw/Yusuo</code></span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/01-architecture/01-system-overview.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">总体架构与技术栈总览</span>
+              <span class="link-meta">01-architecture</span>
             </a>
           </li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo/releases" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">历史发行版</span>
-              <span class="link-meta">GitHub Releases</span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/02-security-and-pqc/01-pqc-tls-and-switching.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">双抗量子 TLS 1.3 与切换规范</span>
+              <span class="link-meta">02-security-and-pqc</span>
             </a>
           </li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo/tags" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">版本标签索引</span>
-              <span class="link-meta">Git Tags</span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/02-security-and-pqc/02-identity-auth-and-mldsa.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">ML-DSA-65 设备认证与审计</span>
+              <span class="link-meta">02-security-and-pqc</span>
             </a>
           </li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo/issues" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">问题反馈与建议</span>
-              <span class="link-meta">GitHub Issues</span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/03-messaging-and-sync/01-chat-core-and-sync.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">聊天核心、同步与 14 项体验</span>
+              <span class="link-meta">03-messaging-and-sync</span>
             </a>
           </li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">开源许可证</span>
-              <span class="link-meta">Apache License 2.0</span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/03-messaging-and-sync/02-p2p-peer-cache.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">Peer 缓存与三级 P2P 直连</span>
+              <span class="link-meta">03-messaging-and-sync</span>
             </a>
           </li>
           <li>
-            <a href="https://github.com/dasixasdw/Yusuo/blob/main/README.md" target="_blank" rel="noopener noreferrer">
-              <span class="link-title">项目自述文档</span>
-              <span class="link-meta">README.md</span>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/04-storage-and-media/01-storage-drive-and-cleanup.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">100 GB 存储、5 GB 云盘与清理</span>
+              <span class="link-meta">04-storage-and-media</span>
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/05-sandbox-ai-and-admin/01-group-remote-sandbox.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">群组 5 GB 远程沙箱与本地终端</span>
+              <span class="link-meta">05-sandbox-ai-and-admin</span>
+            </a>
+          </li>
+          <li>
+            <a href="https://github.com/dasixasdw/Yusuo/blob/main/docs/06-client-and-platform/01-rust-core-and-desktop-api.md" target="_blank" rel="noopener noreferrer">
+              <span class="link-title">共享 Rust 核心与桌面 API / MCP</span>
+              <span class="link-meta">06-client-and-platform</span>
             </a>
           </li>
         </ul>
@@ -388,7 +661,7 @@
     <div class="container footer-inner">
       <div class="footer-brand">
         <img src="./assets/yusuo-icon-indigo.svg" alt="" width="22" height="22" loading="lazy">
-        <span>语梭 Yusuo</span>
+        <span>语梭 Yusuo · 由 dasixasdw 独立设计与构建</span>
       </div>
       <div class="footer-meta">
         <a href="https://github.com/dasixasdw/Yusuo/blob/main/LICENSE" target="_blank" rel="noopener noreferrer">
@@ -397,6 +670,7 @@
         <a href="https://github.com/dasixasdw/Yusuo" target="_blank" rel="noopener noreferrer">
           GitHub
         </a>
+        <a href="#top">返回顶部</a>
         <span>备案办理中</span>
       </div>
     </div>
@@ -411,18 +685,20 @@
         </div>
         <div class="dialog-actions">
           <button id="copy-post-link" class="btn-mini" type="button">复制链接</button>
-          <form method="dialog">
-            <button class="btn-mini" type="submit" aria-label="关闭文章">关闭</button>
-          </form>
+          <button id="dialog-close-top" class="btn-mini" type="button" aria-label="关闭文章">关闭</button>
         </div>
       </header>
       <div id="post-dialog-body" class="dialog-body"></div>
       <footer class="dialog-footer">
-        <form method="dialog">
-          <button class="btn btn-secondary btn-compact" type="submit">关闭阅读</button>
-        </form>
+        <div class="dialog-pager">
+          <button id="post-prev-btn" class="btn-mini" type="button">上一篇</button>
+          <button id="post-next-btn" class="btn-mini" type="button">下一篇</button>
+        </div>
+        <button id="dialog-close-bottom" class="btn btn-secondary btn-compact" type="button">关闭阅读</button>
       </footer>
     </article>
   </dialog>
+
+  <div id="toast-banner" class="toast-banner" role="status" aria-live="polite" hidden></div>
 </body>
 </html>

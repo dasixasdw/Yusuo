@@ -328,6 +328,7 @@ export function initQuantumEmblem(canvas, options = {}) {
   let modeBlend = 0; // Smooth 0 (coherent) <-> 1 (Milky Way galaxy) backdrop/color blend
   let condenseElapsed = 0; // Tracks core-outward nucleation clock on restoration
   let isVisible = true;
+  let userPaused = false;
   let rafId = null;
   let lastTime = 0;
   let simTime = 0;
@@ -719,8 +720,21 @@ export function initQuantumEmblem(canvas, options = {}) {
     }
   }
 
+  function setPaused(nextPaused) {
+    userPaused = Boolean(nextPaused);
+    if (userPaused) {
+      if (rafId !== null) {
+        window.cancelAnimationFrame(rafId);
+        rafId = null;
+      }
+      lastTime = 0;
+    } else if (!reducedMotion) {
+      ensureLoop();
+    }
+  }
+
   function loop(now) {
-    if (!isVisible || document.hidden || reducedMotion) {
+    if (!isVisible || document.hidden || reducedMotion || userPaused) {
       rafId = null;
       lastTime = 0;
       return;
@@ -732,7 +746,7 @@ export function initQuantumEmblem(canvas, options = {}) {
   }
 
   function ensureLoop() {
-    if (reducedMotion || !isVisible || document.hidden || rafId !== null) return;
+    if (reducedMotion || userPaused || !isVisible || document.hidden || rafId !== null) return;
     lastTime = 0;
     rafId = window.requestAnimationFrame(loop);
   }
@@ -806,8 +820,16 @@ export function initQuantumEmblem(canvas, options = {}) {
   }
 
   return {
-    triggerPulse: () => triggerPulse(HALF, HALF),
-    setMode,
+    triggerPulse: () => {
+      if (userPaused) setPaused(false);
+      triggerPulse(HALF, HALF);
+    },
+    setMode: (nextMode) => {
+      if (userPaused) setPaused(false);
+      setMode(nextMode);
+    },
     getMode: () => mode,
+    setPaused,
+    isPaused: () => userPaused,
   };
 }
