@@ -6,8 +6,9 @@
 
 ## 开发文档
 
-项目已按 7 大工程域拆分沉淀了 **13 份细化开发规范**（含技术栈、需求清单、DDL/接口契约、安全红线与验收测试），详见总索引 [`docs/README.md`](./docs/README.md)：
+项目文档分为 **线性执行与强约束规范（编码必读）** 与 **7 大工程域深度参考（13 份）**，总索引见 [`docs/README.md`](./docs/README.md)：
 
+- **00 · 线性开发与强约束规范（必读）**：[工程规范手册（技术栈/接口/命名/注释）](./docs/00-linear-dev-guide/01-engineering-standards.md) · [Stage 0–10 线性施工手册](./docs/00-linear-dev-guide/02-linear-development-playbook.md) · [部署与故障应急运维手册](./docs/00-linear-dev-guide/03-operations-and-maintenance-runbook.md)
 - **01 · 总体架构与演进**：[全局系统架构与技术栈总览](./docs/01-architecture/01-system-overview.md) · [增长期扩容演进方案](./docs/01-architecture/02-growth-evolution.md)
 - **02 · 抗量子安全体系**：[双抗量子 TLS 1.3 网关与切换规范](./docs/02-security-and-pqc/01-pqc-tls-and-switching.md) · [`ML-DSA-65` 身份认证与审计](./docs/02-security-and-pqc/02-identity-auth-and-mldsa.md) · [抗量子特色套件（#1/#3/#4/#6）与可选 E2EE](./docs/02-security-and-pqc/03-pqc-features-and-e2ee.md)
 - **03 · 即时通信与 P2P**：[聊天核心、统一增量同步与 14 项现代体验](./docs/03-messaging-and-sync/01-chat-core-and-sync.md) · [用户层 Peer 缓存与三级 P2P 直连](./docs/03-messaging-and-sync/02-p2p-peer-cache.md)
