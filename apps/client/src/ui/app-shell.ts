@@ -1411,8 +1411,11 @@ export class YusuoAppShell {
                    </button>`
                 : ""
             }
-            <button type="button" class="nav-btn" data-nav="me" aria-current="${this.activeTab === "me" || this.activeTab === "settings" ? "page" : "false"}">
+            <button type="button" class="nav-btn" data-nav="me" aria-current="${this.activeTab === "me" ? "page" : "false"}">
               <span aria-hidden="true">👤</span><span>我</span>
+            </button>
+            <button type="button" class="nav-btn" data-nav="settings" aria-current="${this.activeTab === "settings" ? "page" : "false"}">
+              <span aria-hidden="true">⚙️</span><span>设置</span>
             </button>
           </div>
           <button type="button" class="tls-rail-pill" id="btn-rail-tls" title="当前抗量子 TLS 传输栈，点击切换">
@@ -1595,7 +1598,11 @@ export class YusuoAppShell {
     // 导航切换
     this.root.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((btn) => {
       btn.addEventListener("click", () => {
-        this.activeTab = btn.dataset.nav as ActiveTab;
+        const nextTab = btn.dataset.nav as ActiveTab;
+        if (nextTab === "settings" && this.activeTab !== "settings") {
+          this.settingsSection = "general";
+        }
+        this.activeTab = nextTab;
         this.managedConvId = null;
         this.pendingConversationAction = null;
         if (this.activeTab === "chat") {
