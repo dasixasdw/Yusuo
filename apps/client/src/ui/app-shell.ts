@@ -18,6 +18,7 @@ import type {
   UserProfile,
 } from "../bridge/core-bridge";
 import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
+import { EMOJI_CATEGORIES, quickReactionEmojis } from "../utils/emojis";
 
 type ActiveTab = "chat" | "drive" | "ai" | "admin" | "me" | "settings";
 type ThemeChoice = "system" | "light" | "dark";
@@ -62,7 +63,7 @@ const MENTION_CANDIDATES: ReadonlyArray<{ id: string; label: string; groupOnly?:
   { id: "peer-2", label: "部署脚本助手" },
   { id: "peer-ops", label: "运维值守节点" },
 ];
-const MESSAGE_REACTION_PALETTE = ["👍", "❤️", "😂", "😮", "😢", "🎉"] as const;
+const RECENT_REACTIONS_KEY = "yusuo-recent-reactions";
 
 function readSavedComposerHeight(): number {
   try {
@@ -129,6 +130,24 @@ function applyThemeChoice(choice: ThemeChoice): void {
     }
   } catch {
     // 忽略持久化受限
+  }
+}
+
+function readRecentReactions(): string[] {
+  try {
+    const parsed: unknown = JSON.parse(localStorage.getItem(RECENT_REACTIONS_KEY) ?? "[]");
+    if (!Array.isArray(parsed)) return [];
+    return parsed.filter((value): value is string => typeof value === "string").slice(0, 24);
+  } catch {
+    return [];
+  }
+}
+
+function saveRecentReactions(emojis: readonly string[]): void {
+  try {
+    localStorage.setItem(RECENT_REACTIONS_KEY, JSON.stringify(emojis));
+  } catch {
+    // 忽略受限存储上下文
   }
 }
 
@@ -230,6 +249,8 @@ export class YusuoAppShell {
   private messages: LocalMessage[] = [];
   private messageActionId: string | null = null;
   private replyTargetId: string | null = null;
+  private recentReactionEmojis: string[] = readRecentReactions();
+  private emojiPickerExpanded = false;
   private drafts = new Map<string, ConversationDraft>();
   private searchQuery = "";
   private searchHits: SearchHit[] = [];
@@ -544,6 +565,7 @@ export class YusuoAppShell {
       if (existing?.open) return;
     }
     this.messageActionId = messageId;
+    this.emojiPickerExpanded = false;
     this.render();
     const dialog = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
     if (dialog && !dialog.open) {
@@ -576,11 +598,53 @@ export class YusuoAppShell {
     this.messageActionId = null;
     try {
       await this.bridge.toggleMessageReaction(messageId, emoji);
+      if (!wasMine) {
+        const nextRecent = [emoji, ...this.recentReactionEmojis.filter((item) => item !== emoji)].slice(
+          0,
+          24,
+        );
+        this.recentReactionEmojis = nextRecent;
+        saveRecentReactions(nextRecent);
+      }
       await this.refreshAll();
       this.showToast(wasMine ? `已取消 ${emoji} 表情评价` : `已添加 ${emoji} 表情评价`);
     } catch (err) {
       const reason = err instanceof Error ? err.message : String(err);
       this.showToast(`表情评价失败：${reason}`);
+    }
+  }
+
+  private async copyMessageText(messageId: string): Promise<void> {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    const selection = window.getSelection()?.toString().trim() ?? "";
+    const content = message.content_plain ?? "";
+    const payload = selection && content.includes(selection) ? selection : content;
+    this.messageActionId = null;
+    this.render();
+    if (!payload) {
+      this.showToast("这条消息没有可复制的文字");
+      return;
+    }
+    try {
+      await navigator.clipboard.writeText(payload);
+      this.showToast("消息文字已复制");
+    } catch {
+      this.showToast("当前上下文未授权剪贴板访问");
+    }
+  }
+
+  private async recallMessageFromMenu(messageId: string): Promise<void> {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || !isSelfMessage(message) || message.recalled_at_ms !== null) return;
+    this.messageActionId = null;
+    try {
+      await this.bridge.recallMessage(messageId);
+      await this.refreshAll();
+      this.showToast("消息已撤回并同步抹除本地 FTS5 索引");
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`撤回失败：${reason}`);
     }
   }
 
@@ -1495,6 +1559,43 @@ export class YusuoAppShell {
         .map((reaction) => reaction.emoji),
     );
     const sender = isSelfMessage(message) ? "我" : message.sender_name || "成员";
+    const quickEmojis = quickReactionEmojis(this.recentReactionEmojis);
+    const renderEmojiButton = (emoji: string): string => `
+      <button
+        type="button"
+        class="msg-action-emoji ${mine.has(emoji) ? "is-mine" : ""}"
+        data-react-emoji="${escapeHtml(emoji)}"
+        aria-label="${mine.has(emoji) ? "取消" : "添加"} ${escapeHtml(emoji)} 表情评价"
+        aria-pressed="${mine.has(emoji)}"
+      >${escapeHtml(emoji)}</button>
+    `;
+    const recentSection =
+      this.recentReactionEmojis.length > 0
+        ? `
+          <div class="emoji-picker-section">
+            <div class="emoji-picker-label">最近使用</div>
+            <div class="emoji-picker-grid">${this.recentReactionEmojis.map(renderEmojiButton).join("")}</div>
+          </div>
+        `
+        : "";
+    const fullEmojiPicker = this.emojiPickerExpanded
+      ? `
+        <div class="emoji-picker-full" aria-label="完整表情列表">
+          ${recentSection}
+          ${EMOJI_CATEGORIES.map(
+            (category) => `
+              <div class="emoji-picker-section">
+                <div class="emoji-picker-label">${escapeHtml(category.label)}</div>
+                <div class="emoji-picker-grid">${category.emojis.map(renderEmojiButton).join("")}</div>
+              </div>
+            `,
+          ).join("")}
+        </div>
+      `
+      : "";
+    const recallInMenu = isSelfMessage(message)
+      ? `<button type="button" class="manage-option manage-option-danger" data-menu-recall="${escapeHtml(message.id)}">↩ 撤回这条消息</button>`
+      : "";
     return `
       <dialog id="message-action-dialog" class="message-action-dialog" closedby="any" aria-labelledby="message-action-title">
         <div class="msg-action-head">
@@ -1502,22 +1603,18 @@ export class YusuoAppShell {
           <span class="settings-hint">${escapeHtml(sender)} · ${formatClock(message.created_at_ms)}</span>
         </div>
         <div class="msg-action-preview">${escapeHtml(summarizeMessageForQuote(message))}</div>
-        <div class="msg-action-subtitle">添加表情评价</div>
+        <div class="msg-action-subtitle">添加表情评价${this.recentReactionEmojis.length > 0 ? " · 最近使用优先" : ""}</div>
         <div class="msg-action-emoji-row" role="group" aria-label="表情评价">
-          ${MESSAGE_REACTION_PALETTE.map(
-            (emoji) => `
-              <button
-                type="button"
-                class="msg-action-emoji ${mine.has(emoji) ? "is-mine" : ""}"
-                data-react-emoji="${emoji}"
-                aria-label="${mine.has(emoji) ? "取消" : "添加"} ${emoji} 表情评价"
-                aria-pressed="${mine.has(emoji)}"
-              >${emoji}</button>
-            `,
-          ).join("")}
+          ${quickEmojis.map(renderEmojiButton).join("")}
         </div>
+        <button type="button" class="emoji-picker-toggle" data-toggle-emoji-picker aria-expanded="${this.emojiPickerExpanded}">
+          ${this.emojiPickerExpanded ? "收起完整表情列表 ▴" : "展开全部表情 ▾"}
+        </button>
+        ${fullEmojiPicker}
         <div class="msg-action-buttons">
           <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
+          <button type="button" class="manage-option" data-copy-message="${escapeHtml(message.id)}">⧉ 复制消息文字</button>
+          ${recallInMenu}
         </div>
         <div class="dialog-actions">
           <button type="button" class="btn-secondary" data-close-msg-action>取消</button>
@@ -1900,6 +1997,26 @@ export class YusuoAppShell {
         ?.addEventListener("click", () => {
           const messageId = this.messageActionId;
           if (messageId) this.startReplyTo(messageId);
+        });
+      messageDialog
+        .querySelector<HTMLButtonElement>("[data-copy-message]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) void this.copyMessageText(messageId);
+        });
+      messageDialog
+        .querySelector<HTMLButtonElement>("[data-menu-recall]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) void this.recallMessageFromMenu(messageId);
+        });
+      messageDialog
+        .querySelector<HTMLButtonElement>("[data-toggle-emoji-picker]")
+        ?.addEventListener("click", () => {
+          this.emojiPickerExpanded = !this.emojiPickerExpanded;
+          this.render();
+          const refreshed = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
+          if (refreshed && !refreshed.open) refreshed.showModal();
         });
       messageDialog
         .querySelector<HTMLButtonElement>("[data-close-msg-action]")
