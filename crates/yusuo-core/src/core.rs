@@ -19,9 +19,9 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalSendStatus, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
-    TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES,
-    MOBILE_LRU_CAP_BYTES,
+    LocalMessage, LocalReaction, LocalSendStatus, PlatformKind, SearchHit, SearchQuery,
+    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
+    MAX_CHAT_ATTACHMENT_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
@@ -291,6 +291,15 @@ impl YusuoCore {
         self.store.delete_conversation(conversation_id)
     }
 
+    /// 切换本机用户对一条消息的某个表情评价（添加 / 取消）。
+    pub fn toggle_message_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> CoreResult<Vec<LocalReaction>> {
+        self.store.toggle_message_reaction(message_id, emoji)
+    }
+
     /// 客户端发送状态机：先原子落本地 SQLite (`sending`)，在线时上送云端转 `sent`，失败标记 `failed` 可一键重发。
     pub async fn send_text_message(
         &self,
@@ -298,9 +307,62 @@ impl YusuoCore {
         content: &str,
         existing_client_msg_id: Option<String>,
     ) -> CoreResult<LocalMessage> {
+        self.send_text_message_with_metadata(
+            conversation_id,
+            content,
+            existing_client_msg_id,
+            None,
+            None,
+        )
+        .await
+    }
+
+    /// 带 `@提及` 与引用回复元数据的本地优先文本发送入口。
+    pub async fn send_text_message_with_metadata(
+        &self,
+        conversation_id: &str,
+        content: &str,
+        existing_client_msg_id: Option<String>,
+        mentions_json: Option<String>,
+        reply_to_msg_id: Option<String>,
+    ) -> CoreResult<LocalMessage> {
         let trimmed = content.trim();
         if trimmed.is_empty() {
             return Err(CoreError::Validation("消息内容不能为空".to_string()));
+        }
+        let normalized_mentions = match mentions_json.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(raw) => {
+                if raw.len() > 8_192 {
+                    return Err(CoreError::Validation("@提及元数据超过大小限制".to_string()));
+                }
+                let parsed: Value = serde_json::from_str(raw)?;
+                if !parsed.is_object() {
+                    return Err(CoreError::Validation(
+                        "@提及元数据必须是 JSON 对象".to_string(),
+                    ));
+                }
+                Some(parsed.to_string())
+            }
+        };
+        let reply_to_msg_id = reply_to_msg_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        if let Some(target_id) = &reply_to_msg_id {
+            let target = self
+                .store
+                .get_message_by_id(target_id)?
+                .ok_or_else(|| CoreError::NotFound("引用的原消息不存在".to_string()))?;
+            if target.conversation_id != conversation_id {
+                return Err(CoreError::Validation(
+                    "只能引用当前会话中的消息".to_string(),
+                ));
+            }
+            if target.recalled_at_ms.is_some() {
+                return Err(CoreError::Validation("已撤回的消息不能被引用".to_string()));
+            }
         }
 
         let now_ms = Utc::now().timestamp_millis();
@@ -338,11 +400,12 @@ impl YusuoCore {
             hlc_ts: format!("{now_ms}:0"),
             local_status: LocalSendStatus::Sending.as_str().to_string(),
             content_plain: Some(trimmed.to_string()),
-            mentions_json: None,
+            mentions_json: normalized_mentions.clone(),
             reactions_json: None,
             recalled_at_ms: None,
             created_at_ms: now_ms,
             attachment_json: None,
+            reply_to_msg_id: reply_to_msg_id.clone(),
         };
         self.store.upsert_messages_batch(&[local_msg.clone()])?;
         // 清空该会话已发送草稿
@@ -352,7 +415,14 @@ impl YusuoCore {
         if let Some(token) = token_opt {
             match self
                 .cloud
-                .send_message(&token, conversation_id, &client_msg_id, trimmed)
+                .send_message(
+                    &token,
+                    conversation_id,
+                    &client_msg_id,
+                    trimmed,
+                    normalized_mentions.as_deref(),
+                    reply_to_msg_id.as_deref(),
+                )
                 .await
             {
                 Ok(resp) => {
@@ -414,7 +484,11 @@ impl YusuoCore {
             .find(|c| c.id == conversation_id)
         {
             conv.last_seq = conv.last_seq.max(local_msg.seq.unwrap_or(conv.last_seq));
-            conv.last_message_preview = Some(trimmed.chars().take(64).collect());
+            conv.last_message_preview = Some(if reply_to_msg_id.is_some() {
+                format!("回复：{}", trimmed.chars().take(58).collect::<String>())
+            } else {
+                trimmed.chars().take(64).collect()
+            });
             conv.last_message_at_ms = Some(now_ms);
             self.store.upsert_conversation(&conv)?;
         }
@@ -555,6 +629,7 @@ impl YusuoCore {
             recalled_at_ms: None,
             created_at_ms: now_ms,
             attachment_json: Some(attachment_meta.to_string()),
+            reply_to_msg_id: None,
         };
 
         self.store
@@ -637,6 +712,10 @@ impl YusuoCore {
                             recalled_at_ms: None,
                             created_at_ms: Utc::now().timestamp_millis(),
                             attachment_json: None,
+                            reply_to_msg_id: payload
+                                .get("reply_to_msg_id")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
                         });
                     }
                 }

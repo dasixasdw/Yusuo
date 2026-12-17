@@ -11,6 +11,7 @@ import type {
   CoreBridge,
   LocalConversation,
   LocalMessage,
+  MessageReaction,
   SearchHit,
   SystemStatus,
   TlsProfile,
@@ -61,6 +62,7 @@ const MENTION_CANDIDATES: ReadonlyArray<{ id: string; label: string; groupOnly?:
   { id: "peer-2", label: "部署脚本助手" },
   { id: "peer-ops", label: "运维值守节点" },
 ];
+const MESSAGE_REACTION_PALETTE = ["👍", "❤️", "😂", "😮", "😢", "🎉"] as const;
 
 function readSavedComposerHeight(): number {
   try {
@@ -141,6 +143,52 @@ function conversationTypeLabel(type: string): string {
   return "聊天";
 }
 
+function parseReactionList(raw: string | null | undefined): MessageReaction[] {
+  if (!raw) return [];
+  try {
+    const parsed: unknown = JSON.parse(raw);
+    if (!Array.isArray(parsed)) return [];
+    const merged = new Map<string, MessageReaction>();
+    for (const entry of parsed) {
+      if (typeof entry !== "object" || entry === null) continue;
+      const record = entry as Record<string, unknown>;
+      const emoji = typeof record.emoji === "string" ? record.emoji.trim() : "";
+      const count = Math.max(0, Math.trunc(Number(record.count) || 0));
+      if (!emoji || count <= 0) continue;
+      const reactedByMe = record.reacted_by_me === true;
+      const existing = merged.get(emoji);
+      if (existing) {
+        existing.count += count;
+        existing.reacted_by_me = existing.reacted_by_me === true || reactedByMe;
+      } else {
+        merged.set(emoji, { emoji, count, reacted_by_me: reactedByMe });
+      }
+    }
+    return [...merged.values()];
+  } catch {
+    return [];
+  }
+}
+
+function isSelfMessage(message: LocalMessage): boolean {
+  return message.sender_id === "self" || message.sender_id === "local-self";
+}
+
+function summarizeMessageForQuote(message: LocalMessage | undefined): string {
+  if (!message) return "原消息不可用";
+  if (message.recalled_at_ms !== null) return "原消息已撤回";
+  const attachment = parseAttachmentMeta(message.attachment_json);
+  if (attachment) {
+    const label =
+      attachment.kind === "image" ? "[图片]" : attachment.kind === "video" ? "[视频]" : "[文件]";
+    return `${label} ${attachment.file_name}`;
+  }
+  const text = (message.content_plain ?? "").replace(/\s+/g, " ").trim();
+  if (!text) return "[空消息]";
+  const chars = Array.from(text);
+  return chars.length > 96 ? `${chars.slice(0, 96).join("")}…` : text;
+}
+
 function installDialogOutsideFallback(dialog: HTMLDialogElement): void {
   if ("closedBy" in HTMLDialogElement.prototype) {
     return;
@@ -180,6 +228,8 @@ export class YusuoAppShell {
   private conversations: LocalConversation[] = [];
   private activeConvId: string | null = null;
   private messages: LocalMessage[] = [];
+  private messageActionId: string | null = null;
+  private replyTargetId: string | null = null;
   private drafts = new Map<string, ConversationDraft>();
   private searchQuery = "";
   private searchHits: SearchHit[] = [];
@@ -310,6 +360,15 @@ export class YusuoAppShell {
     } else {
       this.messages = [];
     }
+    if (this.messageActionId && !this.messages.some((m) => m.id === this.messageActionId)) {
+      this.messageActionId = null;
+    }
+    if (
+      this.replyTargetId &&
+      !this.messages.some((m) => m.id === this.replyTargetId && m.recalled_at_ms === null)
+    ) {
+      this.replyTargetId = null;
+    }
     this.render();
   }
 
@@ -318,6 +377,8 @@ export class YusuoAppShell {
     this.mobileInThread = true;
     this.showAttachMenu = false;
     this.showMentionStrip = false;
+    this.messageActionId = null;
+    this.replyTargetId = null;
     // 已读即立刻消除未读气泡与 @我 提醒
     if (this.preferences.auto_mark_read_on_open) {
       await this.bridge.markConversationRead(convId);
@@ -473,6 +534,68 @@ export class YusuoAppShell {
     );
     if (!dialog.open) dialog.showModal();
     nameInput?.focus();
+  }
+
+  private openMessageActions(messageId: string): void {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    if (this.messageActionId === messageId) {
+      const existing = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
+      if (existing?.open) return;
+    }
+    this.messageActionId = messageId;
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  private startReplyTo(messageId: string): void {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) {
+      this.showToast("已撤回的消息不能被引用");
+      return;
+    }
+    this.replyTargetId = messageId;
+    this.messageActionId = null;
+    this.render();
+    const input = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+    if (input) {
+      input.focus();
+      const end = input.value.length;
+      input.setSelectionRange(end, end);
+    }
+  }
+
+  private async toggleMessageReaction(messageId: string, emoji: string): Promise<void> {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    const existing = parseReactionList(message.reactions_json).find((item) => item.emoji === emoji);
+    const wasMine = existing?.reacted_by_me === true;
+    this.messageActionId = null;
+    try {
+      await this.bridge.toggleMessageReaction(messageId, emoji);
+      await this.refreshAll();
+      this.showToast(wasMine ? `已取消 ${emoji} 表情评价` : `已添加 ${emoji} 表情评价`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`表情评价失败：${reason}`);
+    }
+  }
+
+  private buildMentionsJson(text: string, conversationType: string): string | null {
+    const matched = MENTION_CANDIDATES.filter(
+      (candidate) =>
+        (!candidate.groupOnly || conversationType === "group") &&
+        text.includes(`@${candidate.label}`),
+    );
+    if (matched.length === 0) return null;
+    return JSON.stringify({
+      user_ids: matched.filter((candidate) => candidate.id !== "all").map((candidate) => candidate.id),
+      mention_all: matched.some((candidate) => candidate.id === "all"),
+      labels: matched.map((candidate) => candidate.label),
+    });
   }
 
   private async handleSendFiles(files: FileList | File[]): Promise<void> {
@@ -659,25 +782,45 @@ export class YusuoAppShell {
       return `<section class="main-pane"><div class="page-scroll"><p>请选择左侧会话开始沟通。</p></div></section>`;
     }
     const draftText = this.drafts.get(conv.id)?.draft_text ?? "";
+    const mentionLabels = MENTION_CANDIDATES.filter(
+      (candidate) => !candidate.groupOnly || conv.type === "group",
+    ).map((candidate) => candidate.label);
     const msgHtml = this.messages
       .map((m, idx) => {
-        const isSelf = m.sender_id === "self" || m.sender_id === "local-self";
+        const isSelf = isSelfMessage(m);
         const isLatest = idx === this.messages.length - 1;
         const recalled = m.recalled_at_ms !== null;
-        let reactionsHtml = "";
-        if (m.reactions_json) {
-          try {
-            const parsed = JSON.parse(m.reactions_json) as Array<{ emoji: string; count: number }>;
-            reactionsHtml = parsed
+        const reactionsHtml = recalled
+          ? ""
+          : parseReactionList(m.reactions_json)
               .map(
-                (r) =>
-                  `<span class="reaction-chip">${escapeHtml(r.emoji)} ${r.count}</span>`,
+                (reaction) => `
+                  <button
+                    type="button"
+                    class="reaction-chip ${reaction.reacted_by_me ? "is-mine" : ""}"
+                    data-toggle-reaction="${escapeHtml(reaction.emoji)}"
+                    data-reaction-message="${escapeHtml(m.id)}"
+                    aria-pressed="${reaction.reacted_by_me === true}"
+                    title="${reaction.reacted_by_me ? "点击取消" : "点击添加"} ${escapeHtml(reaction.emoji)} 表情评价"
+                  >${escapeHtml(reaction.emoji)} <span>${reaction.count}</span></button>
+                `,
               )
               .join("");
-          } catch {
-            reactionsHtml = "";
-          }
-        }
+        const quotedMessage = m.reply_to_msg_id
+          ? this.messages.find((item) => item.id === m.reply_to_msg_id)
+          : undefined;
+        const quotedSender = quotedMessage
+          ? isSelfMessage(quotedMessage)
+            ? "我"
+            : quotedMessage.sender_name || "成员"
+          : "原消息";
+        const quoteHtml =
+          m.reply_to_msg_id && !recalled
+            ? `<button type="button" class="msg-quote" data-quote-jump="${escapeHtml(m.reply_to_msg_id)}" title="点击定位原消息">
+                 <span class="msg-quote-sender">${escapeHtml(quotedSender)}</span>
+                 <span class="msg-quote-text">${escapeHtml(summarizeMessageForQuote(quotedMessage))}</span>
+               </button>`
+            : "";
         const originLabel =
           m.delivery_origin === "p2p_lan"
             ? "LAN QUIC"
@@ -749,17 +892,18 @@ export class YusuoAppShell {
             `;
           }
         } else {
-          bubbleInnerHtml = renderSafeMarkdown(m.content_plain ?? "");
+          bubbleInnerHtml = renderSafeMarkdown(m.content_plain ?? "", mentionLabels);
         }
 
         return `
-          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""}" ${isLatest ? 'tabindex="-1"' : ""}>
+          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""}" data-message-id="${escapeHtml(m.id)}" ${isLatest ? 'tabindex="-1"' : ""}>
             <div class="msg-head">
               <span>${escapeHtml(m.sender_name || m.sender_id)}</span>
               <span>${formatClock(m.created_at_ms)}</span>
               <span>${originLabel}</span>
             </div>
             <div class="msg-bubble">
+              ${quoteHtml}
               ${bubbleInnerHtml}
             </div>
             <div class="msg-foot">
@@ -798,6 +942,20 @@ export class YusuoAppShell {
         </div>
       `
       : "";
+    const replyTarget = this.replyTargetId
+      ? this.messages.find((item) => item.id === this.replyTargetId)
+      : undefined;
+    const replyPreviewHtml = replyTarget
+      ? `
+        <div class="reply-preview-bar" role="status" aria-label="正在引用一条消息">
+          <div class="reply-preview-body">
+            <span class="reply-preview-label">引用 ${escapeHtml(isSelfMessage(replyTarget) ? "我" : replyTarget.sender_name || "成员")}</span>
+            <span class="reply-preview-text">${escapeHtml(summarizeMessageForQuote(replyTarget))}</span>
+          </div>
+          <button type="button" class="reply-preview-cancel" id="btn-cancel-reply" aria-label="取消引用">×</button>
+        </div>
+      `
+      : "";
 
     return `
       <section class="main-pane" id="chat-drop-zone" aria-label="对话详情">
@@ -833,11 +991,12 @@ export class YusuoAppShell {
 
         <div class="composer-shell">
           <div class="composer-resizer" id="composer-resizer" role="separator" aria-orientation="horizontal" aria-label="上下拖拽调整消息输入栏高度" title="上下拖拽调整输入栏高度"></div>
+          ${replyPreviewHtml}
           ${mentionStripHtml}
           <div class="composer-toolbar">
             <button type="button" class="btn-attach-plus" id="btn-attach-plus" aria-label="添加图片、视频或文件" aria-expanded="${this.showAttachMenu}" title="发送图片、视频或文件">＋</button>
             <button type="button" class="btn-secondary" id="btn-toggle-mention" aria-pressed="${this.showMentionStrip}" title="展开横版 @提及栏">@ 提及</button>
-            <span style="font-size:0.74rem;color:var(--text-muted);margin-inline-start:auto;">支持拖入图片 / 视频 / 文件自动发送</span>
+            <span style="font-size:0.74rem;color:var(--text-muted);margin-inline-start:auto;">右键 / 长按消息可引用、添加表情评价</span>
             ${attachMenuHtml}
             <input type="file" id="input-pick-media" accept="image/*,video/*" multiple hidden />
             <input type="file" id="input-pick-file" multiple hidden />
@@ -1325,6 +1484,48 @@ export class YusuoAppShell {
     `;
   }
 
+  private renderMessageActionDialog(): string {
+    const message = this.messageActionId
+      ? this.messages.find((item) => item.id === this.messageActionId)
+      : undefined;
+    if (!message || message.recalled_at_ms !== null) return "";
+    const mine = new Set(
+      parseReactionList(message.reactions_json)
+        .filter((reaction) => reaction.reacted_by_me === true)
+        .map((reaction) => reaction.emoji),
+    );
+    const sender = isSelfMessage(message) ? "我" : message.sender_name || "成员";
+    return `
+      <dialog id="message-action-dialog" class="message-action-dialog" closedby="any" aria-labelledby="message-action-title">
+        <div class="msg-action-head">
+          <h1 id="message-action-title" class="manage-dialog-title">消息操作</h1>
+          <span class="settings-hint">${escapeHtml(sender)} · ${formatClock(message.created_at_ms)}</span>
+        </div>
+        <div class="msg-action-preview">${escapeHtml(summarizeMessageForQuote(message))}</div>
+        <div class="msg-action-subtitle">添加表情评价</div>
+        <div class="msg-action-emoji-row" role="group" aria-label="表情评价">
+          ${MESSAGE_REACTION_PALETTE.map(
+            (emoji) => `
+              <button
+                type="button"
+                class="msg-action-emoji ${mine.has(emoji) ? "is-mine" : ""}"
+                data-react-emoji="${emoji}"
+                aria-label="${mine.has(emoji) ? "取消" : "添加"} ${emoji} 表情评价"
+                aria-pressed="${mine.has(emoji)}"
+              >${emoji}</button>
+            `,
+          ).join("")}
+        </div>
+        <div class="msg-action-buttons">
+          <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn-secondary" data-close-msg-action>取消</button>
+        </div>
+      </dialog>
+    `;
+  }
+
   private renderProfileEditDialog(): string {
     return `
       <dialog id="profile-edit-dialog" aria-labelledby="profile-edit-title">
@@ -1466,6 +1667,7 @@ export class YusuoAppShell {
       ${this.renderProfileEditDialog()}
       ${this.managedConvId ? this.renderConversationManagerDialog() : ""}
       ${this.pendingConversationAction ? this.renderConversationConfirmDialog() : ""}
+      ${this.messageActionId ? this.renderMessageActionDialog() : ""}
 
       ${this.toastText ? `<div class="toast-banner" role="status">${escapeHtml(this.toastText)}</div>` : ""}
     `;
@@ -1592,6 +1794,126 @@ export class YusuoAppShell {
         }
       }
     });
+  }
+
+  private bindMessageEvents(): void {
+    this.root.querySelectorAll<HTMLElement>(".msg-row[data-message-id]").forEach((row) => {
+      const messageId = row.dataset.messageId;
+      if (!messageId) return;
+      let suppressContextMenu = false;
+      let pressTimer: number | null = null;
+      let pressX = 0;
+      let pressY = 0;
+      const cancelPress = (): void => {
+        if (pressTimer !== null) {
+          window.clearTimeout(pressTimer);
+          pressTimer = null;
+        }
+      };
+      row.addEventListener("contextmenu", (event) => {
+        if (suppressContextMenu) {
+          suppressContextMenu = false;
+          event.preventDefault();
+          return;
+        }
+        if ((event.target as HTMLElement).closest("a")) return;
+        event.preventDefault();
+        this.openMessageActions(messageId);
+      });
+      row.addEventListener("pointerdown", (event) => {
+        if (event.pointerType === "mouse") return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("button, a, input, video, audio")) return;
+        cancelPress();
+        pressX = event.clientX;
+        pressY = event.clientY;
+        pressTimer = window.setTimeout(() => {
+          pressTimer = null;
+          suppressContextMenu = true;
+          window.getSelection()?.removeAllRanges();
+          this.openMessageActions(messageId);
+        }, 520);
+      });
+      row.addEventListener("pointermove", (event) => {
+        if (
+          pressTimer !== null &&
+          (Math.abs(event.clientX - pressX) > 10 || Math.abs(event.clientY - pressY) > 10)
+        ) {
+          cancelPress();
+        }
+      });
+      row.addEventListener("pointerup", cancelPress);
+      row.addEventListener("pointercancel", cancelPress);
+      row.addEventListener("pointerleave", cancelPress);
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-toggle-reaction]").forEach((btn) => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const emoji = btn.dataset.toggleReaction;
+        const messageId = btn.dataset.reactionMessage;
+        if (emoji && messageId) {
+          void this.toggleMessageReaction(messageId, emoji);
+        }
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-quote-jump]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const targetId = btn.dataset.quoteJump;
+        if (!targetId) return;
+        const target = this.root.querySelector<HTMLElement>(
+          `.msg-row[data-message-id="${CSS.escape(targetId)}"]`,
+        );
+        if (!target) {
+          this.showToast("原消息不在当前可见范围内");
+          return;
+        }
+        target.scrollIntoView({ behavior: "smooth", block: "center" });
+        target.classList.add("is-quote-highlight");
+        window.setTimeout(() => target.classList.remove("is-quote-highlight"), 1800);
+      });
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-cancel-reply")?.addEventListener("click", () => {
+      this.replyTargetId = null;
+      this.render();
+      this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+    });
+
+    const messageDialog = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
+    if (messageDialog) {
+      installDialogOutsideFallback(messageDialog);
+      messageDialog
+        .querySelectorAll<HTMLButtonElement>("[data-react-emoji]")
+        .forEach((btn) => {
+          btn.addEventListener("click", () => {
+            const emoji = btn.dataset.reactEmoji;
+            const messageId = this.messageActionId;
+            if (emoji && messageId) {
+              void this.toggleMessageReaction(messageId, emoji);
+            }
+          });
+        });
+      messageDialog
+        .querySelector<HTMLButtonElement>("[data-quote-message]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) this.startReplyTo(messageId);
+        });
+      messageDialog
+        .querySelector<HTMLButtonElement>("[data-close-msg-action]")
+        ?.addEventListener("click", () => {
+          this.messageActionId = null;
+          this.render();
+        });
+      messageDialog.addEventListener("close", () => {
+        if (this.messageActionId) {
+          this.messageActionId = null;
+          this.render();
+        }
+      });
+    }
   }
 
   private bindWorkspaceEvents(): void {
@@ -1723,6 +2045,7 @@ export class YusuoAppShell {
     }
 
     this.bindProfileDialogEvents();
+    this.bindMessageEvents();
 
     // 移动端返回会话列表
     this.root.querySelector<HTMLButtonElement>("#btn-mobile-back")?.addEventListener("click", () => {
@@ -1821,14 +2144,25 @@ export class YusuoAppShell {
       const cid = this.activeConvId;
       composer.addEventListener("input", () => {
         void this.bridge.setDraft(cid, composer.value);
-        if (composer.value.endsWith("@") && !this.showMentionStrip) {
+        // WHY: @提及自动弹出会触发 render；必须先同步内存草稿，避免输入框内容被旧快照覆盖。
+        if (composer.value) {
+          this.drafts.set(cid, {
+            conversation_id: cid,
+            draft_text: composer.value,
+            updated_at_ms: Date.now(),
+          });
+        } else {
+          this.drafts.delete(cid);
+        }
+        const cursor = composer.selectionStart ?? composer.value.length;
+        const beforeCursor = composer.value.slice(0, cursor);
+        if (/(^|\s)@[^\s@]*$/.test(beforeCursor) && !this.showMentionStrip) {
           this.showMentionStrip = true;
-          const pos = composer.selectionStart;
           this.render();
           const refreshed = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
           if (refreshed) {
             refreshed.focus();
-            refreshed.setSelectionRange(pos, pos);
+            refreshed.setSelectionRange(cursor, cursor);
           }
         }
       });
@@ -1890,16 +2224,26 @@ export class YusuoAppShell {
         const label = btn.dataset.insertMention;
         const input = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
         if (!label || !input || !this.activeConvId) return;
-        const base = input.value.endsWith("@") ? input.value.slice(0, -1) : input.value;
-        const next = `${base}@${label} `;
+        const cursor = input.selectionStart ?? input.value.length;
+        const before = input.value.slice(0, cursor);
+        const trigger = /@[^\s@]*$/.exec(before);
+        const start = trigger ? cursor - trigger[0].length : cursor;
+        const inserted = `@${label} `;
+        const next = `${input.value.slice(0, start)}${inserted}${input.value.slice(cursor)}`;
+        const nextCursor = start + inserted.length;
         input.value = next;
         void this.bridge.setDraft(this.activeConvId, next);
+        this.drafts.set(this.activeConvId, {
+          conversation_id: this.activeConvId,
+          draft_text: next,
+          updated_at_ms: Date.now(),
+        });
         this.showMentionStrip = false;
         this.render();
         const refreshed = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
         if (refreshed) {
           refreshed.focus();
-          refreshed.setSelectionRange(next.length, next.length);
+          refreshed.setSelectionRange(nextCursor, nextCursor);
         }
       });
     });
@@ -1992,9 +2336,24 @@ export class YusuoAppShell {
       e.preventDefault();
       const input = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
       if (!input || !this.activeConvId || !input.value.trim()) return;
-      await this.bridge.sendMessage(this.activeConvId, input.value.trim());
-      await this.refreshAll();
-      this.scrollLatestIntoViewFallback();
+      const content = input.value.trim();
+      const conversation = this.conversations.find((item) => item.id === this.activeConvId);
+      const replyToMessageId = this.replyTargetId;
+      const mentionsJson = this.buildMentionsJson(content, conversation?.type ?? "");
+      try {
+        await this.bridge.sendMessage(this.activeConvId, content, {
+          mentionsJson,
+          replyToMessageId,
+        });
+        this.replyTargetId = null;
+        this.showMentionStrip = false;
+        this.messageActionId = null;
+        await this.refreshAll();
+        this.scrollLatestIntoViewFallback();
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.showToast(`发送失败：${reason}`);
+      }
     });
 
     // AI 面板交互

@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use yusuo_core::{
     ClientPreferences, ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation,
-    LocalMessage, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult,
-    UserProfile, YusuoCore,
+    LocalMessage, LocalReaction, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
+    TlsSwitchResult, UserProfile, YusuoCore,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -84,10 +84,18 @@ async fn send_message(
     conversation_id: String,
     content: String,
     client_msg_id: Option<String>,
+    mentions_json: Option<String>,
+    reply_to_msg_id: Option<String>,
 ) -> Result<LocalMessage, String> {
     state
         .core
-        .send_text_message(&conversation_id, &content, client_msg_id)
+        .send_text_message_with_metadata(
+            &conversation_id,
+            &content,
+            client_msg_id,
+            mentions_json,
+            reply_to_msg_id,
+        )
         .await
         .map_err(map_err)
 }
@@ -101,6 +109,18 @@ async fn recall_message(
         .core
         .recall_message(&message_id)
         .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn toggle_message_reaction(
+    state: State<'_, ClientAppState>,
+    message_id: String,
+    emoji: String,
+) -> Result<Vec<LocalReaction>, String> {
+    state
+        .core
+        .toggle_message_reaction(&message_id, &emoji)
         .map_err(map_err)
 }
 
@@ -321,6 +341,7 @@ fn seed_initial_local_workspace(core: &YusuoCore) {
             recalled_at_ms: None,
             created_at_ms: now - 60_000,
             attachment_json: None,
+            reply_to_msg_id: None,
         },
         LocalMessage {
             id: "seed-msg-02".to_string(),
@@ -341,6 +362,7 @@ fn seed_initial_local_workspace(core: &YusuoCore) {
             recalled_at_ms: None,
             created_at_ms: now - 45_000,
             attachment_json: None,
+            reply_to_msg_id: None,
         },
     ]);
 }
@@ -405,6 +427,7 @@ pub fn run() {
             list_conversations,
             list_messages,
             send_message,
+            toggle_message_reaction,
             delete_conversation,
             clear_conversation_messages,
             recall_message,

@@ -195,21 +195,32 @@ impl CloudApiClient {
         conversation_id: &str,
         client_msg_id: &str,
         content: &str,
+        mentions_json: Option<&str>,
+        reply_to_msg_id: Option<&str>,
     ) -> CoreResult<Value> {
         let url = format!(
             "{}/v1/conversations/{}/messages",
             self.base_url(),
             conversation_id
         );
+        let mut payload = json!({
+            "client_msg_id": client_msg_id,
+            "msg_type": "text",
+            "content": content,
+        });
+        if let Some(raw) = mentions_json {
+            if let Ok(mentions) = serde_json::from_str::<Value>(raw) {
+                payload["mentions"] = mentions;
+            }
+        }
+        if let Some(reply_id) = reply_to_msg_id {
+            payload["reply_to_msg_id"] = json!(reply_id);
+        }
         let resp = self
             .http
             .post(url)
             .bearer_auth(access_token)
-            .json(&json!({
-                "client_msg_id": client_msg_id,
-                "msg_type": "text",
-                "content": content,
-            }))
+            .json(&payload)
             .send()
             .await?;
         let (val, _) = self.parse_json_response(resp).await?;

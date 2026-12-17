@@ -15,8 +15,8 @@ pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalSendStatus, LruCacheStats, PlatformKind, SearchHit, SearchQuery,
-    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
+    LocalMessage, LocalReaction, LocalSendStatus, LruCacheStats, PlatformKind, SearchHit,
+    SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
     MOBILE_LRU_CAP_BYTES,
 };
 
@@ -70,6 +70,7 @@ mod tests {
                 recalled_at_ms: None,
                 created_at_ms: now + i,
                 attachment_json: None,
+                reply_to_msg_id: None,
             });
         }
 
@@ -364,6 +365,103 @@ mod tests {
 
         server.shutdown();
         assert!(!disc_path.exists());
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_message_mentions_reply_and_reaction_roundtrip(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        core.store().upsert_conversation(&LocalConversation {
+            id: "conv_meta".to_string(),
+            conv_type: "group".to_string(),
+            title: "元数据测试群".to_string(),
+            is_pinned: false,
+            muted_until_ms: None,
+            marked_unread: false,
+            unread_count: 0,
+            has_mention: false,
+            last_seq: 0,
+            last_read_seq: 0,
+            last_message_preview: None,
+            last_message_at_ms: None,
+            e2ee_enabled: false,
+        })?;
+        let original = core
+            .send_text_message("conv_meta", "原始消息", None)
+            .await?;
+        let mentions = r#"{"user_ids":["peer-1"],"mention_all":false,"labels":["安全审计"]}"#;
+        let reply = core
+            .send_text_message_with_metadata(
+                "conv_meta",
+                "@安全审计 请查看",
+                None,
+                Some(mentions.to_string()),
+                Some(original.id.clone()),
+            )
+            .await?;
+        assert_eq!(reply.reply_to_msg_id.as_deref(), Some(original.id.as_str()));
+        let parsed: serde_json::Value =
+            serde_json::from_str(reply.mentions_json.as_deref().ok_or("missing mentions")?)?;
+        assert_eq!(parsed["mention_all"], false);
+        assert_eq!(parsed["labels"][0], "安全审计");
+        let reloaded = core
+            .list_messages("conv_meta", 100)?
+            .into_iter()
+            .find(|message| message.id == reply.id)
+            .ok_or("missing reply message")?;
+        assert_eq!(
+            reloaded.reply_to_msg_id.as_deref(),
+            Some(original.id.as_str())
+        );
+
+        let added = core.toggle_message_reaction(&original.id, "👍")?;
+        assert_eq!(added.len(), 1);
+        assert_eq!(added[0].count, 1);
+        assert!(added[0].reacted_by_me);
+        let stored = core
+            .list_messages("conv_meta", 100)?
+            .into_iter()
+            .find(|message| message.id == original.id)
+            .ok_or("missing original message")?;
+        let reactions: serde_json::Value = serde_json::from_str(
+            stored
+                .reactions_json
+                .as_deref()
+                .ok_or("missing reactions")?,
+        )?;
+        assert_eq!(reactions[0]["emoji"], "👍");
+        assert_eq!(reactions[0]["reacted_by_me"], true);
+        assert!(core.toggle_message_reaction(&original.id, "👍")?.is_empty());
+        assert!(core.toggle_message_reaction("missing", "👍").is_err());
+        assert!(core
+            .send_text_message_with_metadata(
+                "conv_meta",
+                "回复不存在的消息",
+                None,
+                None,
+                Some("missing".to_string()),
+            )
+            .await
+            .is_err());
+
+        assert!(core.recall_message(&original.id).await?);
+        assert!(core
+            .send_text_message_with_metadata(
+                "conv_meta",
+                "不能引用已撤回消息",
+                None,
+                None,
+                Some(original.id.clone()),
+            )
+            .await
+            .is_err());
+        assert!(core.toggle_message_reaction(&original.id, "👍").is_err());
         Ok(())
     }
 }

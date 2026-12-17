@@ -15,7 +15,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage,
-    LocalSendStatus, SearchHit, SearchQuery, TlsProfile, UserProfile,
+    LocalReaction, LocalSendStatus, SearchHit, SearchQuery, TlsProfile, UserProfile,
 };
 
 const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
@@ -104,7 +104,8 @@ impl LocalStore {
                 reactions_json  TEXT,
                 recalled_at_ms  INTEGER,
                 created_at_ms   INTEGER NOT NULL,
-                attachment_json TEXT
+                attachment_json TEXT,
+                reply_to_msg_id TEXT
             );
 
             CREATE UNIQUE INDEX IF NOT EXISTS uq_local_messages_client_id
@@ -188,6 +189,21 @@ impl LocalStore {
         };
         if !has_attachment_col {
             conn.execute_batch("ALTER TABLE local_messages ADD COLUMN attachment_json TEXT")?;
+        }
+        // WHY: 旧版本本地库缺少 reply_to_msg_id 列，幂等补列以保留既有聊天记录。
+        let has_reply_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(local_messages)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                if name? == "reply_to_msg_id" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_reply_col {
+            conn.execute_batch("ALTER TABLE local_messages ADD COLUMN reply_to_msg_id TEXT")?;
         }
         Ok(())
     }
@@ -580,8 +596,9 @@ impl LocalStore {
                 "INSERT INTO local_messages (
                     id, conversation_id, seq, client_msg_id, sender_id, sender_name,
                     msg_type, delivery_origin, hlc_ts, local_status, content_plain,
-                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json,
+                    reply_to_msg_id
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17)
                  ON CONFLICT(conversation_id, client_msg_id) DO UPDATE SET
                     id = excluded.id,
                     seq = COALESCE(excluded.seq, local_messages.seq),
@@ -590,7 +607,8 @@ impl LocalStore {
                     mentions_json = COALESCE(excluded.mentions_json, local_messages.mentions_json),
                     reactions_json = COALESCE(excluded.reactions_json, local_messages.reactions_json),
                     recalled_at_ms = COALESCE(excluded.recalled_at_ms, local_messages.recalled_at_ms),
-                    attachment_json = COALESCE(excluded.attachment_json, local_messages.attachment_json)",
+                    attachment_json = COALESCE(excluded.attachment_json, local_messages.attachment_json),
+                    reply_to_msg_id = COALESCE(excluded.reply_to_msg_id, local_messages.reply_to_msg_id)",
             )?;
             for msg in messages {
                 stmt.execute(params![
@@ -610,6 +628,7 @@ impl LocalStore {
                     msg.recalled_at_ms,
                     msg.created_at_ms,
                     msg.attachment_json,
+                    msg.reply_to_msg_id,
                 ])?;
             }
         }
@@ -669,7 +688,8 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
                     msg_type, delivery_origin, hlc_ts, local_status, content_plain,
-                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json,
+                    reply_to_msg_id
              FROM (
                 SELECT * FROM local_messages
                 WHERE conversation_id = ?1
@@ -702,7 +722,8 @@ impl LocalStore {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
                         m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
-                        m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms, m.attachment_json,
+                        m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms,
+                        m.attachment_json, m.reply_to_msg_id,
                         snippet(local_messages_fts, 0, '[', ']', '...', 16) AS snip
                  FROM local_messages_fts
                  JOIN local_messages m ON m.rowid = local_messages_fts.rowid
@@ -728,7 +749,7 @@ impl LocalStore {
                 ],
                 |r| {
                     let message = Self::map_message_row(r)?;
-                    let snippet: String = r.get(16)?;
+                    let snippet: String = r.get(17)?;
                     Ok(SearchHit { message, snippet })
                 },
             )?;
@@ -743,7 +764,8 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
                     m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
-                    m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms, m.attachment_json
+                    m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms,
+                    m.attachment_json, m.reply_to_msg_id
              FROM local_messages m
              WHERE m.recalled_at_ms IS NULL
                AND m.content_plain IS NOT NULL
@@ -803,6 +825,7 @@ impl LocalStore {
             recalled_at_ms: r.get(13)?,
             created_at_ms: r.get(14)?,
             attachment_json: r.get(15)?,
+            reply_to_msg_id: r.get(16)?,
         })
     }
 
@@ -813,13 +836,85 @@ impl LocalStore {
             .query_row(
                 "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
                         msg_type, delivery_origin, hlc_ts, local_status, content_plain,
-                        mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
+                        mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json,
+                        reply_to_msg_id
                  FROM local_messages WHERE id = ?1",
                 params![message_id],
                 Self::map_message_row,
             )
             .optional()?;
         Ok(msg)
+    }
+
+    /// 切换当前本机用户对指定消息的某个表情评价（添加或取消），并返回最新聚合结果。
+    pub fn toggle_message_reaction(
+        &self,
+        message_id: &str,
+        emoji: &str,
+    ) -> CoreResult<Vec<LocalReaction>> {
+        let clean = emoji.trim();
+        if clean.is_empty() || clean.chars().count() > 32 || clean.chars().any(char::is_control) {
+            return Err(CoreError::Validation(
+                "表情评价必须是 1–32 个可见字符".to_string(),
+            ));
+        }
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT reactions_json, recalled_at_ms FROM local_messages WHERE id = ?1",
+                params![message_id],
+                |r| Ok((r.get::<_, Option<String>>(0)?, r.get::<_, Option<i64>>(1)?)),
+            )
+            .optional()?;
+        let (raw, recalled_at_ms) =
+            row.ok_or_else(|| CoreError::NotFound("消息不存在或已被删除".to_string()))?;
+        if recalled_at_ms.is_some() {
+            return Err(CoreError::Validation(
+                "已撤回的消息不能添加表情评价".to_string(),
+            ));
+        }
+        let mut reactions: Vec<LocalReaction> = raw
+            .as_deref()
+            .map(serde_json::from_str::<Vec<LocalReaction>>)
+            .transpose()?
+            .unwrap_or_default();
+
+        if let Some(index) = reactions.iter().position(|item| item.emoji == clean) {
+            if reactions[index].reacted_by_me {
+                reactions[index].count -= 1;
+                reactions[index].reacted_by_me = false;
+            } else {
+                if reactions.iter().filter(|item| item.reacted_by_me).count() >= 6 {
+                    return Err(CoreError::Validation(
+                        "单条消息最多添加 6 个表情评价".to_string(),
+                    ));
+                }
+                reactions[index].count += 1;
+                reactions[index].reacted_by_me = true;
+            }
+        } else {
+            if reactions.iter().filter(|item| item.reacted_by_me).count() >= 6 {
+                return Err(CoreError::Validation(
+                    "单条消息最多添加 6 个表情评价".to_string(),
+                ));
+            }
+            reactions.push(LocalReaction {
+                emoji: clean.to_string(),
+                count: 1,
+                reacted_by_me: true,
+            });
+        }
+        reactions.retain(|item| item.count > 0);
+        let new_raw = if reactions.is_empty() {
+            None
+        } else {
+            Some(serde_json::to_string(&reactions)?)
+        };
+        conn.execute(
+            "UPDATE local_messages SET reactions_json = ?1 WHERE id = ?2",
+            params![new_raw, message_id],
+        )?;
+        Ok(reactions)
     }
 
     /// 将会话标记为已读：清零未读数、@提及与手动未读标记，并把 last_read_seq 推进到 last_seq。
@@ -1099,6 +1194,7 @@ mod tests {
             recalled_at_ms: None,
             created_at_ms: seq,
             attachment_json: None,
+            reply_to_msg_id: None,
         }
     }
 

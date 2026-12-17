@@ -16,8 +16,20 @@ export function escapeHtml(raw: string): string {
     .replaceAll("'", "&#39;");
 }
 
-function renderInline(escapedLine: string): string {
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function renderInline(escapedLine: string, mentionLabels: readonly string[] = []): string {
   let out = escapedLine;
+  const labels = mentionLabels.filter((label) => label.trim().length > 0);
+  if (labels.length > 0) {
+    const sortedLabels = [...labels].sort((a, b) => b.length - a.length).map(escapeRegExp);
+    out = out.replace(
+      new RegExp(`@(?:${sortedLabels.join("|")})`, "g"),
+      '<span class="mention-token">$&</span>',
+    );
+  }
   // 行内代码
   out = out.replace(/`([^`\n]+)`/g, '<code class="md-inline-code">$1</code>');
   // 粗体
@@ -35,7 +47,7 @@ function renderInline(escapedLine: string): string {
 /**
  * 将消息纯文本安全渲染为受控 HTML 片段（附带代码块语言标识与一键复制按钮）。
  */
-export function renderSafeMarkdown(raw: string): string {
+export function renderSafeMarkdown(raw: string, mentionLabels: readonly string[] = []): string {
   const lines = raw.replaceAll("\r\n", "\n").split("\n");
   const blocks: string[] = [];
   let inCode = false;
@@ -91,25 +103,29 @@ export function renderSafeMarkdown(raw: string): string {
 
     const listMatch = line.match(/^\s*[-*]\s+(.+)$/);
     if (listMatch) {
-      listItems.push(`<li>${renderInline(escapeHtml(listMatch[1]))}</li>`);
+      listItems.push(`<li>${renderInline(escapeHtml(listMatch[1]), mentionLabels)}</li>`);
       continue;
     }
     flushList();
 
     const quoteMatch = line.match(/^>\s?(.*)$/);
     if (quoteMatch) {
-      blocks.push(`<blockquote class="md-quote">${renderInline(escapeHtml(quoteMatch[1]))}</blockquote>`);
+      blocks.push(
+        `<blockquote class="md-quote">${renderInline(escapeHtml(quoteMatch[1]), mentionLabels)}</blockquote>`,
+      );
       continue;
     }
 
     const headingMatch = line.match(/^(#{1,3})\s+(.+)$/);
     if (headingMatch) {
       const level = Math.min(headingMatch[1].length + 2, 5);
-      blocks.push(`<h${level} class="md-heading">${renderInline(escapeHtml(headingMatch[2]))}</h${level}>`);
+      blocks.push(
+        `<h${level} class="md-heading">${renderInline(escapeHtml(headingMatch[2]), mentionLabels)}</h${level}>`,
+      );
       continue;
     }
 
-    blocks.push(`<p class="md-p">${renderInline(escapeHtml(line))}</p>`);
+    blocks.push(`<p class="md-p">${renderInline(escapeHtml(line), mentionLabels)}</p>`);
   }
 
   if (inCode && codeLines.length > 0) {

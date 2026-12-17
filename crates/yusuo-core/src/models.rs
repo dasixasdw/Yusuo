@@ -152,6 +152,21 @@ pub struct LocalMessage {
     /// 附件元数据 JSON（kind / file_name / mime_type / size_bytes / sha256 / object_id）；纯文本消息为 None。
     #[serde(default)]
     pub attachment_json: Option<String>,
+    /// 引用回复指向的原消息 ID；None 表示普通消息。
+    #[serde(default)]
+    pub reply_to_msg_id: Option<String>,
+}
+
+/// 本地消息表情评价聚合项；`reacted_by_me` 用于标识本机用户是否已添加该表情。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(default)]
+pub struct LocalReaction {
+    /// 表情字符（如 👍 / ❤️）。
+    pub emoji: String,
+    /// 该表情的评价总数。
+    pub count: i64,
+    /// 当前本机用户是否已对该消息添加此表情。
+    pub reacted_by_me: bool,
 }
 
 /// FTS5 本地全文搜索查询条件。

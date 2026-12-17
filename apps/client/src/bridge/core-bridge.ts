@@ -72,6 +72,18 @@ export interface LocalMessage {
   recalled_at_ms: number | null;
   created_at_ms: number;
   attachment_json?: string | null;
+  reply_to_msg_id?: string | null;
+}
+
+export interface MessageReaction {
+  emoji: string;
+  count: number;
+  reacted_by_me?: boolean;
+}
+
+export interface SendMessageOptions {
+  mentionsJson?: string | null;
+  replyToMessageId?: string | null;
 }
 
 export interface SearchHit {
@@ -114,7 +126,12 @@ export interface CoreBridge {
   saveClientPreferences(preferences: ClientPreferences): Promise<ClientPreferences>;
   listConversations(): Promise<LocalConversation[]>;
   listMessages(conversationId: string, limit?: number): Promise<LocalMessage[]>;
-  sendMessage(conversationId: string, content: string): Promise<LocalMessage>;
+  sendMessage(
+    conversationId: string,
+    content: string,
+    options?: SendMessageOptions,
+  ): Promise<LocalMessage>;
+  toggleMessageReaction(messageId: string, emoji: string): Promise<MessageReaction[]>;
   sendAttachment(conversationId: string, file: File): Promise<LocalMessage>;
   getMediaObjectUrl(objectId: string, mimeType: string): Promise<string | null>;
   markConversationRead(conversationId: string): Promise<void>;
@@ -171,11 +188,22 @@ class TauriCoreBridge implements CoreBridge {
     });
   }
 
-  public sendMessage(conversationId: string, content: string): Promise<LocalMessage> {
+  public sendMessage(
+    conversationId: string,
+    content: string,
+    options: SendMessageOptions = {},
+  ): Promise<LocalMessage> {
     return invoke<LocalMessage>("send_message", {
       conversationId,
       content,
+      mentionsJson: options.mentionsJson ?? null,
+      // Tauri 将 Rust 参数 reply_to_msg_id 映射为 camelCase 的 replyToMsgId。
+      replyToMsgId: options.replyToMessageId ?? null,
     });
+  }
+
+  public toggleMessageReaction(messageId: string, emoji: string): Promise<MessageReaction[]> {
+    return invoke<MessageReaction[]>("toggle_message_reaction", { messageId, emoji });
   }
 
   public async sendAttachment(conversationId: string, file: File): Promise<LocalMessage> {
@@ -506,10 +534,24 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
   }
 
-  public async sendMessage(conversationId: string, content: string): Promise<LocalMessage> {
+  public async sendMessage(
+    conversationId: string,
+    content: string,
+    options: SendMessageOptions = {},
+  ): Promise<LocalMessage> {
     const now = Date.now();
     const conv = this.conversations.find((c) => c.id === conversationId);
     const nextSeq = (conv?.last_seq ?? 0) + 1;
+    const replyToMessageId = options.replyToMessageId ?? null;
+    if (replyToMessageId) {
+      const quoted = this.messages.find((m) => m.id === replyToMessageId);
+      if (!quoted || quoted.conversation_id !== conversationId) {
+        throw new Error("引用的原消息不存在");
+      }
+      if (quoted.recalled_at_ms !== null) {
+        throw new Error("已撤回的消息不能被引用");
+      }
+    }
     const msg: LocalMessage = {
       id: `local-${now}`,
       conversation_id: conversationId,
@@ -522,10 +564,11 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       hlc_ts: `${now}:0`,
       local_status: "sent",
       content_plain: content,
-      mentions_json: null,
+      mentions_json: options.mentionsJson ?? null,
       reactions_json: null,
       recalled_at_ms: null,
       created_at_ms: now,
+      reply_to_msg_id: replyToMessageId,
     };
     this.messages.push(msg);
     this.drafts.delete(conversationId);
@@ -533,7 +576,9 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       conv.last_seq = nextSeq;
       conv.last_read_seq = nextSeq;
       conv.unread_count = 0;
-      conv.last_message_preview = content.slice(0, 64);
+      conv.last_message_preview = replyToMessageId
+        ? `回复：${content.slice(0, 58)}`
+        : content.slice(0, 64);
       conv.last_message_at_ms = now;
     }
     return msg;
@@ -582,6 +627,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       recalled_at_ms: null,
       created_at_ms: now,
       attachment_json: JSON.stringify(meta),
+      reply_to_msg_id: null,
     };
     this.messages.push(msg);
     if (conv) {
@@ -626,8 +672,54 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       target.attachment_json = null;
     }
     target.content_plain = null;
+    target.mentions_json = null;
+    target.reactions_json = null;
+    target.reply_to_msg_id = null;
     target.recalled_at_ms = Date.now();
     return true;
+  }
+
+  public async toggleMessageReaction(
+    messageId: string,
+    emoji: string,
+  ): Promise<MessageReaction[]> {
+    const message = this.messages.find((m) => m.id === messageId);
+    if (!message) throw new Error("消息不存在或已被删除");
+    if (message.recalled_at_ms !== null) throw new Error("已撤回的消息不能添加表情评价");
+    const clean = emoji.trim();
+    if (!clean) throw new Error("表情评价不能为空");
+    let reactions: MessageReaction[] = [];
+    if (message.reactions_json) {
+      try {
+        const parsed = JSON.parse(message.reactions_json) as unknown;
+        if (Array.isArray(parsed)) {
+          reactions = parsed as MessageReaction[];
+        }
+      } catch {
+        reactions = [];
+      }
+    }
+    const existing = reactions.find((item) => item.emoji === clean);
+    if (existing) {
+      if (existing.reacted_by_me) {
+        existing.count -= 1;
+        existing.reacted_by_me = false;
+      } else {
+        if (reactions.filter((item) => item.reacted_by_me).length >= 6) {
+          throw new Error("单条消息最多添加 6 个表情评价");
+        }
+        existing.count += 1;
+        existing.reacted_by_me = true;
+      }
+    } else {
+      if (reactions.filter((item) => item.reacted_by_me).length >= 6) {
+        throw new Error("单条消息最多添加 6 个表情评价");
+      }
+      reactions.push({ emoji: clean, count: 1, reacted_by_me: true });
+    }
+    reactions = reactions.filter((item) => item.count > 0);
+    message.reactions_json = reactions.length > 0 ? JSON.stringify(reactions) : null;
+    return reactions;
   }
 
   public async searchMessages(q: string, conversationId?: string): Promise<SearchHit[]> {
