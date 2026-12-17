@@ -16,6 +16,7 @@ from pydantic_settings import BaseSettings, SettingsConfigDict
 
 AppEnv = Literal["development", "test", "production"]
 LogLevel = Literal["DEBUG", "INFO", "WARNING", "ERROR"]
+StorageAccessMode = Literal["server_proxy", "presigned_direct"]
 
 
 class Settings(BaseSettings):
@@ -72,6 +73,66 @@ class Settings(BaseSettings):
         description="宿主机 Caddy / openHiTLS 网关剥离伪造头后注入的可信 TLS 协商组请求头",
     )
 
+    # SECURITY: 默认 server_proxy 模式严格保证仅服务端持私有桶凭据经同地域内网调用 COS，客户端零直连暴露
+    storage_access_mode: StorageAccessMode = Field(
+        default="server_proxy",
+        description="对象存储访问模式：默认 server_proxy（私有桶仅服务端访问）；可选 presigned_direct",
+    )
+    cos_secret_id: SecretStr = Field(
+        default=SecretStr(""),
+        description="腾讯云对象存储最小权限子账号或管理员 SecretId（仅服务端持有）",
+    )
+    cos_secret_key: SecretStr = Field(
+        default=SecretStr(""),
+        description="腾讯云对象存储最小权限子账号或管理员 SecretKey（仅服务端持有）",
+    )
+    cos_bucket: str = Field(
+        default="",
+        description="腾讯云 100 GB 轻量对象存储桶名称（留空则自动降级为本地开发/测试目录网关）",
+    )
+    cos_region: str = Field(
+        default="ap-guangzhou",
+        description="对象存储地域（生产须与轻量服务器同地域以使用免费内网）",
+    )
+    cos_use_internal: bool = Field(
+        default=True,
+        description="是否强制经腾讯云同地域内网 HTTPS 端点访问（0 外网流量费）",
+    )
+    cos_bucket_capacity_gb: int = Field(
+        default=100,
+        ge=1,
+        le=100000,
+        description="对象存储总容量上限（GiB），用于 70%/75%/85%/95% 四级水位计算",
+    )
+    local_storage_dir: str = Field(
+        default="./.local_storage",
+        description="未配置 COS 桶时的本地开发/测试存储根目录",
+    )
+    host_cache_dir: str = Field(
+        default="./.yusuo_cache",
+        description="宿主机临时流式缓冲目录（容器内建议挂载 /app/cache，由 30 分钟任务自动清理）",
+    )
+    host_cache_max_bytes: int = Field(
+        default=2 * 1024 * 1024 * 1024,
+        ge=1024 * 1024,
+        description="宿主机临时缓存目录 LRU 淘汰上限（默认 2 GiB）",
+    )
+    host_cache_ttl_seconds: int = Field(
+        default=7200,
+        ge=60,
+        description="宿主机临时缓存文件最大保留秒数（默认 2 小时）",
+    )
+    storage_proxy_max_concurrency: int = Field(
+        default=16,
+        ge=1,
+        le=128,
+        description="服务端流式代理读写私有桶的最大并发信号量（防止 2C4G 内存与 FD 抖动）",
+    )
+    storage_enable_scheduler: bool = Field(
+        default=True,
+        description="是否随 FastAPI 生命周期启动 APScheduler 双层定时清理任务",
+    )
+
     @field_validator("bootstrap_admin_password", mode="before")
     @classmethod
     def _normalize_empty_password(cls, value: str | SecretStr | None) -> str | SecretStr | None:
@@ -82,11 +143,20 @@ class Settings(BaseSettings):
 
     @model_validator(mode="after")
     def _validate_security_invariants(self) -> Settings:
-        """校验生产环境必须满足的安全配置不变量。
+        """校验生产环境与对象存储必须满足的安全配置不变量。
 
         Raises:
-            ValueError: 生产环境缺少合法主密钥、开启 SQL Echo 或使用非 asyncpg 驱动时抛出。
+            ValueError: 生产环境缺少合法主密钥、开启 SQL Echo、使用非 asyncpg 驱动，
+                或配置了 COS 桶名却缺失 SecretId/SecretKey 时抛出。
         """
+        # SECURITY: 私有读写桶一旦启用，必须成对提供 SecretId 与 SecretKey，拒绝匿名降级访问
+        if self.cos_bucket.strip() and (
+            not self.cos_secret_id.get_secret_value().strip()
+            or not self.cos_secret_key.get_secret_value().strip()
+        ):
+            raise ValueError(
+                "已配置 YUSUO_COS_BUCKET 时必须同时提供 YUSUO_COS_SECRET_ID 与 YUSUO_COS_SECRET_KEY"
+            )
         if self.env == "production":
             # SECURITY: 生产环境强校验驱动、日志开关与 32 字节主密钥，拒绝带病启动
             if not self.database_url.startswith("postgresql+asyncpg://"):

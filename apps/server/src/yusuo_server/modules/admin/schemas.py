@@ -15,6 +15,7 @@ from pydantic import BaseModel, Field
 
 from yusuo_server.modules.ai.schemas import AiConfigUpdatePayload
 from yusuo_server.modules.auth.schemas import ActionProofSchema, UserSummaryResponse
+from yusuo_server.modules.storage.schemas import StorageCleanupReportResponse, WatermarkLevel
 from yusuo_server.modules.users.models import UserRole, UserStatus
 
 
@@ -22,6 +23,15 @@ class AdminSystemHealthResponse(BaseModel):
     """超级管理员系统健康与存储水位概览。"""
 
     database_ready: bool
+    storage_ready: bool
+    storage_backend: str
+    storage_access_mode: str
+    storage_bucket_used_bytes: int
+    storage_bucket_capacity_bytes: int
+    storage_bucket_usage_ratio: float
+    storage_watermark_level: WatermarkLevel
+    storage_prefix_breakdown: dict[str, int]
+    scheduler_running: bool
     ai_enabled: bool
     ai_default_model: str
     total_users: int
@@ -84,6 +94,19 @@ class AdminReasonPayload(BaseModel):
     """携带操作原因的通用高危管理参数。"""
 
     reason: str = Field(default="admin_action", min_length=1, max_length=128)
+
+
+class AdminCleanupNowRequest(BaseModel):
+    """超管一键触发对象存储与宿主机双层清理的高危请求（强校验二次签名）。"""
+
+    payload: AdminReasonPayload
+    action_proof: ActionProofSchema
+
+
+class AdminCleanupNowResponse(BaseModel):
+    """一键触发清理执行报告。"""
+
+    report: StorageCleanupReportResponse
 
 
 class AdminRevokeUserDevicesRequest(BaseModel):

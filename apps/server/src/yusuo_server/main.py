@@ -7,6 +7,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
@@ -29,6 +30,13 @@ from yusuo_server.modules.ai.service import (
 )
 from yusuo_server.modules.auth.router import router as auth_router
 from yusuo_server.modules.auth.verifier import HybridSignatureVerifier
+from yusuo_server.modules.storage.cleanup_jobs import StorageCleanupManager
+from yusuo_server.modules.storage.cos_client import StorageGateway, build_storage_gateway
+from yusuo_server.modules.storage.drive_service import (
+    BucketWatermarkState,
+    UserQuotaLockRegistry,
+)
+from yusuo_server.modules.storage.router import router as storage_router
 
 _LOGGER = get_logger(__name__)
 
@@ -41,7 +49,7 @@ class HealthzResponse(BaseModel):
 
 
 class ReadyzResponse(BaseModel):
-    """就绪探针标准响应（汇总数据库等核心依赖连通态）。"""
+    """就绪探针标准响应（汇总数据库、私有对象存储与定时清理调度器连通态）。"""
 
     status: str = Field(..., description="ready 或 degraded")
     version: str = Field(..., description="当前运行版本标识")
@@ -55,6 +63,7 @@ def create_app(
     signature_verifier: HybridSignatureVerifier | None = None,
     http_transport: httpx.AsyncBaseTransport | None = None,
     content_moderator: ContentModerator | None = None,
+    storage_gateway: StorageGateway | None = None,
 ) -> FastAPI:
     """创建并装配 Yusuo 云端 FastAPI 应用实例。
 
@@ -64,6 +73,7 @@ def create_app(
         signature_verifier: 可选注入 Ed25519 + ML-DSA-65 混合验签器（便于测试与 Stage 9 切换 openHiTLS）。
         http_transport: 可选注入自定义 httpx 异步传输层（便于单元测试模拟上游 OpenAI 接口）。
         content_moderator: 可选注入内容安全审核器（生产接入腾讯云 TMS）。
+        storage_gateway: 可选注入对象存储网关（生产默认按配置构建私有 COS 内网网关）。
 
     Returns:
         已完成中间件、异常处理与路由装配的 ``FastAPI`` 实例。
@@ -71,17 +81,30 @@ def create_app(
     resolved_settings = settings or get_settings()
     resolved_verifier = signature_verifier or HybridSignatureVerifier()
     resolved_moderator: ContentModerator = content_moderator or DefaultAllowModerator()
+    resolved_storage: StorageGateway = storage_gateway or build_storage_gateway(resolved_settings)
     configure_logging(resolved_settings.log_level)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncGenerator[None, None]:
-        """管理异步数据库引擎、共享 httpx 连接池与启动期初始化生命周期。"""
+        """管理异步数据库引擎、私有对象存储网关、APScheduler 调度器与共享 httpx 连接池。"""
         engine = build_async_engine(resolved_settings)
         session_factory = build_session_factory(engine)
         http_client = httpx.AsyncClient(
             transport=http_transport,
             timeout=httpx.Timeout(60.0, connect=10.0),
         )
+        quota_locks = UserQuotaLockRegistry()
+        watermark_state = BucketWatermarkState(
+            capacity_bytes=resolved_settings.cos_bucket_capacity_gb * 1024 * 1024 * 1024,
+        )
+        cleanup_manager = StorageCleanupManager(
+            session_factory=session_factory,
+            storage=resolved_storage,
+            settings=resolved_settings,
+            quota_locks=quota_locks,
+            watermark_state=watermark_state,
+        )
+
         app_instance.state.settings = resolved_settings
         app_instance.state.engine = engine
         app_instance.state.session_factory = session_factory
@@ -89,20 +112,32 @@ def create_app(
         app_instance.state.ai_config_cache = AiRuntimeConfigCache()
         app_instance.state.http_client = http_client
         app_instance.state.content_moderator = resolved_moderator
+        app_instance.state.storage_gateway = resolved_storage
+        app_instance.state.quota_locks = quota_locks
+        app_instance.state.storage_proxy_semaphore = asyncio.Semaphore(
+            resolved_settings.storage_proxy_max_concurrency,
+        )
+        app_instance.state.bucket_watermark_state = watermark_state
+        app_instance.state.cleanup_manager = cleanup_manager
 
         _LOGGER.info(
             "server_starting",
             env=resolved_settings.env,
             version=resolved_settings.app_version,
+            storage_backend=resolved_storage.backend_name,
+            storage_access_mode=resolved_storage.access_mode,
         )
 
         if run_bootstrap:
             async with session_factory() as session:
                 await ensure_bootstrap_super_admin(session, resolved_settings)
 
+        cleanup_manager.start()
+
         try:
             yield
         finally:
+            cleanup_manager.stop()
             await http_client.aclose()
             await engine.dispose()
             _LOGGER.info("server_stopped", version=resolved_settings.app_version)
@@ -122,6 +157,7 @@ def create_app(
     application.include_router(auth_router)
     application.include_router(ai_router)
     application.include_router(admin_router)
+    application.include_router(storage_router)
 
     @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
     async def healthz() -> HealthzResponse:
@@ -130,14 +166,25 @@ def create_app(
 
     @application.get("/readyz", response_model=ReadyzResponse, tags=["ops"])
     async def readyz(request: Request) -> JSONResponse:
-        """依赖就绪探针（Readiness）：实时检测 PostgreSQL 连通态。"""
+        """依赖就绪探针（Readiness）：实时检测 PostgreSQL、私有对象存储与 APScheduler 状态。"""
         db_ok = await check_db_ready(request.app.state.engine)
-        payload = ReadyzResponse(
-            status="ready" if db_ok else "degraded",
-            version=resolved_settings.app_version,
-            checks={"database": db_ok},
+        storage_ok = await request.app.state.storage_gateway.is_ready()
+        scheduler_ok = (
+            request.app.state.cleanup_manager.is_running
+            if request.app.state.settings.storage_enable_scheduler
+            else True
         )
-        http_status = status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE
+        all_ok = db_ok and storage_ok and scheduler_ok
+        payload = ReadyzResponse(
+            status="ready" if all_ok else "degraded",
+            version=resolved_settings.app_version,
+            checks={
+                "database": db_ok,
+                "storage": storage_ok,
+                "scheduler": scheduler_ok,
+            },
+        )
+        http_status = status.HTTP_200_OK if all_ok else status.HTTP_503_SERVICE_UNAVAILABLE
         return JSONResponse(status_code=http_status, content=payload.model_dump())
 
     return application

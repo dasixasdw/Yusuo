@@ -16,6 +16,8 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from yusuo_server.core.db import get_db_session
 from yusuo_server.modules.admin.schemas import (
     AdminAuditLogListResponse,
+    AdminCleanupNowRequest,
+    AdminCleanupNowResponse,
     AdminCreateUserRequest,
     AdminCreateUserResponse,
     AdminResetPasswordRequest,
@@ -59,6 +61,8 @@ def get_admin_service(
         engine=request.app.state.engine,
         auth_service=auth_service,
         ai_service=ai_service,
+        storage_gateway=request.app.state.storage_gateway,
+        cleanup_manager=request.app.state.cleanup_manager,
     )
 
 
@@ -67,8 +71,18 @@ async def get_system_health(
     _admin: Annotated[AuthContext, Depends(require_super_admin)],
     service: Annotated[AdminService, Depends(get_admin_service)],
 ) -> AdminSystemHealthResponse:
-    """查看数据库、唯一 AI 网关、用户设备总量与宿主机磁盘水位概览。"""
+    """查看数据库、私有对象存储四级水位、唯一 AI 网关、用户设备总量与宿主机磁盘水位概览。"""
     return await service.get_system_health()
+
+
+@router.post("/system/cleanup-now", response_model=AdminCleanupNowResponse)
+async def trigger_system_cleanup_now(
+    request_body: AdminCleanupNowRequest,
+    admin: Annotated[AuthContext, Depends(require_super_admin)],
+    service: Annotated[AdminService, Depends(get_admin_service)],
+) -> AdminCleanupNowResponse:
+    """超管应急运维 SOP 2：一键立即清理缓存、超时孤儿分片、过期聊天媒体与到期回收站（强校验二次签名）。"""
+    return await service.trigger_cleanup_now(auth=admin, request_body=request_body)
 
 
 @router.get("/ai-config", response_model=AiConfigPublicResponse)

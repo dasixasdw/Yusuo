@@ -30,6 +30,8 @@ def test_settings(tmp_path: Path, test_master_key_b64: str) -> Settings:
     """构造指向临时文件 SQLite 库的隔离测试配置。"""
     db_file = tmp_path / "yusuo_test.db"
     cred_file = tmp_path / "bootstrap_admin.txt"
+    storage_dir = tmp_path / "local_storage"
+    cache_dir = tmp_path / "host_cache"
     return Settings(
         env="test",
         log_level="INFO",
@@ -39,6 +41,9 @@ def test_settings(tmp_path: Path, test_master_key_b64: str) -> Settings:
         bootstrap_admin_account="admin",
         bootstrap_admin_password=None,
         bootstrap_credential_file=str(cred_file),
+        local_storage_dir=str(storage_dir),
+        host_cache_dir=str(cache_dir),
+        storage_enable_scheduler=True,
     )
 
 
@@ -55,6 +60,7 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
         SecurityAuditLog,
         UserDevice,
     )
+    from yusuo_server.modules.storage.models import ChatAttachment, DriveFile
     from yusuo_server.modules.users.models import User
 
     assert SystemSetting.__tablename__ == "system_settings"
@@ -65,6 +71,8 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     assert AuthChallenge.__tablename__ == "auth_challenges"
     assert QrLoginSession.__tablename__ == "qr_login_sessions"
     assert SecurityAuditLog.__tablename__ == "security_audit_logs"
+    assert DriveFile.__tablename__ == "drive_files"
+    assert ChatAttachment.__tablename__ == "chat_attachments"
 
     engine = build_async_engine(test_settings)
     async with engine.begin() as conn:

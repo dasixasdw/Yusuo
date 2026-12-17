@@ -22,6 +22,7 @@ from yusuo_server.core.db import Base
 from yusuo_server.modules.admin import models as _admin_models  # noqa: F401
 from yusuo_server.modules.ai import models as _ai_models  # noqa: F401
 from yusuo_server.modules.auth import models as _auth_models  # noqa: F401
+from yusuo_server.modules.storage import models as _storage_models  # noqa: F401
 from yusuo_server.modules.users import models as _users_models  # noqa: F401
 
 config = context.config

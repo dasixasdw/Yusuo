@@ -27,6 +27,8 @@ from yusuo_server.core.logging import get_logger
 from yusuo_server.modules.admin.repo import AdminRepository
 from yusuo_server.modules.admin.schemas import (
     AdminAuditLogListResponse,
+    AdminCleanupNowRequest,
+    AdminCleanupNowResponse,
     AdminCreateUserRequest,
     AdminCreateUserResponse,
     AdminResetPasswordRequest,
@@ -45,6 +47,8 @@ from yusuo_server.modules.auth.dependencies import AuthContext
 from yusuo_server.modules.auth.repo import AuthRepository
 from yusuo_server.modules.auth.schemas import UserSummaryResponse
 from yusuo_server.modules.auth.service import AuthService
+from yusuo_server.modules.storage.cleanup_jobs import StorageCleanupManager
+from yusuo_server.modules.storage.cos_client import StorageGateway
 from yusuo_server.modules.users.models import User, UserRole, UserStatus
 from yusuo_server.modules.users.repo import UserRepository
 
@@ -82,6 +86,8 @@ class AdminService:
         engine: AsyncEngine,
         auth_service: AuthService,
         ai_service: AiService,
+        storage_gateway: StorageGateway,
+        cleanup_manager: StorageCleanupManager,
     ) -> None:
         """初始化超管治理服务。"""
         self._session = session
@@ -91,15 +97,28 @@ class AdminService:
         self._auth_repo = AuthRepository(session)
         self._auth_service = auth_service
         self._ai_service = ai_service
+        self._storage_gateway = storage_gateway
+        self._cleanup_manager = cleanup_manager
 
     async def get_system_health(self) -> AdminSystemHealthResponse:
-        """汇总数据库、唯一 AI 网关、全站账号/设备数与宿主机磁盘水位。"""
+        """汇总数据库、私有对象存储四级水位、唯一 AI 网关、全站账号/设备数与宿主机磁盘水位。"""
         db_ok = await check_db_ready(self._engine)
+        storage_ok = await self._storage_gateway.is_ready()
+        wm = await self._cleanup_manager.refresh_bucket_watermark()
         counts = await self._admin_repo.get_system_counts()
         ai_cfg = await self._ai_service.get_public_config()
         total_gb, free_gb = await asyncio.to_thread(_disk_usage_gb_sync)
         return AdminSystemHealthResponse(
             database_ready=db_ok,
+            storage_ready=storage_ok,
+            storage_backend=self._storage_gateway.backend_name,
+            storage_access_mode=self._storage_gateway.access_mode,
+            storage_bucket_used_bytes=wm.total_bytes,
+            storage_bucket_capacity_bytes=wm.capacity_bytes,
+            storage_bucket_usage_ratio=wm.usage_ratio,
+            storage_watermark_level=wm.level,
+            storage_prefix_breakdown=wm.prefix_bytes,
+            scheduler_running=self._cleanup_manager.is_running,
             ai_enabled=ai_cfg.enabled and ai_cfg.has_api_key,
             ai_default_model=ai_cfg.default_model,
             total_users=counts["total_users"],
@@ -110,6 +129,28 @@ class AdminService:
             host_disk_total_gb=total_gb,
             host_disk_free_gb=free_gb,
         )
+
+    async def trigger_cleanup_now(
+        self,
+        *,
+        auth: AuthContext,
+        request_body: AdminCleanupNowRequest,
+    ) -> AdminCleanupNowResponse:
+        """经二次混合签名校验后立刻执行双层存储清理与配额/水位复核（SOP 2）。"""
+        await self._auth_service.verify_and_audit_high_risk_action(
+            actor_user=auth.user,
+            actor_device=auth.device,
+            action="admin_system_cleanup_now",
+            target_type="system",
+            target_id="storage_cleanup",
+            params={"reason": request_body.payload.reason},
+            action_proof=request_body.action_proof,
+            tls_group=auth.tls_group,
+            client_ip=auth.client_ip,
+        )
+        await self._session.commit()
+        report = await self._cleanup_manager.run_cleanup_now()
+        return AdminCleanupNowResponse(report=report)
 
     async def update_ai_config(
         self,

@@ -44,6 +44,8 @@ def test_alembic_upgrade_downgrade_roundtrip(test_settings: Settings) -> None:
         "qr_login_sessions",
         "security_audit_logs",
         "ai_usage_daily",
+        "drive_files",
+        "chat_attachments",
     }
 
     tables_after_up = asyncio.run(_list_tables())

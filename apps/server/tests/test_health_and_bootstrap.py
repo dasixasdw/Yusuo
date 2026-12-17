@@ -43,7 +43,11 @@ async def test_healthz_readyz_and_request_headers(initialized_db_settings: Setti
             assert ready.status_code == 200
             ready_body = ready.json()
             assert ready_body["status"] == "ready"
-            assert ready_body["checks"] == {"database": True}
+            assert ready_body["checks"] == {
+                "database": True,
+                "storage": True,
+                "scheduler": True,
+            }
 
 
 async def test_standard_error_envelope_for_app_error_and_404(

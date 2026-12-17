@@ -33,6 +33,7 @@ _SENSITIVE_KEY_TOKENS: tuple[str, ...] = (
 # SECURITY: 即使混入自由文本字符串中的常见凭据模式也进行正则擦除
 _SENSITIVE_VALUE_PATTERNS: tuple[re.Pattern[str], ...] = (
     re.compile(r"\bsk-[A-Za-z0-9_\-]{12,}\b"),
+    re.compile(r"\bAKID[A-Za-z0-9]{16,}\b"),
     re.compile(r"(?i)\bBearer\s+[A-Za-z0-9\-._~+/]+=*"),
 )
 
