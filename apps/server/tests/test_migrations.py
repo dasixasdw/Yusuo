@@ -35,14 +35,23 @@ def test_alembic_upgrade_downgrade_roundtrip(test_settings: Settings) -> None:
         await engine.dispose()
         return names
 
+    expected_tables = {
+        "users",
+        "system_settings",
+        "user_devices",
+        "device_sessions",
+        "auth_challenges",
+        "qr_login_sessions",
+        "security_audit_logs",
+    }
+
     tables_after_up = asyncio.run(_list_tables())
-    assert {"users", "system_settings", "alembic_version"}.issubset(tables_after_up)
+    assert (expected_tables | {"alembic_version"}).issubset(tables_after_up)
 
     command.downgrade(alembic_cfg, "base")
     tables_after_down = asyncio.run(_list_tables())
-    assert "users" not in tables_after_down
-    assert "system_settings" not in tables_after_down
+    assert expected_tables.isdisjoint(tables_after_down)
 
     command.upgrade(alembic_cfg, "head")
     tables_after_reup = asyncio.run(_list_tables())
-    assert {"users", "system_settings"}.issubset(tables_after_reup)
+    assert expected_tables.issubset(tables_after_reup)

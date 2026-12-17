@@ -47,10 +47,22 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     """在测试临时库上建好全量表结构后返回配置对象。"""
     # 确保全部模型元数据已注册到 Base.metadata
     from yusuo_server.modules.admin.models import SystemSetting
+    from yusuo_server.modules.auth.models import (
+        AuthChallenge,
+        DeviceSession,
+        QrLoginSession,
+        SecurityAuditLog,
+        UserDevice,
+    )
     from yusuo_server.modules.users.models import User
 
     assert SystemSetting.__tablename__ == "system_settings"
     assert User.__tablename__ == "users"
+    assert UserDevice.__tablename__ == "user_devices"
+    assert DeviceSession.__tablename__ == "device_sessions"
+    assert AuthChallenge.__tablename__ == "auth_challenges"
+    assert QrLoginSession.__tablename__ == "qr_login_sessions"
+    assert SecurityAuditLog.__tablename__ == "security_audit_logs"
 
     engine = build_async_engine(test_settings)
     async with engine.begin() as conn:

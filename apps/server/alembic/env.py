@@ -20,6 +20,7 @@ from yusuo_server.core.db import Base
 
 # 显式注册所有已落地的 ORM 模型元数据，供 Alembic 比对与迁移使用
 from yusuo_server.modules.admin import models as _admin_models  # noqa: F401
+from yusuo_server.modules.auth import models as _auth_models  # noqa: F401
 from yusuo_server.modules.users import models as _users_models  # noqa: F401
 
 config = context.config

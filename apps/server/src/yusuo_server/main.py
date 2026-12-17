@@ -19,6 +19,8 @@ from yusuo_server.core.db import build_async_engine, build_session_factory, chec
 from yusuo_server.core.logging import configure_logging, get_logger
 from yusuo_server.core.middleware import register_middleware_and_handlers
 from yusuo_server.modules.admin.bootstrap import ensure_bootstrap_super_admin
+from yusuo_server.modules.auth.router import router as auth_router
+from yusuo_server.modules.auth.verifier import HybridSignatureVerifier
 
 _LOGGER = get_logger(__name__)
 
@@ -42,17 +44,20 @@ def create_app(
     settings: Settings | None = None,
     *,
     run_bootstrap: bool = True,
+    signature_verifier: HybridSignatureVerifier | None = None,
 ) -> FastAPI:
     """创建并装配 Yusuo 云端 FastAPI 应用实例。
 
     Args:
         settings: 可选显式注入配置（便于测试隔离）；默认读取环境变量单例。
         run_bootstrap: 启动 lifespan 时是否执行默认超级管理员幂等引导。
+        signature_verifier: 可选注入 Ed25519 + ML-DSA-65 混合验签器（便于测试与 Stage 9 切换 openHiTLS）。
 
     Returns:
         已完成中间件、异常处理与路由装配的 ``FastAPI`` 实例。
     """
     resolved_settings = settings or get_settings()
+    resolved_verifier = signature_verifier or HybridSignatureVerifier()
     configure_logging(resolved_settings.log_level)
 
     @asynccontextmanager
@@ -63,6 +68,7 @@ def create_app(
         app_instance.state.settings = resolved_settings
         app_instance.state.engine = engine
         app_instance.state.session_factory = session_factory
+        app_instance.state.signature_verifier = resolved_verifier
 
         _LOGGER.info(
             "server_starting",
@@ -92,6 +98,7 @@ def create_app(
     )
 
     register_middleware_and_handlers(application, resolved_settings)
+    application.include_router(auth_router)
 
     @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
     async def healthz() -> HealthzResponse:
