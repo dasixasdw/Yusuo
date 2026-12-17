@@ -40,6 +40,7 @@ from yusuo_server.modules.storage.models import (
     DriveFileStatus,
 )
 from yusuo_server.modules.storage.schemas import StorageCleanupReportResponse
+from yusuo_server.modules.sync.service import SyncService
 from yusuo_server.modules.users.models import User
 
 _LOGGER = get_logger(__name__)
@@ -432,6 +433,13 @@ class StorageCleanupManager:
                 purged_attachments=purged_count,
                 deleted_objects=len(keys_to_delete),
             )
+
+        # 同步清理超过 30 天的 sync_events 旧游标并推进 full_resync 水位线
+        async with self._session_factory() as session:
+            purged_events = await SyncService(session).purge_expired_events(now=resolved_now)
+            if purged_events > 0:
+                _LOGGER.info("sync_events_purged", purged_events=purged_events)
+
         return purged_count
 
     async def refresh_bucket_watermark(self) -> BucketWatermarkState:

@@ -49,7 +49,7 @@ from yusuo_server.modules.storage.models import (
 from yusuo_server.modules.users.models import User
 
 
-async def _build_action_proof(
+async def build_action_proof(
     *,
     client: AsyncClient,
     device: VirtualDevice,
@@ -85,7 +85,7 @@ async def _build_action_proof(
     }
 
 
-async def _register_and_login_user(
+async def register_and_login_user(
     client: AsyncClient,
     *,
     username: str,
@@ -174,7 +174,7 @@ async def test_concurrent_quota_oversubscription_prevented(
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            token, user_id, _, _ = await _register_and_login_user(client, username="quota_racer")
+            token, user_id, _, _ = await register_and_login_user(client, username="quota_racer")
             headers = {"Authorization": f"Bearer {token}"}
 
             # 将用户配额精确设为 200_000 字节（模拟剩余 200 MB 场景）
@@ -226,7 +226,7 @@ async def test_spoofed_oversize_and_checksum_mismatch_rejected_and_released(
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            token, _, _, _ = await _register_and_login_user(client, username="spoofer")
+            token, _, _, _ = await register_and_login_user(client, username="spoofer")
             headers = {"Authorization": f"Bearer {token}"}
 
             declared = b"A" * 1024
@@ -279,8 +279,8 @@ async def test_server_proxy_drive_upload_dedup_range_download_trash_and_zero_buc
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            tok_alice, _, _, _ = await _register_and_login_user(client, username="alice_drive")
-            tok_bob, _, _, _ = await _register_and_login_user(client, username="bob_outsider")
+            tok_alice, _, _, _ = await register_and_login_user(client, username="alice_drive")
+            tok_bob, _, _, _ = await register_and_login_user(client, username="bob_outsider")
             h_alice = {"Authorization": f"Bearer {tok_alice}"}
             h_bob = {"Authorization": f"Bearer {tok_bob}"}
 
@@ -408,7 +408,7 @@ async def test_resumable_multipart_upload_disconnect_and_complete(
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            token, _, _, _ = await _register_and_login_user(client, username="mp_user")
+            token, _, _, _ = await register_and_login_user(client, username="mp_user")
             headers = {"Authorization": f"Bearer {token}"}
 
             parts = [os.urandom(64 * 1024) for _ in range(4)]
@@ -477,8 +477,8 @@ async def test_chat_attachment_stream_thumb_forward_and_zero_traffic_save_to_dri
     async with app.router.lifespan_context(app):
         transport = ASGITransport(app=app)
         async with AsyncClient(transport=transport, base_url="http://testserver") as client:
-            tok_a, _, _, _ = await _register_and_login_user(client, username="chat_sender")
-            tok_b, _, _, _ = await _register_and_login_user(client, username="chat_stranger")
+            tok_a, _, _, _ = await register_and_login_user(client, username="chat_sender")
+            tok_b, _, _, _ = await register_and_login_user(client, username="chat_stranger")
             h_a = {"Authorization": f"Bearer {tok_a}"}
             h_b = {"Authorization": f"Bearer {tok_b}"}
 
@@ -581,7 +581,7 @@ async def test_cleanup_jobs_orphan_abort_expired_media_trash_reconcile_watermark
             )
             h_admin = {"Authorization": f"Bearer {admin_token}"}
 
-            user_token, user_id, _, _ = await _register_and_login_user(client, username="cleanup_u")
+            user_token, user_id, _, _ = await register_and_login_user(client, username="cleanup_u")
             h_user = {"Authorization": f"Bearer {user_token}"}
 
             # 1) 制造一个超时未完成的 multipart pending 上传（>2h）
@@ -681,7 +681,7 @@ async def test_cleanup_jobs_orphan_abort_expired_media_trash_reconcile_watermark
             assert "users/" in h_body["storage_prefix_breakdown"]
 
             # 超管携带混合二次签名触发一键清理 SOP 2
-            proof = await _build_action_proof(
+            proof = await build_action_proof(
                 client=client,
                 device=admin_dev,
                 device_id=admin_dev_id,

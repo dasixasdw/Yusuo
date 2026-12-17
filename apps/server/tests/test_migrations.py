@@ -46,6 +46,19 @@ def test_alembic_upgrade_downgrade_roundtrip(test_settings: Settings) -> None:
         "ai_usage_daily",
         "drive_files",
         "chat_attachments",
+        "sync_events",
+        "friendships",
+        "user_blocks",
+        "conversations",
+        "conversation_members",
+        "messages",
+        "message_deletions",
+        "message_reactions",
+        "pinned_messages",
+        "group_invites",
+        "group_join_requests",
+        "user_favorites",
+        "user_stickers",
     }
 
     tables_after_up = asyncio.run(_list_tables())

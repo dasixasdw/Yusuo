@@ -60,7 +60,22 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
         SecurityAuditLog,
         UserDevice,
     )
+    from yusuo_server.modules.chat.models import (
+        Conversation,
+        ConversationMember,
+        Friendship,
+        GroupInvite,
+        GroupJoinRequest,
+        Message,
+        MessageDeletion,
+        MessageReaction,
+        PinnedMessage,
+        UserBlock,
+        UserFavorite,
+        UserSticker,
+    )
     from yusuo_server.modules.storage.models import ChatAttachment, DriveFile
+    from yusuo_server.modules.sync.models import SyncEvent
     from yusuo_server.modules.users.models import User
 
     assert SystemSetting.__tablename__ == "system_settings"
@@ -73,6 +88,19 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     assert SecurityAuditLog.__tablename__ == "security_audit_logs"
     assert DriveFile.__tablename__ == "drive_files"
     assert ChatAttachment.__tablename__ == "chat_attachments"
+    assert SyncEvent.__tablename__ == "sync_events"
+    assert Friendship.__tablename__ == "friendships"
+    assert UserBlock.__tablename__ == "user_blocks"
+    assert Conversation.__tablename__ == "conversations"
+    assert ConversationMember.__tablename__ == "conversation_members"
+    assert Message.__tablename__ == "messages"
+    assert MessageDeletion.__tablename__ == "message_deletions"
+    assert MessageReaction.__tablename__ == "message_reactions"
+    assert PinnedMessage.__tablename__ == "pinned_messages"
+    assert GroupInvite.__tablename__ == "group_invites"
+    assert GroupJoinRequest.__tablename__ == "group_join_requests"
+    assert UserFavorite.__tablename__ == "user_favorites"
+    assert UserSticker.__tablename__ == "user_stickers"
 
     engine = build_async_engine(test_settings)
     async with engine.begin() as conn:

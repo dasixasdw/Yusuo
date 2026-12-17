@@ -17,11 +17,13 @@ from collections.abc import AsyncIterator
 from datetime import UTC, datetime, timedelta
 from pathlib import Path
 
+from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.config import Settings
 from yusuo_server.core.errors import AppError, ErrorCode
 from yusuo_server.core.ids import new_uuid7
+from yusuo_server.modules.chat.models import ConversationMember
 from yusuo_server.modules.storage.cos_client import StorageGateway, parse_http_range_header
 from yusuo_server.modules.storage.drive_service import BucketWatermarkState, DriveService
 from yusuo_server.modules.storage.models import AttachmentStatus, ChatAttachment
@@ -94,19 +96,28 @@ class ChatAttachmentService:
         self._proxy_semaphore = proxy_semaphore
         self._watermark_state = watermark_state
 
-    def _assert_can_access(
+    async def _assert_can_access(
         self,
         *,
         attachment: ChatAttachment,
         requester_id: uuid.UUID,
         requester_role: str,
     ) -> None:
-        """校验访问者权限、未撤回与未过期不变量。
+        """校验访问者权限（上传者本人 / 同会话活跃成员 / 超管）、未撤回与未过期不变量。
 
-        SECURITY: Stage 4 阶段默认仅允许上传者本人与超管访问；Stage 5 接入会话成员表后
-        将无缝扩展同会话成员访问校验。
+        SECURITY: 附件一旦绑定到会话，仅允许该会话活跃成员访问；消息撤回后 status 立即变 recalled 禁止下载。
         """
-        if attachment.uploader_id != requester_id and requester_role != UserRole.SUPER_ADMIN.value:
+        is_allowed = (
+            attachment.uploader_id == requester_id or requester_role == UserRole.SUPER_ADMIN.value
+        )
+        if not is_allowed and attachment.conversation_id is not None:
+            member_stmt = select(ConversationMember.user_id).where(
+                ConversationMember.conversation_id == attachment.conversation_id,
+                ConversationMember.user_id == requester_id,
+                ConversationMember.left_at.is_(None),
+            )
+            is_allowed = (await self._session.execute(member_stmt)).scalar_one_or_none() is not None
+        if not is_allowed:
             raise AppError(
                 code=ErrorCode.FORBIDDEN,
                 message="无权访问该聊天附件",
@@ -313,7 +324,7 @@ class ChatAttachmentService:
         att = await self._session.get(ChatAttachment, attachment_id)
         if att is None:
             raise AppError(code=ErrorCode.NOT_FOUND, message="聊天附件不存在", status_code=404)
-        self._assert_can_access(
+        await self._assert_can_access(
             attachment=att,
             requester_id=requester_id,
             requester_role=requester_role,
@@ -359,7 +370,7 @@ class ChatAttachmentService:
         att = await self._session.get(ChatAttachment, attachment_id)
         if att is None:
             raise AppError(code=ErrorCode.NOT_FOUND, message="聊天附件不存在", status_code=404)
-        self._assert_can_access(
+        await self._assert_can_access(
             attachment=att,
             requester_id=requester_id,
             requester_role=requester_role,
@@ -380,7 +391,7 @@ class ChatAttachmentService:
         att = await self._session.get(ChatAttachment, attachment_id)
         if att is None:
             raise AppError(code=ErrorCode.NOT_FOUND, message="聊天附件不存在", status_code=404)
-        self._assert_can_access(
+        await self._assert_can_access(
             attachment=att,
             requester_id=requester_id,
             requester_role=requester_role,

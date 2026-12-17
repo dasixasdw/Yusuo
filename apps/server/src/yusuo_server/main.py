@@ -30,6 +30,11 @@ from yusuo_server.modules.ai.service import (
 )
 from yusuo_server.modules.auth.router import router as auth_router
 from yusuo_server.modules.auth.verifier import HybridSignatureVerifier
+from yusuo_server.modules.chat.link_preview import DnsResolverFn, SafeLinkPreviewFetcher
+from yusuo_server.modules.chat.router import router as chat_router
+from yusuo_server.modules.chat.service import ConversationSeqLockRegistry
+from yusuo_server.modules.realtime.router import router as realtime_router
+from yusuo_server.modules.realtime.ws_manager import RealtimeHub, WsTicketStore
 from yusuo_server.modules.storage.cleanup_jobs import StorageCleanupManager
 from yusuo_server.modules.storage.cos_client import StorageGateway, build_storage_gateway
 from yusuo_server.modules.storage.drive_service import (
@@ -37,6 +42,7 @@ from yusuo_server.modules.storage.drive_service import (
     UserQuotaLockRegistry,
 )
 from yusuo_server.modules.storage.router import router as storage_router
+from yusuo_server.modules.sync.router import router as sync_router
 
 _LOGGER = get_logger(__name__)
 
@@ -64,6 +70,7 @@ def create_app(
     http_transport: httpx.AsyncBaseTransport | None = None,
     content_moderator: ContentModerator | None = None,
     storage_gateway: StorageGateway | None = None,
+    dns_resolver: DnsResolverFn | None = None,
 ) -> FastAPI:
     """创建并装配 Yusuo 云端 FastAPI 应用实例。
 
@@ -119,6 +126,13 @@ def create_app(
         )
         app_instance.state.bucket_watermark_state = watermark_state
         app_instance.state.cleanup_manager = cleanup_manager
+        app_instance.state.ws_ticket_store = WsTicketStore()
+        app_instance.state.realtime_hub = RealtimeHub()
+        app_instance.state.conversation_seq_locks = ConversationSeqLockRegistry()
+        app_instance.state.link_preview_fetcher = SafeLinkPreviewFetcher(
+            http_client=http_client,
+            dns_resolver=dns_resolver,
+        )
 
         _LOGGER.info(
             "server_starting",
@@ -158,6 +172,9 @@ def create_app(
     application.include_router(ai_router)
     application.include_router(admin_router)
     application.include_router(storage_router)
+    application.include_router(sync_router)
+    application.include_router(realtime_router)
+    application.include_router(chat_router)
 
     @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
     async def healthz() -> HealthzResponse:
