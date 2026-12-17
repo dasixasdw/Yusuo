@@ -30,6 +30,7 @@ type SettingsSection =
   | "storage"
   | "about";
 type ConversationAction = "pin" | "mute" | "unread" | "clear" | "delete";
+type MessageActionPresentation = "popover" | "sheet";
 
 const DEFAULT_PROFILE: UserProfile = {
   display_name: "语梭用户",
@@ -248,6 +249,8 @@ export class YusuoAppShell {
   private activeConvId: string | null = null;
   private messages: LocalMessage[] = [];
   private messageActionId: string | null = null;
+  private messageActionPresentation: MessageActionPresentation = "popover";
+  private messageActionAnchor = { x: 0, y: 0 };
   private replyTargetId: string | null = null;
   private recentReactionEmojis: string[] = readRecentReactions();
   private emojiPickerExpanded = false;
@@ -305,6 +308,45 @@ export class YusuoAppShell {
       if (event.key === "color-scheme") {
         applyThemeChoice(readStoredTheme());
         this.render();
+      }
+    });
+    // WHY: 桌面端消息菜单是轻量非模态浮层，需要自己处理点击外部、Esc 与滚动关闭。
+    document.addEventListener(
+      "pointerdown",
+      (event) => {
+        if (!this.messageActionId || this.messageActionPresentation !== "popover") return;
+        if (event.button === 2) return;
+        const overlay = this.root.querySelector<HTMLElement>("#message-action-dialog");
+        const target = event.target;
+        if (overlay && target instanceof Node && overlay.contains(target)) return;
+        this.closeMessageActions();
+      },
+      true,
+    );
+    document.addEventListener("keydown", (event) => {
+      if (
+        event.key !== "Escape" ||
+        !this.messageActionId ||
+        this.messageActionPresentation !== "popover"
+      ) {
+        return;
+      }
+      this.closeMessageActions();
+    });
+    window.addEventListener(
+      "scroll",
+      (event) => {
+        if (!this.messageActionId || this.messageActionPresentation !== "popover") return;
+        const overlay = this.root.querySelector<HTMLElement>("#message-action-dialog");
+        const target = event.target;
+        if (overlay && target instanceof Node && overlay.contains(target)) return;
+        this.closeMessageActions();
+      },
+      true,
+    );
+    window.addEventListener("resize", () => {
+      if (this.messageActionId && this.messageActionPresentation === "popover") {
+        this.syncMessageActionOverlay();
       }
     });
     await this.refreshAll(true);
@@ -557,20 +599,69 @@ export class YusuoAppShell {
     nameInput?.focus();
   }
 
-  private openMessageActions(messageId: string): void {
-    const message = this.messages.find((item) => item.id === messageId);
-    if (!message || message.recalled_at_ms !== null) return;
-    if (this.messageActionId === messageId) {
-      const existing = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
-      if (existing?.open) return;
-    }
-    this.messageActionId = messageId;
+  private closeMessageActions(): void {
+    if (!this.messageActionId) return;
+    this.messageActionId = null;
     this.emojiPickerExpanded = false;
     this.render();
-    const dialog = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
-    if (dialog && !dialog.open) {
-      dialog.showModal();
+  }
+
+  private syncMessageActionOverlay(): void {
+    const overlay = this.root.querySelector<HTMLElement>("#message-action-dialog");
+    if (!overlay) return;
+    if (this.messageActionPresentation === "sheet") {
+      if (overlay instanceof HTMLDialogElement && !overlay.open) {
+        overlay.showModal();
+      }
+      return;
     }
+    // 右键浮层锚定在点击位置附近，并自动夹紧到视口内，不创建全屏遮罩或模态状态。
+    const margin = 12;
+    const rect = overlay.getBoundingClientRect();
+    const left = Math.min(
+      Math.max(margin, this.messageActionAnchor.x),
+      Math.max(margin, window.innerWidth - rect.width - margin),
+    );
+    const top = Math.min(
+      Math.max(margin, this.messageActionAnchor.y),
+      Math.max(margin, window.innerHeight - rect.height - margin),
+    );
+    overlay.style.left = `${Math.round(left)}px`;
+    overlay.style.top = `${Math.round(top)}px`;
+  }
+
+  private openMessageActions(
+    messageId: string,
+    presentation: MessageActionPresentation = "popover",
+    anchorX?: number,
+    anchorY?: number,
+  ): void {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    if (this.messageActionId === messageId && this.messageActionPresentation === presentation) {
+      const existing = this.root.querySelector<HTMLElement>("#message-action-dialog");
+      if (existing) return;
+    }
+    this.messageActionId = messageId;
+    this.messageActionPresentation = presentation;
+    this.emojiPickerExpanded = false;
+    if (presentation === "popover") {
+      let x = anchorX ?? 0;
+      let y = anchorY ?? 0;
+      if (x > 0 || y > 0) {
+        this.messageActionAnchor = { x, y };
+      } else {
+        const row = this.root.querySelector<HTMLElement>(
+          `.msg-row[data-message-id="${CSS.escape(messageId)}"]`,
+        );
+        const rect = row?.getBoundingClientRect();
+        this.messageActionAnchor = rect
+          ? { x: rect.left + Math.min(rect.width * 0.6, 220), y: rect.top + 32 }
+          : { x: window.innerWidth / 2 - 190, y: window.innerHeight / 3 };
+      }
+    }
+    this.render();
+    this.syncMessageActionOverlay();
   }
 
   private startReplyTo(messageId: string): void {
@@ -1596,30 +1687,40 @@ export class YusuoAppShell {
     const recallInMenu = isSelfMessage(message)
       ? `<button type="button" class="manage-option manage-option-danger" data-menu-recall="${escapeHtml(message.id)}">↩ 撤回这条消息</button>`
       : "";
+    const body = `
+      <div class="msg-action-head">
+        <h1 id="message-action-title" class="manage-dialog-title">消息操作</h1>
+        <span class="settings-hint">${escapeHtml(sender)} · ${formatClock(message.created_at_ms)}</span>
+      </div>
+      <div class="msg-action-preview">${escapeHtml(summarizeMessageForQuote(message))}</div>
+      <div class="msg-action-subtitle">添加表情评价${this.recentReactionEmojis.length > 0 ? " · 最近使用优先" : ""}</div>
+      <div class="msg-action-emoji-row" role="group" aria-label="表情评价">
+        ${quickEmojis.map(renderEmojiButton).join("")}
+      </div>
+      <button type="button" class="emoji-picker-toggle" data-toggle-emoji-picker aria-expanded="${this.emojiPickerExpanded}">
+        ${this.emojiPickerExpanded ? "收起完整表情列表 ▴" : "展开全部表情 ▾"}
+      </button>
+      ${fullEmojiPicker}
+      <div class="msg-action-buttons">
+        <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
+        <button type="button" class="manage-option" data-copy-message="${escapeHtml(message.id)}">⧉ 复制消息文字</button>
+        ${recallInMenu}
+      </div>
+      <div class="dialog-actions">
+        <button type="button" class="btn-secondary" data-close-msg-action>取消</button>
+      </div>
+    `;
+    if (this.messageActionPresentation === "sheet") {
+      return `
+        <dialog id="message-action-dialog" class="message-action-dialog" closedby="any" aria-labelledby="message-action-title">
+          ${body}
+        </dialog>
+      `;
+    }
     return `
-      <dialog id="message-action-dialog" class="message-action-dialog" closedby="any" aria-labelledby="message-action-title">
-        <div class="msg-action-head">
-          <h1 id="message-action-title" class="manage-dialog-title">消息操作</h1>
-          <span class="settings-hint">${escapeHtml(sender)} · ${formatClock(message.created_at_ms)}</span>
-        </div>
-        <div class="msg-action-preview">${escapeHtml(summarizeMessageForQuote(message))}</div>
-        <div class="msg-action-subtitle">添加表情评价${this.recentReactionEmojis.length > 0 ? " · 最近使用优先" : ""}</div>
-        <div class="msg-action-emoji-row" role="group" aria-label="表情评价">
-          ${quickEmojis.map(renderEmojiButton).join("")}
-        </div>
-        <button type="button" class="emoji-picker-toggle" data-toggle-emoji-picker aria-expanded="${this.emojiPickerExpanded}">
-          ${this.emojiPickerExpanded ? "收起完整表情列表 ▴" : "展开全部表情 ▾"}
-        </button>
-        ${fullEmojiPicker}
-        <div class="msg-action-buttons">
-          <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
-          <button type="button" class="manage-option" data-copy-message="${escapeHtml(message.id)}">⧉ 复制消息文字</button>
-          ${recallInMenu}
-        </div>
-        <div class="dialog-actions">
-          <button type="button" class="btn-secondary" data-close-msg-action>取消</button>
-        </div>
-      </dialog>
+      <div id="message-action-dialog" class="message-action-dialog message-action-popover" role="dialog" aria-labelledby="message-action-title" style="left:${Math.round(this.messageActionAnchor.x)}px; top:${Math.round(this.messageActionAnchor.y)}px;">
+        ${body}
+      </div>
     `;
   }
 
@@ -1915,7 +2016,7 @@ export class YusuoAppShell {
         }
         if ((event.target as HTMLElement).closest("a")) return;
         event.preventDefault();
-        this.openMessageActions(messageId);
+        this.openMessageActions(messageId, "popover", event.clientX, event.clientY);
       });
       row.addEventListener("pointerdown", (event) => {
         if (event.pointerType === "mouse") return;
@@ -1928,7 +2029,7 @@ export class YusuoAppShell {
           pressTimer = null;
           suppressContextMenu = true;
           window.getSelection()?.removeAllRanges();
-          this.openMessageActions(messageId);
+          this.openMessageActions(messageId, "sheet");
         }, 520);
       });
       row.addEventListener("pointermove", (event) => {
@@ -1978,10 +2079,15 @@ export class YusuoAppShell {
       this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
     });
 
-    const messageDialog = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
-    if (messageDialog) {
-      installDialogOutsideFallback(messageDialog);
-      messageDialog
+    const messageOverlay = this.root.querySelector<HTMLElement>("#message-action-dialog");
+    if (messageOverlay) {
+      if (messageOverlay instanceof HTMLDialogElement) {
+        installDialogOutsideFallback(messageOverlay);
+        messageOverlay.addEventListener("close", () => {
+          this.closeMessageActions();
+        });
+      }
+      messageOverlay
         .querySelectorAll<HTMLButtonElement>("[data-react-emoji]")
         .forEach((btn) => {
           btn.addEventListener("click", () => {
@@ -1992,44 +2098,36 @@ export class YusuoAppShell {
             }
           });
         });
-      messageDialog
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-quote-message]")
         ?.addEventListener("click", () => {
           const messageId = this.messageActionId;
           if (messageId) this.startReplyTo(messageId);
         });
-      messageDialog
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-copy-message]")
         ?.addEventListener("click", () => {
           const messageId = this.messageActionId;
           if (messageId) void this.copyMessageText(messageId);
         });
-      messageDialog
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-menu-recall]")
         ?.addEventListener("click", () => {
           const messageId = this.messageActionId;
           if (messageId) void this.recallMessageFromMenu(messageId);
         });
-      messageDialog
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-toggle-emoji-picker]")
         ?.addEventListener("click", () => {
           this.emojiPickerExpanded = !this.emojiPickerExpanded;
           this.render();
-          const refreshed = this.root.querySelector<HTMLDialogElement>("#message-action-dialog");
-          if (refreshed && !refreshed.open) refreshed.showModal();
+          this.syncMessageActionOverlay();
         });
-      messageDialog
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-close-msg-action]")
         ?.addEventListener("click", () => {
-          this.messageActionId = null;
-          this.render();
+          this.closeMessageActions();
         });
-      messageDialog.addEventListener("close", () => {
-        if (this.messageActionId) {
-          this.messageActionId = null;
-          this.render();
-        }
-      });
     }
   }
 

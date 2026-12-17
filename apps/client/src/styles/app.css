@@ -1951,6 +1951,30 @@ dialog#profile-edit-dialog {
   overflow-y: auto;
 }
 
+.message-action-popover {
+  position: fixed;
+  z-index: 80;
+  inline-size: min(390px, calc(100vw - 1.5rem));
+  max-block-size: min(680px, calc(100dvh - 1.5rem));
+  padding: 1rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  color: var(--text-primary);
+  box-shadow:
+    0 20px 50px rgba(0, 0, 0, 0.46),
+    0 4px 16px rgba(0, 0, 0, 0.35);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  animation: message-popover-in 120ms ease-out;
+}
+
+@keyframes message-popover-in {
+  from {
+    opacity: 0;
+  }
+}
+
 .msg-action-head {
   display: flex;
   align-items: center;
