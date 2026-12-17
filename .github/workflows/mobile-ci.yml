@@ -1,0 +1,68 @@
+name: Mobile CI (Stage 7 Android / iOS)
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths:
+      - "apps/client/**"
+      - "crates/yusuo-core/**"
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - ".github/workflows/mobile-ci.yml"
+
+concurrency:
+  group: mobile-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  android:
+    name: Android · mobile core (no desktop-api) · debug APK (arm64)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+      - uses: android-actions/setup-android@v3
+      - name: Install Android SDK components + NDK 27
+        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.0.12077973"
+      - name: Install Rust Android targets
+        run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - name: Verify shared mobile core compiles with zero local listener (no desktop-api)
+        working-directory: .
+        run: cargo check -p yusuo-core --no-default-features --target aarch64-linux-android
+      - run: pnpm run build
+      - name: Initialize Android project and build debug APK (arm64)
+        run: |
+          export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
+          pnpm tauri android init --ci
+          pnpm tauri android build --debug --target aarch64
+      - uses: actions/upload-artifact@v4
+        with:
+          name: yusuo-android-debug-apk
+          path: apps/client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
+
+  ios:
+    name: iOS · mobile core static compile check (aarch64-apple-ios)
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: aarch64-apple-ios
+      - name: Verify shared mobile core compiles for iOS without desktop-api
+        run: cargo check -p yusuo-core --no-default-features --target aarch64-apple-ios

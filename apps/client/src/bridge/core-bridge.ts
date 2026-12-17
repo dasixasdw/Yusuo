@@ -6,6 +6,7 @@
  */
 
 import { invoke } from "@tauri-apps/api/core";
+import { listen } from "@tauri-apps/api/event";
 
 export type PlatformKind = "desktop" | "mobile";
 export type TlsProfile = "x25519mlkem768" | "x25519-polarlac";
@@ -333,6 +334,9 @@ export interface CoreBridge {
   adminAiConfig(): Promise<AdminAiConfig>;
   adminListUsers(limit?: number): Promise<AdminUsersPayload>;
   adminAuditLogs(limit?: number): Promise<AdminAuditPayload>;
+  syncNow(): Promise<number>;
+  takePendingDeepLink(): Promise<string | null>;
+  onDeepLink(handler: (rawUrl: string) => void): Promise<() => void>;
 }
 
 function detectTauriRuntime(): boolean {
@@ -657,6 +661,23 @@ class TauriCoreBridge implements CoreBridge {
 
   public adminAuditLogs(limit = 30): Promise<AdminAuditPayload> {
     return invoke<AdminAuditPayload>("admin_audit_logs", { limit });
+  }
+
+  public syncNow(): Promise<number> {
+    return invoke<number>("sync_now");
+  }
+
+  public takePendingDeepLink(): Promise<string | null> {
+    return invoke<string | null>("take_pending_deep_link");
+  }
+
+  public async onDeepLink(handler: (rawUrl: string) => void): Promise<() => void> {
+    const unlisten = await listen<string>("yusuo://deep-link", (event) => {
+      handler(event.payload);
+    });
+    return () => {
+      unlisten();
+    };
   }
 }
 
@@ -1624,6 +1645,18 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       },
     ];
     return { items: items.slice(0, limit), has_more: false };
+  }
+
+  public async syncNow(): Promise<number> {
+    return 10482;
+  }
+
+  public async takePendingDeepLink(): Promise<string | null> {
+    return null;
+  }
+
+  public async onDeepLink(_handler: (rawUrl: string) => void): Promise<() => void> {
+    return () => {};
   }
 }
 

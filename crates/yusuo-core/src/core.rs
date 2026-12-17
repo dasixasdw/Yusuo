@@ -458,6 +458,49 @@ impl YusuoCore {
         Ok(())
     }
 
+    /// 保存移动端离线推送令牌登记（仅本机持久化；推送载荷永不包含聊天明文）。
+    ///
+    /// TODO(P2): 服务端 TPNS 推送分发接口将在 Stage 7 服务端推送模块落地后替换为云端登记。
+    pub fn save_push_registration(&self, provider: &str, token: &str) -> CoreResult<Value> {
+        let provider = provider.trim().to_ascii_lowercase();
+        if !matches!(provider.as_str(), "tpns" | "apns" | "fcm") {
+            return Err(CoreError::Validation(
+                "推送通道仅支持 tpns / apns / fcm".to_string(),
+            ));
+        }
+        let token = token.trim();
+        if token.len() < 8
+            || token.len() > 4096
+            || token
+                .chars()
+                .any(|ch| ch.is_whitespace() || ch.is_control())
+        {
+            return Err(CoreError::Validation("推送令牌格式不合法".to_string()));
+        }
+        let record = json!({
+            "provider": provider,
+            "token": token,
+            "platform": if cfg!(target_os = "ios") { "ios" } else if cfg!(target_os = "android") { "android" } else { "desktop-preview" },
+            "registered_at_ms": Utc::now().timestamp_millis(),
+        });
+        self.store
+            .set_config("push.registration", &record.to_string())?;
+        Ok(record)
+    }
+
+    /// 读取本机已登记的移动端推送令牌信息。
+    pub fn get_push_registration(&self) -> CoreResult<Option<Value>> {
+        Ok(self
+            .store
+            .get_config("push.registration")?
+            .and_then(|raw| serde_json::from_str::<Value>(&raw).ok()))
+    }
+
+    /// 清除本机推送令牌登记（退出登录或设备吊销时调用）。
+    pub fn clear_push_registration(&self) -> CoreResult<()> {
+        self.store.delete_config("push.registration")
+    }
+
     /// 读取云端 5 GB 个人云盘文件列表与配额（需要已登录）。
     pub async fn list_drive_files(&self) -> CoreResult<Value> {
         let token = self.require_active_token()?;

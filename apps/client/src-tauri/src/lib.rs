@@ -24,11 +24,15 @@ use yusuo_core::desktop_api::discovery::default_discovery_path;
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use yusuo_core::desktop_api::server::{start_local_api_server, RunningLocalApiServer};
 
-use crate::mobile::{parse_yusuo_deep_link, DeepLinkAction};
+use crate::mobile::{
+    parse_push_wake_payload, parse_yusuo_deep_link, DeepLinkAction, PushWakePayload,
+};
 
 /// 托管在 Tauri App 状态中的共享核心与桌面本地 API 句柄。
 struct ClientAppState {
     core: Arc<YusuoCore>,
+    /// 冷启动阶段原生入口上报、等待前端消费的深度链接队列。
+    pending_deep_link: Mutex<Option<String>>,
     #[cfg(not(any(target_os = "android", target_os = "ios")))]
     _local_server: Mutex<Option<RunningLocalApiServer>>,
 }
@@ -375,6 +379,66 @@ fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
     parse_yusuo_deep_link(&raw_url)
 }
 
+/// 接收来自 Android Intent / iOS URL Scheme 的 `yusuo://` 深度链接（冷启动或热启动）。
+///
+/// 合法链接会进入待处理队列并向前端广播 `yusuo://deep-link` 事件；非法链接直接忽略。
+#[tauri::command]
+fn receive_deep_link(
+    state: State<'_, ClientAppState>,
+    app: tauri::AppHandle,
+    raw_url: String,
+) -> Option<DeepLinkAction> {
+    let action = parse_yusuo_deep_link(&raw_url)?;
+    if let Ok(mut guard) = state.pending_deep_link.lock() {
+        *guard = Some(raw_url.clone());
+    }
+    let _ = app.emit("yusuo://deep-link", raw_url);
+    Some(action)
+}
+
+/// 取出冷启动阶段缓存的待处理深度链接（前端挂载完成后消费一次）。
+#[tauri::command]
+fn take_pending_deep_link(state: State<'_, ClientAppState>) -> Option<String> {
+    state
+        .pending_deep_link
+        .lock()
+        .ok()
+        .and_then(|mut guard| guard.take())
+}
+
+/// 校验移动端推送唤醒载荷（# SECURITY: 拒绝任何携带聊天正文字段的负载）。
+#[tauri::command]
+fn parse_push_payload(raw_json: String) -> Result<PushWakePayload, String> {
+    parse_push_wake_payload(&raw_json)
+}
+
+/// 保存移动端离线推送令牌登记（仅本机持久化）。
+#[tauri::command]
+fn save_push_registration(
+    state: State<'_, ClientAppState>,
+    provider: String,
+    token: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .save_push_registration(&provider, &token)
+        .map_err(map_err)
+}
+
+/// 读取本机移动端推送令牌登记。
+#[tauri::command]
+fn get_push_registration(
+    state: State<'_, ClientAppState>,
+) -> Result<Option<serde_json::Value>, String> {
+    state.core.get_push_registration().map_err(map_err)
+}
+
+/// 前台恢复 / 重连后执行一次 O(1) 云端增量同步并返回最新同步游标。
+#[tauri::command]
+async fn sync_now(state: State<'_, ClientAppState>) -> Result<i64, String> {
+    state.core.sync_delta_once().await.map_err(map_err)
+}
+
 /// 注册普通用户账号（成功后由前端继续调用 `login_account` 自动登录）。
 #[tauri::command]
 async fn register_account(
@@ -603,6 +667,7 @@ pub fn run() {
 
             app.manage(ClientAppState {
                 core,
+                pending_deep_link: Mutex::new(None),
                 #[cfg(not(any(target_os = "android", target_os = "ios")))]
                 _local_server: local_server_slot,
             });
@@ -651,6 +716,12 @@ pub fn run() {
             admin_list_users,
             admin_audit_logs,
             parse_deep_link,
+            receive_deep_link,
+            take_pending_deep_link,
+            parse_push_payload,
+            save_push_registration,
+            get_push_registration,
+            sync_now,
         ]);
 
     if let Err(err) = builder.run(tauri::generate_context!()) {

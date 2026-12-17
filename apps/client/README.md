@@ -28,3 +28,29 @@ pnpm run tauri:android:dev
 pnpm run tauri:ios:init
 pnpm run tauri:ios:dev
 ```
+
+## 移动端（Stage 7）已落地能力与构建说明
+
+- **零监听端口共享核心**：Android / iOS 构建 `yusuo-core` 时关闭 `desktop-api` feature（`cargo check -p yusuo-core --no-default-features`），移动端不启动本地 HTTP API / MCP、不创建子进程，媒体 LRU 上限默认 1 GiB。
+- **`yusuo://` 深度链接**：`src-tauri/src/mobile.rs` 提供严格白名单解析（`yusuo://chat/<conversation_id>`、`yusuo://group/join/<code>`、`yusuo://sandbox/<group_id>`）；宿主的 `receive_deep_link` 命令写入冷启动待处理队列并广播 `yusuo://deep-link` 事件，前端消费后直达会话。
+- **离线推送唤醒契约**：`PushWakePayload` 禁止携带任何聊天正文字段（`content` / `text` / `message_text` 等），仅下发育会话路由 ID 与固定通知文案；推送令牌经 `save_push_registration` 本机持久化（TPNS / APNs / FCM）。
+- **前台恢复增量同步**：前端监听 `visibilitychange`，回到前台后通过 Tauri 命令 `sync_now` 调用一次 `GET /v1/sync/delta?cursor=...` 追平。
+- **CI**：`.github/workflows/mobile-ci.yml` 在 Ubuntu 上构建 arm64 debug APK，在 macOS 上验证 `aarch64-apple-ios` 核心静态编译。
+
+### 本机前置条件
+
+| 平台 | 要求 |
+| :--- | :--- |
+| Android | JDK 17、Android SDK Platform 35、Build-Tools 35、NDK `27.0.12077973`，并设置 `ANDROID_HOME` / `NDK_HOME`；执行 `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android` |
+| iOS | macOS + Xcode；执行 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` |
+
+```powershell
+# Android（在 apps/client 目录）
+pnpm tauri android init --ci
+pnpm tauri android build --debug --target aarch64
+# iOS（在 macOS 上）
+pnpm tauri ios init --ci
+pnpm tauri ios build --debug
+```
+
+> 需外部凭据/原生工程支持、尚未在本仓库闭环的部分：腾讯云 TPNS / APNs 真实下发（需服务端推送模块与厂商凭据）、Android `ACTION_SEND` / iOS Share Extension 原生分享扩展、应用签名与商店上架。

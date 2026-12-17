@@ -236,6 +236,39 @@ function parseForwardBundle(raw: string | null | undefined): ForwardBundle | nul
   }
 }
 
+type DeepLinkRoute =
+  | { kind: "open_conversation"; conversationId: string }
+  | { kind: "join_group"; inviteCode: string }
+  | { kind: "open_sandbox"; groupId: string };
+
+function isSafeDeepLinkSegment(segment: string): boolean {
+  return segment.length > 0 && segment.length <= 128 && /^[A-Za-z0-9._-]+$/.test(segment);
+}
+
+/** 与 Rust 侧 `parse_yusuo_deep_link` 保持一致的移动端深度链接解析（严格白名单字符）。 */
+function parseLocalDeepLink(rawUrl: string): DeepLinkRoute | null {
+  const trimmed = rawUrl.trim();
+  if (!trimmed.startsWith("yusuo://")) return null;
+  const rest = trimmed.slice("yusuo://".length);
+  const pathOnly = (rest.split("?")[0] ?? rest).replace(/^\/+|\/+$/g, "");
+  const parts = pathOnly.split("/");
+  if (parts.length === 2 && parts[0] === "chat" && isSafeDeepLinkSegment(parts[1])) {
+    return { kind: "open_conversation", conversationId: parts[1] };
+  }
+  if (
+    parts.length === 3 &&
+    parts[0] === "group" &&
+    parts[1] === "join" &&
+    isSafeDeepLinkSegment(parts[2])
+  ) {
+    return { kind: "join_group", inviteCode: parts[2] };
+  }
+  if (parts.length === 2 && parts[0] === "sandbox" && isSafeDeepLinkSegment(parts[1])) {
+    return { kind: "open_sandbox", groupId: parts[1] };
+  }
+  return null;
+}
+
 function summarizeMessageForQuote(message: LocalMessage | undefined): string {
   if (!message) return "原消息不可用";
   if (message.recalled_at_ms !== null) return "原消息已撤回";
@@ -422,6 +455,19 @@ export class YusuoAppShell {
     if (this.status && !this.status.logged_in) {
       this.showLoginScreen = true;
       this.render();
+    }
+    // 移动端：消费冷启动缓存的 yusuo:// 深度链接，并订阅热启动原生事件。
+    if (this.bridge.isTauriRuntime) {
+      try {
+        const pending = await this.bridge.takePendingDeepLink();
+        if (pending) this.handleDeepLink(pending);
+        await this.bridge.onDeepLink((rawUrl) => this.handleDeepLink(rawUrl));
+      } catch {
+        // 原生深度链接订阅失败不影响工作台其余能力
+      }
+      document.addEventListener("visibilitychange", () => {
+        if (document.visibilityState === "visible") void this.syncFromForeground();
+      });
     }
   }
 
@@ -1156,6 +1202,42 @@ export class YusuoAppShell {
     if (err instanceof Error) return err.message;
     if (typeof err === "string") return err.replace(/^\[[A-Z0-9_]+\]\s*/, "");
     return String(err);
+  }
+
+  private handleDeepLink(rawUrl: string): void {
+    const route = parseLocalDeepLink(rawUrl);
+    if (!route) {
+      this.showToast("无法识别的语梭深度链接");
+      return;
+    }
+    if (route.kind === "open_conversation") {
+      if (!this.conversations.some((conv) => conv.id === route.conversationId)) {
+        this.showToast("深度链接指向的会话不在本地镜像中");
+        return;
+      }
+      this.activeTab = "chat";
+      this.mobileInThread = true;
+      this.showLoginScreen = false;
+      void this.selectConversation(route.conversationId).then(() => {
+        this.showToast("已通过深度链接定位到会话");
+      });
+      return;
+    }
+    if (route.kind === "join_group") {
+      this.showToast(`收到群邀请码 ${route.inviteCode}，入群流程将在群管理迭代中接入`);
+      return;
+    }
+    this.showToast(`将打开群组 ${route.groupId} 的远程沙箱（Stage 8 开放）`);
+  }
+
+  private async syncFromForeground(): Promise<void> {
+    if (!this.status?.logged_in) return;
+    try {
+      await this.bridge.syncNow();
+      await this.refreshAll();
+    } catch {
+      // OPS: 前台恢复同步失败时保留本地镜像可用，等待下次切前台/重连重试
+    }
   }
 
   private async submitAuthForm(): Promise<void> {

@@ -815,4 +815,34 @@ mod tests {
         assert!(expired.is_err());
         Ok(())
     }
+
+    #[test]
+    fn test_push_registration_persist_validate_and_clear() -> Result<(), Box<dyn std::error::Error>>
+    {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Mobile,
+        ))?;
+        assert!(core.get_push_registration()?.is_none());
+        assert!(core
+            .save_push_registration("unknown", "token_12345678")
+            .is_err());
+        assert!(core.save_push_registration("tpns", "short").is_err());
+        assert!(core
+            .save_push_registration("tpns", "invalid token with spaces")
+            .is_err());
+        let record = core.save_push_registration("TPNS", "tpns_token_abcdef123456")?;
+        assert_eq!(record["provider"], "tpns");
+        assert_eq!(
+            core.get_push_registration()?
+                .and_then(|value| value["token"].as_str().map(ToString::to_string))
+                .as_deref(),
+            Some("tpns_token_abcdef123456")
+        );
+        core.clear_push_registration()?;
+        assert!(core.get_push_registration()?.is_none());
+        Ok(())
+    }
 }
