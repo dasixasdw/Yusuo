@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use yusuo_core::{
     ClientPreferences, ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, LocalSticker, PlatformKind, SearchHit, SearchQuery, SystemStatus,
-    TlsProfile, TlsSwitchResult, UserProfile, YusuoCore,
+    LocalFavorite, LocalMessage, LocalReaction, LocalSticker, PlatformKind, SearchHit, SearchQuery,
+    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, YusuoCore,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -318,6 +318,58 @@ fn send_sticker(
         .map_err(map_err)
 }
 
+/// 单方批量删除会话内选中的消息（仅本机，不影响其他成员）。
+#[tauri::command]
+fn delete_messages(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    message_ids: Vec<String>,
+) -> Result<usize, String> {
+    state
+        .core
+        .delete_messages_for_me(&conversation_id, message_ids)
+        .map_err(map_err)
+}
+
+/// 为指定消息创建本地收藏快照（重复收藏幂等）。
+#[tauri::command]
+fn add_favorite(
+    state: State<'_, ClientAppState>,
+    message_id: String,
+) -> Result<LocalFavorite, String> {
+    state.core.add_favorite(&message_id).map_err(map_err)
+}
+
+/// 按收藏时间倒序列出本地收藏快照。
+#[tauri::command]
+fn list_favorites(state: State<'_, ClientAppState>) -> Result<Vec<LocalFavorite>, String> {
+    state.core.list_favorites().map_err(map_err)
+}
+
+/// 移除一条本地收藏记录。
+#[tauri::command]
+fn remove_favorite(state: State<'_, ClientAppState>, favorite_id: String) -> Result<bool, String> {
+    state.core.remove_favorite(&favorite_id).map_err(map_err)
+}
+
+/// 将选中消息合并为「聊天记录」卡片转发到目标会话列表。
+#[tauri::command]
+fn forward_messages(
+    state: State<'_, ClientAppState>,
+    source_conversation_id: String,
+    message_ids: Vec<String>,
+    target_conversation_ids: Vec<String>,
+) -> Result<Vec<LocalMessage>, String> {
+    state
+        .core
+        .forward_messages(
+            &source_conversation_id,
+            &message_ids,
+            &target_conversation_ids,
+        )
+        .map_err(map_err)
+}
+
 #[tauri::command]
 fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
     parse_yusuo_deep_link(&raw_url)
@@ -493,6 +545,11 @@ pub fn run() {
             add_sticker_from_media,
             remove_sticker,
             send_sticker,
+            delete_messages,
+            add_favorite,
+            list_favorites,
+            remove_favorite,
+            forward_messages,
             parse_deep_link,
         ]);
 

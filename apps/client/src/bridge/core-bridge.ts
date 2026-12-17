@@ -101,6 +101,30 @@ export interface SendStickerOptions {
   replyToMessageId?: string | null;
 }
 
+export interface LocalFavorite {
+  id: string;
+  source_conversation_id: string;
+  source_message_id: string;
+  source_sender_name: string;
+  source_created_at_ms: number;
+  msg_type: string;
+  content_snapshot: string | null;
+  attachment_json: string | null;
+  created_at_ms: number;
+}
+
+export interface ForwardRecord {
+  sender_name: string;
+  msg_type: string;
+  content: string;
+  created_at_ms: number;
+}
+
+export interface ForwardBundle {
+  title: string;
+  records: ForwardRecord[];
+}
+
 export interface SearchHit {
   message: LocalMessage;
   snippet: string;
@@ -158,6 +182,15 @@ export interface CoreBridge {
     stickerId: string,
     options?: SendStickerOptions,
   ): Promise<LocalMessage>;
+  deleteMessages(conversationId: string, messageIds: string[]): Promise<number>;
+  addFavorite(messageId: string): Promise<LocalFavorite>;
+  listFavorites(): Promise<LocalFavorite[]>;
+  removeFavorite(favoriteId: string): Promise<boolean>;
+  forwardMessages(
+    sourceConversationId: string,
+    messageIds: string[],
+    targetConversationIds: string[],
+  ): Promise<LocalMessage[]>;
   markConversationRead(conversationId: string): Promise<void>;
   recallMessage(messageId: string): Promise<boolean>;
   searchMessages(q: string, conversationId?: string): Promise<SearchHit[]>;
@@ -199,6 +232,34 @@ function inferPreviewAttachmentMime(fileName: string, declaredMime: string): str
   if (lower.endsWith(".webm")) return "video/webm";
   if (lower.endsWith(".mov")) return "video/quicktime";
   return "application/octet-stream";
+}
+
+/** 把任意消息压缩成合并转发卡片中可读的文本摘要（附件不复制媒体字节）。 */
+function summarizeMessageForForward(message: LocalMessage): string {
+  if (message.msg_type === "forward_bundle" && message.content_plain) {
+    try {
+      const bundle = JSON.parse(message.content_plain) as ForwardBundle;
+      return `[聊天记录] ${bundle.title}（${bundle.records.length} 条）`;
+    } catch {
+      return "[聊天记录]";
+    }
+  }
+  const text = (message.content_plain ?? "").trim() || "[消息]";
+  const chars = Array.from(text);
+  return chars.length > 2000 ? `${chars.slice(0, 2000).join("")}…` : text;
+}
+
+/** 会话列表使用的消息摘要预览（与 Rust Core message_preview_text 保持一致）。 */
+function previewTextForMessage(message: LocalMessage): string {
+  if (message.msg_type === "forward_bundle" && message.content_plain) {
+    try {
+      const bundle = JSON.parse(message.content_plain) as ForwardBundle;
+      return `[聊天记录] ${Array.from(bundle.title).slice(0, 40).join("")}`;
+    } catch {
+      return "[聊天记录]";
+    }
+  }
+  return Array.from(message.content_plain ?? "[消息]").slice(0, 64).join("");
 }
 
 class TauriCoreBridge implements CoreBridge {
@@ -332,6 +393,34 @@ class TauriCoreBridge implements CoreBridge {
     });
   }
 
+  public deleteMessages(conversationId: string, messageIds: string[]): Promise<number> {
+    return invoke<number>("delete_messages", { conversationId, messageIds });
+  }
+
+  public addFavorite(messageId: string): Promise<LocalFavorite> {
+    return invoke<LocalFavorite>("add_favorite", { messageId });
+  }
+
+  public listFavorites(): Promise<LocalFavorite[]> {
+    return invoke<LocalFavorite[]>("list_favorites");
+  }
+
+  public removeFavorite(favoriteId: string): Promise<boolean> {
+    return invoke<boolean>("remove_favorite", { favoriteId });
+  }
+
+  public forwardMessages(
+    sourceConversationId: string,
+    messageIds: string[],
+    targetConversationIds: string[],
+  ): Promise<LocalMessage[]> {
+    return invoke<LocalMessage[]>("forward_messages", {
+      sourceConversationId,
+      messageIds,
+      targetConversationIds,
+    });
+  }
+
   public async markConversationRead(conversationId: string): Promise<void> {
     await invoke<number | null>("mark_conversation_read", { conversationId });
   }
@@ -425,6 +514,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   private stickers: LocalSticker[] = [];
   private hiddenStickerIds = new Set<string>();
   private stickerUrls = new Map<string, string>();
+  private favorites: LocalFavorite[] = [];
   private conversations: LocalConversation[];
   private messages: LocalMessage[];
 
@@ -869,6 +959,133 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       conv.last_message_at_ms = now;
     }
     return msg;
+  }
+
+  public async deleteMessages(conversationId: string, messageIds: string[]): Promise<number> {
+    const conv = this.conversations.find((c) => c.id === conversationId);
+    if (!conv) throw new Error("会话不存在或已被删除");
+    const ids = new Set(messageIds);
+    if (ids.size === 0) throw new Error("请选择要删除的消息");
+    const before = this.messages.length;
+    this.messages = this.messages.filter(
+      (m) => !(m.conversation_id === conversationId && ids.has(m.id)),
+    );
+    const deleted = before - this.messages.length;
+    if (deleted > 0) {
+      const remaining = this.messages
+        .filter((m) => m.conversation_id === conversationId)
+        .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+      const latest = remaining[remaining.length - 1];
+      if (latest) {
+        conv.last_message_preview = previewTextForMessage(latest);
+        conv.last_message_at_ms = latest.created_at_ms;
+      } else {
+        conv.last_message_preview = null;
+        conv.last_message_at_ms = null;
+        conv.unread_count = 0;
+        conv.has_mention = false;
+        conv.marked_unread = false;
+      }
+    }
+    return deleted;
+  }
+
+  public async addFavorite(messageId: string): Promise<LocalFavorite> {
+    const existing = this.favorites.find((item) => item.source_message_id === messageId);
+    if (existing) return { ...existing };
+    const message = this.messages.find((m) => m.id === messageId);
+    if (!message) throw new Error("消息不存在或已被删除");
+    if (message.recalled_at_ms !== null) throw new Error("已撤回的消息不能收藏");
+    const favorite: LocalFavorite = {
+      id: `fav-preview-${Date.now()}-${Math.random().toString(36).slice(2, 7)}`,
+      source_conversation_id: message.conversation_id,
+      source_message_id: message.id,
+      source_sender_name: message.sender_name,
+      source_created_at_ms: message.created_at_ms,
+      msg_type: message.msg_type,
+      content_snapshot: message.content_plain,
+      attachment_json: message.attachment_json ?? null,
+      created_at_ms: Date.now(),
+    };
+    this.favorites.push(favorite);
+    return { ...favorite };
+  }
+
+  public async listFavorites(): Promise<LocalFavorite[]> {
+    return [...this.favorites]
+      .sort((a, b) => b.created_at_ms - a.created_at_ms)
+      .map((item) => ({ ...item }));
+  }
+
+  public async removeFavorite(favoriteId: string): Promise<boolean> {
+    const index = this.favorites.findIndex((item) => item.id === favoriteId);
+    if (index < 0) return false;
+    this.favorites.splice(index, 1);
+    return true;
+  }
+
+  public async forwardMessages(
+    sourceConversationId: string,
+    messageIds: string[],
+    targetConversationIds: string[],
+  ): Promise<LocalMessage[]> {
+    const targets = [...new Set(targetConversationIds.filter((id) => id.trim()))];
+    if (targets.length === 0) throw new Error("请选择至少一个转发目标会话");
+    const source = this.conversations.find((c) => c.id === sourceConversationId);
+    if (!source) throw new Error("原会话不存在或已被删除");
+    const ids = new Set(messageIds);
+    if (ids.size === 0) throw new Error("请选择要转发的消息");
+    const selected = this.messages
+      .filter(
+        (m) =>
+          m.conversation_id === sourceConversationId &&
+          ids.has(m.id) &&
+          m.recalled_at_ms === null,
+      )
+      .sort((a, b) => (a.seq ?? 0) - (b.seq ?? 0));
+    if (selected.length === 0) throw new Error("所选消息已撤回或不在当前会话中，无法转发");
+    const bundle: ForwardBundle = {
+      title: `${source.title}的聊天记录`,
+      records: selected.map((message) => ({
+        sender_name: message.sender_name || message.sender_id,
+        msg_type: message.msg_type,
+        content: summarizeMessageForForward(message),
+        created_at_ms: message.created_at_ms,
+      })),
+    };
+    const content = JSON.stringify(bundle);
+    const created: LocalMessage[] = [];
+    targets.forEach((targetId, index) => {
+      const target = this.conversations.find((c) => c.id === targetId);
+      if (!target) throw new Error("转发目标会话不存在或已被删除");
+      const now = Date.now() + index;
+      const nextSeq = (target.last_seq ?? 0) + 1;
+      target.last_seq = nextSeq;
+      const message: LocalMessage = {
+        id: `local-forward-${now}-${Math.random().toString(36).slice(2, 6)}`,
+        conversation_id: targetId,
+        seq: nextSeq,
+        client_msg_id: `cm-forward-${now}`,
+        sender_id: "self",
+        sender_name: "我",
+        msg_type: "forward_bundle",
+        delivery_origin: "server",
+        hlc_ts: `${now}:0`,
+        local_status: "sent",
+        content_plain: content,
+        mentions_json: null,
+        reactions_json: null,
+        recalled_at_ms: null,
+        created_at_ms: now,
+        attachment_json: null,
+        reply_to_msg_id: null,
+      };
+      this.messages.push(message);
+      target.last_message_preview = previewTextForMessage(message);
+      target.last_message_at_ms = now;
+      created.push(message);
+    });
+    return created;
   }
 
   public async markConversationRead(conversationId: string): Promise<void> {

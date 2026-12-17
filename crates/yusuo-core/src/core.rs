@@ -18,10 +18,10 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, PlatformKind, SearchHit,
-    SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
-    MAX_CHAT_ATTACHMENT_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
+    ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
+    LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
+    PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile,
+    DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
@@ -861,6 +861,247 @@ impl YusuoCore {
         }
         self.emit_local_event("message.new", serde_json::to_value(&msg)?);
         Ok(msg)
+    }
+
+    // -------------------- 消息多选管理：收藏快照、合并转发与单方批量删除 --------------------
+
+    /// 单方批量删除当前会话中选中的消息（仅影响本机，其他成员不受影响）。
+    ///
+    /// 删除会同步经 SQLite 触发器从 FTS5 索引抹除原文，并重算会话预览摘要；
+    /// 会话本身、草稿与已保存的收藏快照不受影响。
+    pub fn delete_messages_for_me(
+        &self,
+        conversation_id: &str,
+        message_ids: Vec<String>,
+    ) -> CoreResult<usize> {
+        let mut seen = std::collections::HashSet::new();
+        let cleaned: Vec<String> = message_ids
+            .into_iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && seen.insert(id.clone()))
+            .collect();
+        if cleaned.is_empty() {
+            return Err(CoreError::Validation("请选择要删除的消息".to_string()));
+        }
+        if cleaned.len() > 200 {
+            return Err(CoreError::Validation("单次最多删除 200 条消息".to_string()));
+        }
+        let deleted = self
+            .store
+            .delete_messages_for_me(conversation_id, &cleaned)?;
+        if deleted > 0 {
+            self.emit_local_event(
+                "message.deleted_for_me",
+                json!({
+                    "conversation_id": conversation_id,
+                    "message_ids": cleaned,
+                    "deleted": deleted,
+                }),
+            );
+        }
+        Ok(deleted)
+    }
+
+    /// 为一条未撤回消息创建本地收藏快照；同一消息重复收藏幂等返回已有快照。
+    pub fn add_favorite(&self, message_id: &str) -> CoreResult<LocalFavorite> {
+        let now_ms = Utc::now().timestamp_millis();
+        let favorite = self
+            .store
+            .add_favorite(message_id, &Uuid::now_v7().to_string(), now_ms)?;
+        self.emit_local_event("favorite.added", serde_json::to_value(&favorite)?);
+        Ok(favorite)
+    }
+
+    /// 按收藏时间倒序列出本地收藏快照（最多 200 条）。
+    pub fn list_favorites(&self) -> CoreResult<Vec<LocalFavorite>> {
+        self.store.list_favorites(200)
+    }
+
+    /// 移除一条本地收藏记录；原消息与收藏快照互不影响。
+    pub fn remove_favorite(&self, favorite_id: &str) -> CoreResult<bool> {
+        let removed = self.store.remove_favorite(favorite_id)?;
+        if removed {
+            self.emit_local_event("favorite.removed", json!({ "favorite_id": favorite_id }));
+        }
+        Ok(removed)
+    }
+
+    /// 将选中消息合并为一张「聊天记录」卡片转发到一个或多个会话。
+    ///
+    /// 仅保留发送者、时间、类型与文本摘要快照（不复制附件媒体字节）；已撤回消息会被跳过。
+    /// 每个目标会话写入一条 `msg_type = "forward_bundle"` 的本地已发送消息。
+    pub fn forward_messages(
+        &self,
+        source_conversation_id: &str,
+        message_ids: &[String],
+        target_conversation_ids: &[String],
+    ) -> CoreResult<Vec<LocalMessage>> {
+        let mut seen_targets = std::collections::HashSet::new();
+        let targets: Vec<String> = target_conversation_ids
+            .iter()
+            .map(|id| id.trim().to_string())
+            .filter(|id| !id.is_empty() && seen_targets.insert(id.clone()))
+            .collect();
+        if targets.is_empty() {
+            return Err(CoreError::Validation(
+                "请选择至少一个转发目标会话".to_string(),
+            ));
+        }
+        if targets.len() > 20 {
+            return Err(CoreError::Validation(
+                "单次最多同时转发到 20 个会话".to_string(),
+            ));
+        }
+        let conversations = self.store.list_conversations()?;
+        let source = conversations
+            .iter()
+            .find(|conv| conv.id == source_conversation_id)
+            .ok_or_else(|| CoreError::NotFound("原会话不存在或已被删除".to_string()))?;
+        for target in &targets {
+            if !conversations.iter().any(|conv| &conv.id == target) {
+                return Err(CoreError::NotFound(
+                    "转发目标会话不存在或已被删除".to_string(),
+                ));
+            }
+        }
+
+        let selected: std::collections::HashSet<&str> =
+            message_ids.iter().map(String::as_str).collect();
+        if selected.is_empty() {
+            return Err(CoreError::Validation("请选择要转发的消息".to_string()));
+        }
+        if selected.len() > 100 {
+            return Err(CoreError::Validation(
+                "单次最多合并转发 100 条消息".to_string(),
+            ));
+        }
+        // WHY: 直接按会话时间轴顺序构造记录，确保合并转发卡片内的子消息顺序与原文一致。
+        let source_messages = self.store.list_messages(source_conversation_id, 500)?;
+        let mut records = Vec::new();
+        for message in &source_messages {
+            if !selected.contains(message.id.as_str()) || message.recalled_at_ms.is_some() {
+                continue;
+            }
+            let mut content = if message.msg_type == "forward_bundle" {
+                message
+                    .content_plain
+                    .as_deref()
+                    .and_then(|raw| serde_json::from_str::<ForwardBundle>(raw).ok())
+                    .map(|bundle| {
+                        format!("[聊天记录] {}（{} 条）", bundle.title, bundle.records.len())
+                    })
+                    .unwrap_or_else(|| "[聊天记录]".to_string())
+            } else {
+                message
+                    .content_plain
+                    .clone()
+                    .filter(|text| !text.trim().is_empty())
+                    .unwrap_or_else(|| "[消息]".to_string())
+            };
+            // WHY: 限制单条快照长度，避免把超长 Markdown 全文复制 N 份写入每条转发消息。
+            if content.chars().count() > 2_000 {
+                content = content.chars().take(2_000).collect::<String>() + "…";
+            }
+            records.push(ForwardRecord {
+                sender_name: if message.sender_name.trim().is_empty() {
+                    message.sender_id.clone()
+                } else {
+                    message.sender_name.clone()
+                },
+                msg_type: message.msg_type.clone(),
+                content,
+                created_at_ms: message.created_at_ms,
+            });
+        }
+        if records.is_empty() {
+            return Err(CoreError::Validation(
+                "所选消息已撤回或不在当前会话中，无法转发".to_string(),
+            ));
+        }
+        let bundle = ForwardBundle {
+            title: format!("{}的聊天记录", source.title),
+            records,
+        };
+        let bundle_json = serde_json::to_string(&bundle)?;
+        if bundle_json.len() > 262_144 {
+            return Err(CoreError::Validation(
+                "合并转发内容过大，请减少选中的消息数量".to_string(),
+            ));
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let (sender_id, sender_name) = {
+            let guard = self
+                .session
+                .read()
+                .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+            (
+                guard
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-self".to_string()),
+                guard
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "本机用户".to_string()),
+            )
+        };
+        let preview = format!(
+            "[聊天记录] {}",
+            source.title.chars().take(40).collect::<String>()
+        );
+        let mut created = Vec::new();
+        for (index, target_id) in targets.iter().enumerate() {
+            let target = conversations
+                .iter()
+                .find(|conv| &conv.id == target_id)
+                .ok_or_else(|| CoreError::NotFound("转发目标会话不存在".to_string()))?;
+            let next_seq = self
+                .store
+                .list_messages(target_id, 500)?
+                .iter()
+                .filter_map(|message| message.seq)
+                .max()
+                .unwrap_or(0)
+                .max(target.last_seq)
+                + 1;
+            let created_at_ms = now_ms + index as i64;
+            let message = LocalMessage {
+                id: Uuid::now_v7().to_string(),
+                conversation_id: target_id.clone(),
+                seq: Some(next_seq),
+                client_msg_id: Uuid::now_v7().to_string(),
+                sender_id: sender_id.clone(),
+                sender_name: sender_name.clone(),
+                msg_type: "forward_bundle".to_string(),
+                delivery_origin: "server".to_string(),
+                hlc_ts: format!("{created_at_ms}:0"),
+                local_status: LocalSendStatus::Sent.as_str().to_string(),
+                content_plain: Some(bundle_json.clone()),
+                mentions_json: None,
+                reactions_json: None,
+                recalled_at_ms: None,
+                created_at_ms,
+                attachment_json: None,
+                reply_to_msg_id: None,
+            };
+            self.store
+                .upsert_messages_batch(std::slice::from_ref(&message))?;
+            if let Some(mut conv) = self
+                .store
+                .list_conversations()?
+                .into_iter()
+                .find(|conv| &conv.id == target_id)
+            {
+                conv.last_seq = conv.last_seq.max(next_seq);
+                conv.last_message_preview = Some(preview.clone());
+                conv.last_message_at_ms = Some(created_at_ms);
+                self.store.upsert_conversation(&conv)?;
+            }
+            self.emit_local_event("message.new", serde_json::to_value(&message)?);
+            created.push(message);
+        }
+        Ok(created)
     }
 
     /// 增量追平云端 `GET /v1/sync/delta?cursor={local_sync_cursor}` 并落本地 SQLite。

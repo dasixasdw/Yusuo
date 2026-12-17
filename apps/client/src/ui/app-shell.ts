@@ -9,7 +9,9 @@ import type {
   ClientPreferences,
   ConversationDraft,
   CoreBridge,
+  ForwardBundle,
   LocalConversation,
+  LocalFavorite,
   LocalMessage,
   LocalSticker,
   MessageReaction,
@@ -21,7 +23,7 @@ import type {
 import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
 import { EMOJI_CATEGORIES, quickReactionEmojis } from "../utils/emojis";
 
-type ActiveTab = "chat" | "drive" | "ai" | "admin" | "me" | "settings";
+type ActiveTab = "chat" | "drive" | "ai" | "admin" | "me" | "settings" | "favorites";
 type ThemeChoice = "system" | "light" | "dark";
 type SettingsSection =
   | "account"
@@ -106,6 +108,16 @@ function formatBytes(bytes: number): string {
 function formatClock(tsMs: number): string {
   const d = new Date(tsMs);
   return d.toLocaleTimeString("zh-CN", { hour: "2-digit", minute: "2-digit" });
+}
+
+function formatDateTime(tsMs: number): string {
+  const d = new Date(tsMs);
+  return d.toLocaleString("zh-CN", {
+    month: "2-digit",
+    day: "2-digit",
+    hour: "2-digit",
+    minute: "2-digit",
+  });
 }
 
 function readStoredTheme(): ThemeChoice {
@@ -193,6 +205,28 @@ function parseReactionList(raw: string | null | undefined): MessageReaction[] {
 
 function isSelfMessage(message: LocalMessage): boolean {
   return message.sender_id === "self" || message.sender_id === "local-self";
+}
+
+/** 解析合并转发卡片/收藏快照中的 ForwardBundle JSON，结构非法时返回 null（界面降级为纯文本）。 */
+function parseForwardBundle(raw: string | null | undefined): ForwardBundle | null {
+  if (!raw) return null;
+  try {
+    const parsed = JSON.parse(raw) as unknown;
+    if (typeof parsed !== "object" || parsed === null) return null;
+    const record = parsed as Record<string, unknown>;
+    if (typeof record.title !== "string" || !Array.isArray(record.records)) return null;
+    const records = record.records
+      .filter((item): item is Record<string, unknown> => typeof item === "object" && item !== null)
+      .map((item) => ({
+        sender_name: typeof item.sender_name === "string" ? item.sender_name : "成员",
+        msg_type: typeof item.msg_type === "string" ? item.msg_type : "text",
+        content: typeof item.content === "string" ? item.content : "",
+        created_at_ms: Number(item.created_at_ms) || 0,
+      }));
+    return { title: record.title, records };
+  } catch {
+    return null;
+  }
 }
 
 function summarizeMessageForQuote(message: LocalMessage | undefined): string {
@@ -284,6 +318,13 @@ export class YusuoAppShell {
   private dragDepth = 0;
   private toastTimer: number | null = null;
   private toastText = "";
+  private selectionMode = false;
+  private selectedMessageIds = new Set<string>();
+  private favorites: LocalFavorite[] = [];
+  private forwardSourceIds: string[] | null = null;
+  private forwardTargetIds = new Set<string>();
+  private pendingDeleteIds: string[] | null = null;
+  private openBundle: ForwardBundle | null = null;
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -415,13 +456,14 @@ export class YusuoAppShell {
   }
 
   private async refreshAll(markInitialActiveRead = false): Promise<void> {
-    const [status, convs, draftsList, profile, preferences, stickers] = await Promise.all([
+    const [status, convs, draftsList, profile, preferences, stickers, favorites] = await Promise.all([
       this.bridge.getSystemStatus(),
       this.bridge.listConversations(),
       this.bridge.listDrafts(),
       this.bridge.getUserProfile(),
       this.bridge.getClientPreferences(),
       this.bridge.listStickers(),
+      this.bridge.listFavorites(),
     ]);
     this.status = status;
     this.profile = profile;
@@ -433,6 +475,7 @@ export class YusuoAppShell {
     this.conversations = convs;
     this.drafts = new Map(draftsList.map((d) => [d.conversation_id, d]));
     this.stickers = stickers;
+    this.favorites = favorites;
 
     if (this.activeConvId && !convs.some((c) => c.id === this.activeConvId)) {
       this.activeConvId = convs[0]?.id ?? null;
@@ -465,6 +508,18 @@ export class YusuoAppShell {
     ) {
       this.replyTargetId = null;
     }
+    if (this.selectionMode) {
+      // 已撤回或被删除的消息自动从多选集合中剔除，避免对不可操作的消息执行批量动作。
+      const selectable = new Set(
+        this.messages.filter((m) => m.recalled_at_ms === null).map((m) => m.id),
+      );
+      this.selectedMessageIds = new Set(
+        [...this.selectedMessageIds].filter((id) => selectable.has(id)),
+      );
+      if (this.selectedMessageIds.size === 0 && this.messages.length === 0) {
+        this.selectionMode = false;
+      }
+    }
     this.render();
   }
 
@@ -476,6 +531,12 @@ export class YusuoAppShell {
     this.showStickerPanel = false;
     this.messageActionId = null;
     this.replyTargetId = null;
+    this.selectionMode = false;
+    this.selectedMessageIds.clear();
+    this.forwardSourceIds = null;
+    this.forwardTargetIds.clear();
+    this.pendingDeleteIds = null;
+    this.openBundle = null;
     // 已读即立刻消除未读气泡与 @我 提醒
     if (this.preferences.auto_mark_read_on_open) {
       await this.bridge.markConversationRead(convId);
@@ -821,6 +882,242 @@ export class YusuoAppShell {
     }
   }
 
+  // -------------------- 多选消息管理：合并转发、收藏快照与单方批量删除 --------------------
+
+  private renderPreservingStreamScroll(): void {
+    // WHY: 多选点击会触发整页重渲染；先记住消息流滚动位置再恢复，避免长会话中勾选时跳回顶部。
+    const stream = this.root.querySelector<HTMLElement>("#message-stream");
+    const scrollTop = stream ? stream.scrollTop : null;
+    this.render();
+    if (scrollTop !== null) {
+      const refreshed = this.root.querySelector<HTMLElement>("#message-stream");
+      if (refreshed) refreshed.scrollTop = scrollTop;
+    }
+  }
+
+  private enterSelectionMode(initialMessageId?: string): void {
+    this.selectionMode = true;
+    this.selectedMessageIds = new Set();
+    if (initialMessageId) {
+      const message = this.messages.find((m) => m.id === initialMessageId);
+      if (message && message.recalled_at_ms === null) {
+        this.selectedMessageIds.add(initialMessageId);
+      }
+    }
+    this.messageActionId = null;
+    this.emojiPickerExpanded = false;
+    this.replyTargetId = null;
+    this.showStickerPanel = false;
+    this.showAttachMenu = false;
+    this.showMentionStrip = false;
+    this.renderPreservingStreamScroll();
+  }
+
+  private exitSelectionMode(): void {
+    this.selectionMode = false;
+    this.selectedMessageIds.clear();
+    this.forwardSourceIds = null;
+    this.forwardTargetIds.clear();
+    this.pendingDeleteIds = null;
+    this.renderPreservingStreamScroll();
+  }
+
+  private toggleMessageSelection(messageId: string): void {
+    const message = this.messages.find((item) => item.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    if (this.selectedMessageIds.has(messageId)) {
+      this.selectedMessageIds.delete(messageId);
+    } else {
+      this.selectedMessageIds.add(messageId);
+    }
+    this.renderPreservingStreamScroll();
+  }
+
+  private toggleSelectAllMessages(): void {
+    const selectable = this.messages
+      .filter((m) => m.recalled_at_ms === null)
+      .map((m) => m.id);
+    const allSelected =
+      selectable.length > 0 && selectable.every((id) => this.selectedMessageIds.has(id));
+    this.selectedMessageIds = new Set(allSelected ? [] : selectable);
+    this.renderPreservingStreamScroll();
+  }
+
+  private async favoriteSingleMessage(messageId: string): Promise<void> {
+    const message = this.messages.find((m) => m.id === messageId);
+    if (!message || message.recalled_at_ms !== null) return;
+    const existing = this.favorites.find((fav) => fav.source_message_id === messageId);
+    this.messageActionId = null;
+    try {
+      if (existing) {
+        await this.bridge.removeFavorite(existing.id);
+        await this.refreshAll();
+        this.showToast("已取消收藏");
+      } else {
+        await this.bridge.addFavorite(messageId);
+        await this.refreshAll();
+        this.showToast("已收藏，可在「我 → 我的收藏」查看");
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`收藏操作失败：${reason}`);
+    }
+  }
+
+  private async favoriteSelectedMessages(): Promise<void> {
+    const ids = [...this.selectedMessageIds].filter((id) => {
+      const message = this.messages.find((item) => item.id === id);
+      return message && message.recalled_at_ms === null;
+    });
+    if (ids.length === 0) {
+      this.showToast("请先选择要收藏的消息");
+      return;
+    }
+    let added = 0;
+    try {
+      for (const id of ids) {
+        const already = this.favorites.some((fav) => fav.source_message_id === id);
+        await this.bridge.addFavorite(id);
+        if (!already) added += 1;
+      }
+      this.selectionMode = false;
+      this.selectedMessageIds.clear();
+      await this.refreshAll();
+      this.showToast(
+        added > 0
+          ? `已收藏 ${added} 条消息${ids.length - added > 0 ? `（${ids.length - added} 条此前已收藏）` : ""}`
+          : "所选消息此前均已收藏",
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`收藏失败：${reason}`);
+    }
+  }
+
+  private openForwardDialog(): void {
+    if (!this.activeConvId) return;
+    const ids = [...this.selectedMessageIds].filter((id) => {
+      const message = this.messages.find((item) => item.id === id);
+      return message && message.recalled_at_ms === null;
+    });
+    if (ids.length === 0) {
+      this.showToast("请先选择要转发的消息");
+      return;
+    }
+    this.forwardSourceIds = ids;
+    this.forwardTargetIds = new Set();
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#forward-dialog");
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  private async confirmForward(): Promise<void> {
+    const ids = this.forwardSourceIds;
+    if (!ids || !this.activeConvId || this.forwardTargetIds.size === 0) return;
+    try {
+      const targets = [...this.forwardTargetIds];
+      const created = await this.bridge.forwardMessages(this.activeConvId, ids, targets);
+      this.forwardSourceIds = null;
+      this.forwardTargetIds.clear();
+      this.selectionMode = false;
+      this.selectedMessageIds.clear();
+      await this.refreshAll();
+      this.showToast(
+        `已合并转发 ${ids.length} 条消息至 ${created.length} 个会话，原会话内容不受影响`,
+      );
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`合并转发失败：${reason}`);
+    }
+  }
+
+  private requestDeleteMessages(messageIds: string[]): void {
+    const valid = messageIds.filter((id) => this.messages.some((m) => m.id === id));
+    if (valid.length === 0) return;
+    this.messageActionId = null;
+    this.emojiPickerExpanded = false;
+    this.pendingDeleteIds = valid;
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#delete-messages-dialog");
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  private async confirmDeleteMessages(): Promise<void> {
+    const ids = this.pendingDeleteIds;
+    if (!ids || !this.activeConvId) return;
+    try {
+      const deleted = await this.bridge.deleteMessages(this.activeConvId, ids);
+      this.pendingDeleteIds = null;
+      this.selectionMode = false;
+      this.selectedMessageIds.clear();
+      this.messageActionId = null;
+      await this.refreshAll();
+      this.showToast(`已删除 ${deleted} 条消息（仅本机，FTS5 索引同步抹除）`);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`删除失败：${reason}`);
+    }
+  }
+
+  private openBundleForMessage(messageId: string): void {
+    const message = this.messages.find((item) => item.id === messageId);
+    const bundle = message ? parseForwardBundle(message.content_plain) : null;
+    if (!bundle) {
+      this.showToast("无法解析这条合并转发消息");
+      return;
+    }
+    this.openBundle = bundle;
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#forward-bundle-dialog");
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  private openBundleForFavorite(favoriteId: string): void {
+    const favorite = this.favorites.find((item) => item.id === favoriteId);
+    const bundle = favorite ? parseForwardBundle(favorite.content_snapshot) : null;
+    if (!bundle) {
+      this.showToast("无法解析这条收藏的聊天记录");
+      return;
+    }
+    this.openBundle = bundle;
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#forward-bundle-dialog");
+    if (dialog && !dialog.open) dialog.showModal();
+  }
+
+  private async removeFavoriteById(favoriteId: string): Promise<void> {
+    try {
+      await this.bridge.removeFavorite(favoriteId);
+      await this.refreshAll();
+      this.showToast("已取消收藏");
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`取消收藏失败：${reason}`);
+    }
+  }
+
+  private async openFavoriteSource(favoriteId: string): Promise<void> {
+    const favorite = this.favorites.find((item) => item.id === favoriteId);
+    if (!favorite) return;
+    if (!this.conversations.some((conv) => conv.id === favorite.source_conversation_id)) {
+      this.showToast("原会话已不存在，收藏快照仍会保留");
+      return;
+    }
+    this.activeTab = "chat";
+    this.mobileInThread = true;
+    await this.selectConversation(favorite.source_conversation_id);
+    const row = this.root.querySelector<HTMLElement>(
+      `.msg-row[data-message-id="${CSS.escape(favorite.source_message_id)}"]`,
+    );
+    if (!row) {
+      this.showToast("原消息已不在本地（收藏快照仍保留）");
+      return;
+    }
+    row.scrollIntoView({ behavior: "smooth", block: "center" });
+    row.classList.add("is-quote-highlight");
+    window.setTimeout(() => row.classList.remove("is-quote-highlight"), 1800);
+  }
+
   private buildMentionsJson(text: string, conversationType: string): string | null {
     const matched = MENTION_CANDIDATES.filter(
       (candidate) =>
@@ -1062,6 +1359,25 @@ export class YusuoAppShell {
     `;
   }
 
+  private renderForwardCard(bundle: ForwardBundle, messageId: string): string {
+    const previewLines = bundle.records
+      .slice(0, 3)
+      .map(
+        (record) =>
+          `<span class="forward-card-line" role="listitem"><span class="forward-card-sender">${escapeHtml(record.sender_name)}：</span>${escapeHtml(
+            Array.from(record.content.replace(/\s+/g, " ").trim()).slice(0, 56).join(""),
+          )}</span>`,
+      )
+      .join("");
+    return `
+      <button type="button" class="forward-card" data-open-bundle="${escapeHtml(messageId)}" aria-label="查看${escapeHtml(bundle.title)}">
+        <span class="forward-card-title">💬 ${escapeHtml(bundle.title)}</span>
+        ${previewLines ? `<span class="forward-card-lines" role="list">${previewLines}</span>` : ""}
+        <span class="forward-card-foot">共 ${bundle.records.length} 条 · 点击查看全部聊天记录</span>
+      </button>
+    `;
+  }
+
   private renderChatMain(): string {
     const conv = this.conversations.find((c) => c.id === this.activeConvId);
     if (!conv) {
@@ -1071,11 +1387,16 @@ export class YusuoAppShell {
     const mentionLabels = MENTION_CANDIDATES.filter(
       (candidate) => !candidate.groupOnly || conv.type === "group",
     ).map((candidate) => candidate.label);
+    const selectableMessages = this.messages.filter((m) => m.recalled_at_ms === null);
+    const allSelectableSelected =
+      selectableMessages.length > 0 &&
+      selectableMessages.every((m) => this.selectedMessageIds.has(m.id));
     const msgHtml = this.messages
       .map((m, idx) => {
         const isSelf = isSelfMessage(m);
         const isLatest = idx === this.messages.length - 1;
         const recalled = m.recalled_at_ms !== null;
+        const selected = this.selectedMessageIds.has(m.id);
         const reactionsHtml = recalled
           ? ""
           : parseReactionList(m.reactions_json)
@@ -1188,28 +1509,40 @@ export class YusuoAppShell {
               </div>
             `;
           }
+        } else if (m.msg_type === "forward_bundle") {
+          const bundle = parseForwardBundle(m.content_plain);
+          bubbleInnerHtml = bundle
+            ? this.renderForwardCard(bundle, m.id)
+            : renderSafeMarkdown(m.content_plain ?? "", mentionLabels);
         } else {
           bubbleInnerHtml = renderSafeMarkdown(m.content_plain ?? "", mentionLabels);
         }
 
+        const selectionToggle =
+          this.selectionMode && !recalled
+            ? `<button type="button" class="msg-select-toggle" data-select-message="${escapeHtml(m.id)}" role="checkbox" aria-checked="${selected}" aria-label="${selected ? "取消选择" : "选择"}这条消息">${selected ? "✓" : ""}</button>`
+            : "";
         return `
-          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""} ${attMeta?.kind === "sticker" ? "is-sticker" : ""}" data-message-id="${escapeHtml(m.id)}" ${isLatest ? 'tabindex="-1"' : ""}>
-            <div class="msg-head">
-              <span>${escapeHtml(m.sender_name || m.sender_id)}</span>
-              <span>${formatClock(m.created_at_ms)}</span>
-              <span>${originLabel}</span>
-            </div>
-            <div class="msg-bubble">
-              ${quoteHtml}
-              ${bubbleInnerHtml}
-            </div>
-            <div class="msg-foot">
-              ${reactionsHtml}
-              ${
-                !recalled && isSelf
-                  ? `<button type="button" class="msg-action-link" data-recall-id="${escapeHtml(m.id)}">撤回</button>`
-                  : ""
-              }
+          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""} ${attMeta?.kind === "sticker" ? "is-sticker" : ""} ${this.selectionMode ? "is-selection-mode" : ""} ${selected ? "is-selected" : ""}" data-message-id="${escapeHtml(m.id)}" ${isLatest ? 'tabindex="-1"' : ""}>
+            ${selectionToggle}
+            <div class="msg-row-main">
+              <div class="msg-head">
+                <span>${escapeHtml(m.sender_name || m.sender_id)}</span>
+                <span>${formatClock(m.created_at_ms)}</span>
+                <span>${originLabel}</span>
+              </div>
+              <div class="msg-bubble">
+                ${quoteHtml}
+                ${bubbleInnerHtml}
+              </div>
+              <div class="msg-foot">
+                ${reactionsHtml}
+                ${
+                  !recalled && isSelf
+                    ? `<button type="button" class="msg-action-link" data-recall-id="${escapeHtml(m.id)}">撤回</button>`
+                    : ""
+                }
+              </div>
             </div>
           </article>
         `;
@@ -1256,6 +1589,24 @@ export class YusuoAppShell {
       `
       : "";
 
+    const selectionToolbarHtml = this.selectionMode
+      ? `
+        <div class="selection-toolbar" role="toolbar" aria-label="多选消息操作">
+          <div class="selection-toolbar-info">
+            <strong>已选择 ${this.selectedMessageIds.size} 条</strong>
+            <button type="button" class="link-btn" id="btn-select-all-messages">${allSelectableSelected ? "取消全选" : "全选"}</button>
+            <span class="selection-tip">点击消息或圆形复选框进行勾选</span>
+          </div>
+          <div class="selection-toolbar-actions">
+            <button type="button" class="btn-secondary" id="btn-selection-forward" ${this.selectedMessageIds.size === 0 ? "disabled" : ""}>合并转发</button>
+            <button type="button" class="btn-secondary" id="btn-selection-favorite" ${this.selectedMessageIds.size === 0 ? "disabled" : ""}>收藏</button>
+            <button type="button" class="btn-danger" id="btn-selection-delete" ${this.selectedMessageIds.size === 0 ? "disabled" : ""}>删除</button>
+            <button type="button" class="btn-secondary" id="btn-selection-cancel">取消多选</button>
+          </div>
+        </div>
+      `
+      : "";
+
     return `
       <section class="main-pane" id="chat-drop-zone" aria-label="对话详情">
         <div class="drop-overlay" aria-hidden="true">
@@ -1284,6 +1635,8 @@ export class YusuoAppShell {
           </div>
         </header>
 
+        ${selectionToolbarHtml}
+
         <div class="message-stream" id="message-stream" role="log" aria-live="polite">
           ${msgHtml}
         </div>
@@ -1297,7 +1650,8 @@ export class YusuoAppShell {
             <button type="button" class="btn-attach-plus" id="btn-attach-plus" aria-label="添加图片、视频或文件" aria-expanded="${this.showAttachMenu}" title="发送图片、视频或文件">＋</button>
             <button type="button" class="btn-secondary" id="btn-toggle-mention" aria-pressed="${this.showMentionStrip}" title="展开横版 @提及栏">@ 提及</button>
             <button type="button" class="btn-secondary" id="btn-toggle-sticker" aria-pressed="${this.showStickerPanel}" title="展开自定义表情包" aria-controls="sticker-panel">😀 表情包${this.stickers.length > 0 ? ` <span class="sticker-count">${this.stickers.length}</span>` : ""}</button>
-            <span class="composer-toolbar-hint">右键图片可添加表情包 · 右键消息可引用、评价</span>
+            <button type="button" class="btn-secondary" id="btn-enter-selection" aria-pressed="${this.selectionMode}" title="多选消息：合并转发、收藏或单方删除">☑ 多选</button>
+            <span class="composer-toolbar-hint">右键消息可引用、评价、收藏、多选 · 右键图片可添加表情包</span>
             ${attachMenuHtml}
             <input type="file" id="input-pick-media" accept="image/*,video/*" multiple hidden />
             <input type="file" id="input-pick-file" multiple hidden />
@@ -1468,6 +1822,11 @@ export class YusuoAppShell {
                 <span class="me-menu-main"><span class="me-menu-title">消息管理</span><span class="me-menu-desc">置顶、免打扰、清空聊天记录与删除会话</span></span>
                 <span class="me-menu-meta">${unreadConversations > 0 ? `${unreadConversations} 个未读会话` : "暂无未读"}</span>
               </button>
+              <button type="button" class="me-menu-item" data-open-favorites>
+                <span class="me-menu-icon" aria-hidden="true">⭐</span>
+                <span class="me-menu-main"><span class="me-menu-title">我的收藏</span><span class="me-menu-desc">跨会话保存的消息与合并聊天记录快照</span></span>
+                <span class="me-menu-meta">${this.favorites.length} 条</span>
+              </button>
               <button type="button" class="me-menu-item" data-open-settings="notifications">
                 <span class="me-menu-icon" aria-hidden="true">🔔</span>
                 <span class="me-menu-main"><span class="me-menu-title">消息通知</span><span class="me-menu-desc">未读角标与消息内容预览</span></span>
@@ -1500,6 +1859,75 @@ export class YusuoAppShell {
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
           </div>
+        </div>
+      </section>
+    `;
+  }
+
+  private renderFavoriteBody(favorite: LocalFavorite): string {
+    if (favorite.msg_type === "forward_bundle") {
+      const bundle = parseForwardBundle(favorite.content_snapshot);
+      if (bundle) {
+        return `
+          <button type="button" class="forward-card" data-open-favorite-bundle="${escapeHtml(favorite.id)}" aria-label="查看收藏的${escapeHtml(bundle.title)}">
+            <span class="forward-card-title">💬 ${escapeHtml(bundle.title)}</span>
+            <span class="forward-card-foot">共 ${bundle.records.length} 条 · 点击查看聊天记录</span>
+          </button>
+        `;
+      }
+    }
+    return `<div class="favorite-body">${renderSafeMarkdown(favorite.content_snapshot ?? "[消息]", [])}</div>`;
+  }
+
+  private renderFavoritesView(): string {
+    const cards = this.favorites
+      .map((favorite) => {
+        const sourceConversation = this.conversations.find(
+          (conv) => conv.id === favorite.source_conversation_id,
+        );
+        return `
+          <article class="favorite-card" data-favorite-id="${escapeHtml(favorite.id)}">
+            <header class="favorite-card-head">
+              <div class="favorite-card-meta">
+                <strong>${escapeHtml(favorite.source_sender_name || "成员")}</strong>
+                <span>来自「${escapeHtml(sourceConversation?.title ?? "已删除的会话")}」</span>
+              </div>
+              <time class="favorite-card-time">${formatDateTime(favorite.source_created_at_ms)}</time>
+            </header>
+            ${this.renderFavoriteBody(favorite)}
+            <footer class="favorite-card-foot">
+              <span class="settings-hint">收藏于 ${formatDateTime(favorite.created_at_ms)} · 本机快照</span>
+              <span class="favorite-card-actions">
+                <button type="button" class="link-btn" data-jump-favorite="${escapeHtml(favorite.id)}">查看原消息</button>
+                <button type="button" class="link-btn favorite-remove-btn" data-remove-favorite="${escapeHtml(favorite.id)}">取消收藏</button>
+              </span>
+            </footer>
+          </article>
+        `;
+      })
+      .join("");
+    return `
+      <section class="main-pane" aria-label="我的收藏">
+        <header class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="btn-secondary" id="btn-favorites-back">← 我</button>
+            <div>
+              <h1 class="pane-title">我的收藏</h1>
+              <div class="pane-subtitle">跨会话保存的消息快照 · 共 ${this.favorites.length} 条 · 仅存储在本机</div>
+            </div>
+          </div>
+        </header>
+        <div class="page-scroll favorites-scroll">
+          ${
+            this.favorites.length > 0
+              ? `<div class="favorites-grid">${cards}</div>`
+              : `<div class="favorites-empty">
+                   <span class="favorites-empty-icon" aria-hidden="true">⭐</span>
+                   <strong>还没有收藏的消息</strong>
+                   <p>在聊天中右键任意消息选择「收藏」，或点击输入栏的「☑ 多选」批量收藏与合并转发。</p>
+                   <button type="button" class="btn-primary" id="btn-favorites-go-chat">回到消息</button>
+                 </div>`
+          }
         </div>
       </section>
     `;
@@ -1785,6 +2213,88 @@ export class YusuoAppShell {
     `;
   }
 
+  private renderForwardDialog(): string {
+    const ids = this.forwardSourceIds;
+    if (!ids || !this.activeConvId) return "";
+    const source = this.conversations.find((conv) => conv.id === this.activeConvId);
+    const targets = this.conversations.filter((conv) => conv.id !== this.activeConvId);
+    const targetRows = targets
+      .map((conv) => {
+        const checked = this.forwardTargetIds.has(conv.id);
+        return `
+          <label class="forward-target-row ${checked ? "is-checked" : ""}">
+            <input type="checkbox" class="forward-target-check" data-forward-target="${escapeHtml(conv.id)}" ${checked ? "checked" : ""} />
+            <span class="avatar avatar-sm" aria-hidden="true">${escapeHtml(Array.from(conv.title)[0] ?? "语")}</span>
+            <span class="forward-target-main">
+              <strong class="forward-target-title">${escapeHtml(conv.title)}</strong>
+              <span class="forward-target-sub">${escapeHtml(conversationTypeLabel(conv.type))} · seq ${conv.last_seq}</span>
+            </span>
+          </label>
+        `;
+      })
+      .join("");
+    return `
+      <dialog id="forward-dialog" aria-labelledby="forward-dialog-title">
+        <h1 id="forward-dialog-title" class="manage-dialog-title">合并转发</h1>
+        <p class="settings-hint">将「${escapeHtml(source?.title ?? "当前会话")}」中选中的 ${ids.length} 条消息打包为一张「聊天记录」卡片，发送到以下会话（可多选）：</p>
+        ${
+          targets.length > 0
+            ? `<div class="forward-target-list" role="group" aria-label="选择转发目标会话">${targetRows}</div>`
+            : `<p class="settings-empty">没有其他会话可作为转发目标。</p>`
+        }
+        <div class="dialog-actions">
+          <button type="button" class="btn-secondary" id="btn-forward-cancel">取消</button>
+          <button type="button" class="btn-primary" id="btn-forward-confirm" ${this.forwardTargetIds.size === 0 ? "disabled" : ""}>确认转发${this.forwardTargetIds.size > 0 ? `（${this.forwardTargetIds.size}）` : ""}</button>
+        </div>
+      </dialog>
+    `;
+  }
+
+  private renderDeleteMessagesDialog(): string {
+    const ids = this.pendingDeleteIds;
+    if (!ids) return "";
+    return `
+      <dialog id="delete-messages-dialog" aria-labelledby="delete-messages-title">
+        <h1 id="delete-messages-title" class="manage-dialog-title">删除 ${ids.length} 条消息？</h1>
+        <p class="settings-hint">删除仅影响此设备上的聊天记录，其他成员不受影响；本地 FTS5 索引与会话预览同步更新。已保存的收藏快照会保留。</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn-secondary" id="btn-delete-messages-cancel">取消</button>
+          <button type="button" class="btn-danger" id="btn-delete-messages-confirm">确认删除（仅本机）</button>
+        </div>
+      </dialog>
+    `;
+  }
+
+  private renderForwardBundleDialog(): string {
+    const bundle = this.openBundle;
+    if (!bundle) return "";
+    const records = bundle.records
+      .map(
+        (record) => `
+          <article class="bundle-record">
+            <header class="bundle-record-head">
+              <strong>${escapeHtml(record.sender_name)}</strong>
+              <time>${formatDateTime(record.created_at_ms)}</time>
+            </header>
+            <div class="bundle-record-body">${renderSafeMarkdown(record.content)}</div>
+          </article>
+        `,
+      )
+      .join("");
+    return `
+      <dialog id="forward-bundle-dialog" class="bundle-dialog" closedby="any" aria-labelledby="bundle-dialog-title">
+        <div class="bundle-dialog-head">
+          <h1 id="bundle-dialog-title">${escapeHtml(bundle.title)}</h1>
+          <span class="settings-hint">共 ${bundle.records.length} 条 · 合并转发快照</span>
+        </div>
+        <div class="bundle-record-list">${records}</div>
+        <form method="dialog" class="dialog-actions">
+          <button value="close" class="btn-secondary" autofocus>关闭</button>
+        </form>
+      </dialog>
+    `;
+  }
+
   private renderMessageActionDialog(): string {
     const message = this.messageActionId
       ? this.messages.find((item) => item.id === this.messageActionId)
@@ -1835,6 +2345,7 @@ export class YusuoAppShell {
     const recallInMenu = isSelfMessage(message)
       ? `<button type="button" class="manage-option manage-option-danger" data-menu-recall="${escapeHtml(message.id)}">↩ 撤回这条消息</button>`
       : "";
+    const isFavorited = this.favorites.some((fav) => fav.source_message_id === message.id);
     const body = `
       <div class="msg-action-head">
         <h1 id="message-action-title" class="manage-dialog-title">消息操作</h1>
@@ -1853,7 +2364,10 @@ export class YusuoAppShell {
         <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
         ${canAddSticker ? `<button type="button" class="manage-option" data-add-sticker="${escapeHtml(message.id)}">😀 添加为表情包</button>` : ""}
         <button type="button" class="manage-option" data-copy-message="${escapeHtml(message.id)}">⧉ 复制消息文字</button>
+        <button type="button" class="manage-option" data-favorite-message="${escapeHtml(message.id)}">${isFavorited ? "⭐ 已收藏（点击取消）" : "⭐ 收藏这条消息"}</button>
+        <button type="button" class="manage-option" data-multi-select-message="${escapeHtml(message.id)}">☑ 多选消息</button>
         ${recallInMenu}
+        <button type="button" class="manage-option manage-option-danger" data-delete-message="${escapeHtml(message.id)}">🗑 删除这条消息（仅本机）</button>
       </div>
       <div class="dialog-actions">
         <button type="button" class="btn-secondary" data-close-msg-action>取消</button>
@@ -1923,6 +2437,8 @@ export class YusuoAppShell {
         return this.renderMeView();
       case "settings":
         return this.renderSettingsView();
+      case "favorites":
+        return this.renderFavoritesView();
     }
   }
 
@@ -2015,6 +2531,9 @@ export class YusuoAppShell {
       ${this.managedConvId ? this.renderConversationManagerDialog() : ""}
       ${this.pendingConversationAction ? this.renderConversationConfirmDialog() : ""}
       ${this.messageActionId ? this.renderMessageActionDialog() : ""}
+      ${this.forwardSourceIds ? this.renderForwardDialog() : ""}
+      ${this.pendingDeleteIds ? this.renderDeleteMessagesDialog() : ""}
+      ${this.openBundle ? this.renderForwardBundleDialog() : ""}
 
       ${this.toastText ? `<div class="toast-banner" role="status">${escapeHtml(this.toastText)}</div>` : ""}
     `;
@@ -2165,7 +2684,17 @@ export class YusuoAppShell {
         }
         if ((event.target as HTMLElement).closest("a")) return;
         event.preventDefault();
+        if (this.selectionMode) {
+          this.toggleMessageSelection(messageId);
+          return;
+        }
         this.openMessageActions(messageId, "popover", event.clientX, event.clientY);
+      });
+      row.addEventListener("click", (event) => {
+        if (!this.selectionMode) return;
+        const target = event.target as HTMLElement | null;
+        if (target?.closest("button, a, input, video, audio")) return;
+        this.toggleMessageSelection(messageId);
       });
       row.addEventListener("pointerdown", (event) => {
         if (event.pointerType === "mouse") return;
@@ -2194,6 +2723,14 @@ export class YusuoAppShell {
       row.addEventListener("pointerup", cancelPress);
       row.addEventListener("pointercancel", cancelPress);
       row.addEventListener("pointerleave", cancelPress);
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-select-message]").forEach((btn) => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const messageId = btn.dataset.selectMessage;
+        if (messageId) this.toggleMessageSelection(messageId);
+      });
     });
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-toggle-reaction]").forEach((btn) => {
@@ -2274,6 +2811,24 @@ export class YusuoAppShell {
           if (messageId) void this.recallMessageFromMenu(messageId);
         });
       messageOverlay
+        .querySelector<HTMLButtonElement>("[data-favorite-message]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) void this.favoriteSingleMessage(messageId);
+        });
+      messageOverlay
+        .querySelector<HTMLButtonElement>("[data-multi-select-message]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) this.enterSelectionMode(messageId);
+        });
+      messageOverlay
+        .querySelector<HTMLButtonElement>("[data-delete-message]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) this.requestDeleteMessages([messageId]);
+        });
+      messageOverlay
         .querySelector<HTMLButtonElement>("[data-toggle-emoji-picker]")
         ?.addEventListener("click", () => {
           this.emojiPickerExpanded = !this.emojiPickerExpanded;
@@ -2299,6 +2854,16 @@ export class YusuoAppShell {
         this.activeTab = nextTab;
         this.managedConvId = null;
         this.pendingConversationAction = null;
+        this.messageActionId = null;
+        if (nextTab !== "chat") {
+          // 离开消息页时退出多选并收起只属于会话上下文的弹层状态。
+          this.selectionMode = false;
+          this.selectedMessageIds.clear();
+          this.forwardSourceIds = null;
+          this.forwardTargetIds.clear();
+          this.pendingDeleteIds = null;
+          this.openBundle = null;
+        }
         if (this.activeTab === "chat") {
           this.mobileInThread = false;
         }
@@ -2325,6 +2890,53 @@ export class YusuoAppShell {
     this.root.querySelector<HTMLButtonElement>("#btn-settings-back")?.addEventListener("click", () => {
       this.activeTab = "me";
       this.render();
+    });
+
+    // 「我 → 我的收藏」：跨会话消息快照列表与跳转原消息。
+    this.root.querySelectorAll<HTMLButtonElement>("[data-open-favorites]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.activeTab = "favorites";
+        this.messageActionId = null;
+        this.render();
+      });
+    });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-favorites-back")
+      ?.addEventListener("click", () => {
+        this.activeTab = "me";
+        this.render();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-favorites-go-chat")
+      ?.addEventListener("click", () => {
+        this.activeTab = "chat";
+        this.render();
+      });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-remove-favorite]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const favoriteId = btn.dataset.removeFavorite;
+        if (favoriteId) void this.removeFavoriteById(favoriteId);
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-jump-favorite]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const favoriteId = btn.dataset.jumpFavorite;
+        if (favoriteId) void this.openFavoriteSource(favoriteId);
+      });
+    });
+    this.root
+      .querySelectorAll<HTMLButtonElement>("[data-open-favorite-bundle]")
+      .forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const favoriteId = btn.dataset.openFavoriteBundle;
+          if (favoriteId) this.openBundleForFavorite(favoriteId);
+        });
+      });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-open-bundle]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const messageId = btn.dataset.openBundle;
+        if (messageId) this.openBundleForMessage(messageId);
+      });
     });
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-settings-section]").forEach((btn) => {
@@ -2411,6 +3023,120 @@ export class YusuoAppShell {
       confirmDialog.addEventListener("close", () => {
         if (this.pendingConversationAction) {
           this.pendingConversationAction = null;
+          this.render();
+        }
+      });
+    }
+
+    // 多选消息：工具栏、进入/退出与批量动作。
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-enter-selection")
+      ?.addEventListener("click", () => {
+        if (this.selectionMode) this.exitSelectionMode();
+        else this.enterSelectionMode();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-selection-cancel")
+      ?.addEventListener("click", () => {
+        this.exitSelectionMode();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-select-all-messages")
+      ?.addEventListener("click", () => {
+        this.toggleSelectAllMessages();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-selection-forward")
+      ?.addEventListener("click", () => {
+        this.openForwardDialog();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-selection-favorite")
+      ?.addEventListener("click", () => {
+        void this.favoriteSelectedMessages();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-selection-delete")
+      ?.addEventListener("click", () => {
+        this.requestDeleteMessages([...this.selectedMessageIds]);
+      });
+
+    // 合并转发目标会话选择弹窗。
+    const forwardDialog = this.root.querySelector<HTMLDialogElement>("#forward-dialog");
+    if (forwardDialog) {
+      installDialogOutsideFallback(forwardDialog);
+      if (!forwardDialog.open) forwardDialog.showModal();
+      forwardDialog
+        .querySelectorAll<HTMLInputElement>("[data-forward-target]")
+        .forEach((input) => {
+          input.addEventListener("change", () => {
+            const cid = input.dataset.forwardTarget;
+            if (!cid) return;
+            if (input.checked) this.forwardTargetIds.add(cid);
+            else this.forwardTargetIds.delete(cid);
+            // WHY: 勾选状态变化需要重渲染按钮计数；重渲染后手动重新打开弹窗并保留已选目标集合。
+            this.render();
+            const refreshed = this.root.querySelector<HTMLDialogElement>("#forward-dialog");
+            if (refreshed && !refreshed.open) refreshed.showModal();
+          });
+        });
+      forwardDialog
+        .querySelector<HTMLButtonElement>("#btn-forward-cancel")
+        ?.addEventListener("click", () => {
+          this.forwardSourceIds = null;
+          this.forwardTargetIds.clear();
+          this.render();
+        });
+      forwardDialog
+        .querySelector<HTMLButtonElement>("#btn-forward-confirm")
+        ?.addEventListener("click", () => {
+          void this.confirmForward();
+        });
+      forwardDialog.addEventListener("close", () => {
+        if (!forwardDialog.isConnected) return;
+        if (this.forwardSourceIds) {
+          this.forwardSourceIds = null;
+          this.forwardTargetIds.clear();
+          this.render();
+        }
+      });
+    }
+
+    // 单方批量删除确认弹窗。
+    const deleteMessagesDialog =
+      this.root.querySelector<HTMLDialogElement>("#delete-messages-dialog");
+    if (deleteMessagesDialog) {
+      installDialogOutsideFallback(deleteMessagesDialog);
+      if (!deleteMessagesDialog.open) deleteMessagesDialog.showModal();
+      deleteMessagesDialog
+        .querySelector<HTMLButtonElement>("#btn-delete-messages-cancel")
+        ?.addEventListener("click", () => {
+          this.pendingDeleteIds = null;
+          this.render();
+        });
+      deleteMessagesDialog
+        .querySelector<HTMLButtonElement>("#btn-delete-messages-confirm")
+        ?.addEventListener("click", () => {
+          void this.confirmDeleteMessages();
+        });
+      deleteMessagesDialog.addEventListener("close", () => {
+        if (!deleteMessagesDialog.isConnected) return;
+        if (this.pendingDeleteIds) {
+          this.pendingDeleteIds = null;
+          this.render();
+        }
+      });
+    }
+
+    // 合并转发「聊天记录」详情弹窗。
+    const bundleDialog = this.root.querySelector<HTMLDialogElement>("#forward-bundle-dialog");
+    if (bundleDialog) {
+      installDialogOutsideFallback(bundleDialog);
+      if (!bundleDialog.open) bundleDialog.showModal();
+      bundleDialog.addEventListener("close", () => {
+        if (!bundleDialog.isConnected) return;
+        if (this.openBundle) {
+          this.openBundle = null;
           this.render();
         }
       });

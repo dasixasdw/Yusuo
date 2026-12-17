@@ -14,14 +14,15 @@ pub mod sync;
 pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
-    ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, LruCacheStats, PlatformKind,
-    SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile,
-    DESKTOP_LRU_CAP_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
+    ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
+    LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
+    LruCacheStats, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult,
+    UserProfile, DESKTOP_LRU_CAP_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "desktop-api")]
     use std::sync::Arc;
     use std::time::Instant;
 
@@ -570,6 +571,174 @@ mod tests {
             serde_json::from_str(bad.attachment_json.as_deref().ok_or("missing bad meta")?)?;
         let bad_oid = bad_meta["object_id"].as_str().ok_or("missing bad oid")?;
         assert!(core.add_sticker_from_media(bad_oid, "伪造.gif").is_err());
+        Ok(())
+    }
+
+    fn seed_conversation(core: &YusuoCore, id: &str, title: &str, conv_type: &str) {
+        let result = core.store().upsert_conversation(&LocalConversation {
+            id: id.to_string(),
+            conv_type: conv_type.to_string(),
+            title: title.to_string(),
+            is_pinned: false,
+            muted_until_ms: None,
+            marked_unread: false,
+            unread_count: 0,
+            has_mention: false,
+            last_seq: 0,
+            last_read_seq: 0,
+            last_message_preview: None,
+            last_message_at_ms: None,
+            e2ee_enabled: false,
+        });
+        assert!(result.is_ok());
+    }
+
+    #[tokio::test]
+    async fn test_multi_select_favorite_forward_bundle_and_delete_for_me(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        seed_conversation(&core, "conv_src", "架构讨论群", "group");
+        seed_conversation(&core, "conv_t1", "文件传输助手", "self");
+        seed_conversation(&core, "conv_t2", "运维值守节点", "direct");
+
+        let m1 = core
+            .send_text_message("conv_src", "第一条 需要收藏的部署脚本", None)
+            .await?;
+        let m2 = core
+            .send_text_message("conv_src", "第二条 将被合并转发的内容", None)
+            .await?;
+        let m3 = core
+            .send_text_message("conv_src", "第三条 仅本机删除的消息", None)
+            .await?;
+        let image = core.send_attachment_message(
+            "conv_src",
+            "配图.png",
+            "image/png",
+            b"\x89PNG\r\n\x1a\nFAKE_FORWARD_IMAGE",
+        )?;
+
+        // 1) 收藏快照：重复收藏幂等，保留正文与附件元数据快照。
+        let favorite = core.add_favorite(&m1.id)?;
+        assert_eq!(
+            favorite.content_snapshot.as_deref(),
+            Some("第一条 需要收藏的部署脚本")
+        );
+        assert_eq!(favorite.source_conversation_id, "conv_src");
+        let duplicate = core.add_favorite(&m1.id)?;
+        assert_eq!(duplicate.id, favorite.id);
+        let image_favorite = core.add_favorite(&image.id)?;
+        assert!(image_favorite.attachment_json.is_some());
+        assert_eq!(core.list_favorites()?.len(), 2);
+
+        // 2) 合并转发：按时间轴顺序生成 forward_bundle，逐个目标会话落库并刷新摘要。
+        let targets = vec!["conv_t1".to_string(), "conv_t2".to_string()];
+        let forwarded = core.forward_messages(
+            "conv_src",
+            &[m2.id.clone(), m1.id.clone(), image.id.clone()],
+            &targets,
+        )?;
+        assert_eq!(forwarded.len(), 2);
+        let first = &forwarded[0];
+        assert_eq!(first.conversation_id, "conv_t1");
+        assert_eq!(first.msg_type, "forward_bundle");
+        let bundle: crate::ForwardBundle =
+            serde_json::from_str(first.content_plain.as_deref().ok_or("missing bundle")?)?;
+        assert_eq!(bundle.title, "架构讨论群的聊天记录");
+        assert_eq!(bundle.records.len(), 3);
+        assert_eq!(bundle.records[0].content, "第一条 需要收藏的部署脚本");
+        assert_eq!(bundle.records[1].content, "第二条 将被合并转发的内容");
+        assert_eq!(bundle.records[2].content, "[图片] 配图.png");
+        let target_messages = core.list_messages("conv_t2", 50)?;
+        assert_eq!(target_messages.len(), 1);
+        assert_eq!(target_messages[0].msg_type, "forward_bundle");
+        let target_conv = core
+            .list_conversations()?
+            .into_iter()
+            .find(|conv| conv.id == "conv_t2")
+            .ok_or("target conversation missing")?;
+        assert_eq!(
+            target_conv.last_message_preview.as_deref(),
+            Some("[聊天记录] 架构讨论群")
+        );
+        assert_eq!(target_conv.last_seq, 1);
+
+        // 3) 单方删除：同步抹除 FTS5 原文并重算会话预览，会话与收藏快照保留。
+        let deleted =
+            core.delete_messages_for_me("conv_src", vec![m1.id.clone(), m2.id.clone()])?;
+        assert_eq!(deleted, 2);
+        assert!(core
+            .search_messages(&SearchQuery {
+                q: "部署脚本".to_string(),
+                conversation_id: Some("conv_src".to_string()),
+                ..SearchQuery::default()
+            })?
+            .is_empty());
+        assert_eq!(
+            core.search_messages(&SearchQuery {
+                q: "仅本机删除".to_string(),
+                ..SearchQuery::default()
+            })?
+            .len(),
+            1
+        );
+        let remaining = core.list_messages("conv_src", 50)?;
+        assert!(remaining
+            .iter()
+            .all(|message| message.id != m1.id && message.id != m2.id));
+        let source_conv = core
+            .list_conversations()?
+            .into_iter()
+            .find(|conv| conv.id == "conv_src")
+            .ok_or("source conversation missing")?;
+        assert_eq!(source_conv.last_seq, 4);
+        assert!(source_conv
+            .last_message_preview
+            .as_deref()
+            .unwrap_or("")
+            .starts_with("[图片] 配图.png"));
+        let favorites = core.list_favorites()?;
+        assert_eq!(favorites.len(), 2);
+        assert!(favorites.iter().any(|fav| fav.source_message_id == m1.id
+            && fav.content_snapshot.as_deref() == Some("第一条 需要收藏的部署脚本")));
+        assert!(core.remove_favorite(&favorite.id)?);
+        assert!(!core.remove_favorite(&favorite.id)?);
+        assert_eq!(core.list_favorites()?.len(), 1);
+
+        // 4) 已撤回消息不能收藏也不能被合并转发。
+        assert!(core.recall_message(&m3.id).await?);
+        assert!(core.add_favorite(&m3.id).is_err());
+        assert!(core
+            .forward_messages("conv_src", std::slice::from_ref(&m3.id), &targets)
+            .is_err());
+        assert!(core
+            .forward_messages("conv_src", std::slice::from_ref(&m1.id), &[])
+            .is_err());
+        assert!(core
+            .forward_messages(
+                "conv_src",
+                std::slice::from_ref(&m1.id),
+                &["missing".to_string()]
+            )
+            .is_err());
+        assert!(core.delete_messages_for_me("conv_src", Vec::new()).is_err());
+
+        // 5) 删除目标会话全部消息后，预览与未读归零但 last_seq 不回退。
+        let target_ids: Vec<String> = target_messages.iter().map(|m| m.id.clone()).collect();
+        assert_eq!(core.delete_messages_for_me("conv_t2", target_ids)?, 1);
+        let emptied = core
+            .list_conversations()?
+            .into_iter()
+            .find(|conv| conv.id == "conv_t2")
+            .ok_or("emptied target missing")?;
+        assert!(emptied.last_message_preview.is_none());
+        assert!(emptied.last_message_at_ms.is_none());
+        assert_eq!(emptied.last_seq, 1);
+        assert_eq!(emptied.unread_count, 0);
         Ok(())
     }
 }

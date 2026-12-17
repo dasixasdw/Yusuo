@@ -1,4 +1,4 @@
-//! 模块职责: 管理本地 SQLite 镜像库（WAL 模式、FTS5 trigram 中英文全文检索、草稿、发送状态机与本地 API 审计表）。
+//! 模块职责: 管理本地 SQLite 镜像库（WAL 模式、FTS5 trigram 中英文全文检索、草稿、发送状态机、收藏快照与本地 API 审计表）。
 //! 关键依赖: rusqlite (bundled SQLite + FTS5)。
 //! 安全不变量:
 //!   1. 消息撤回时立即清空 content_plain，并由 SQLite AFTER UPDATE 触发器从 local_messages_fts 同步抹除原文。
@@ -14,8 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ClientPreferences, ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage,
-    LocalReaction, LocalSendStatus, LocalSticker, SearchHit, SearchQuery, TlsProfile, UserProfile,
+    ClientPreferences, ConversationDraft, ForwardBundle, LocalAuditEntry, LocalConversation,
+    LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, SearchHit,
+    SearchQuery, TlsProfile, UserProfile,
 };
 
 const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
@@ -30,6 +31,42 @@ fn map_sticker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSticker> {
         created_at_ms: row.get(5)?,
         last_used_at_ms: row.get(6)?,
     })
+}
+
+fn map_favorite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFavorite> {
+    Ok(LocalFavorite {
+        id: row.get(0)?,
+        source_conversation_id: row.get(1)?,
+        source_message_id: row.get(2)?,
+        source_sender_name: row.get(3)?,
+        source_created_at_ms: row.get(4)?,
+        msg_type: row.get(5)?,
+        content_snapshot: row.get(6)?,
+        attachment_json: row.get(7)?,
+        created_at_ms: row.get(8)?,
+    })
+}
+
+/// 生成会话列表中展示的最新消息摘要；合并转发消息解析标题后转为可读预览。
+fn message_preview_text(message: &LocalMessage) -> String {
+    if message.msg_type == "forward_bundle" {
+        if let Some(raw) = message.content_plain.as_deref() {
+            if let Ok(bundle) = serde_json::from_str::<ForwardBundle>(raw) {
+                return format!(
+                    "[聊天记录] {}",
+                    bundle.title.chars().take(40).collect::<String>()
+                );
+            }
+        }
+        return "[聊天记录]".to_string();
+    }
+    message
+        .content_plain
+        .as_deref()
+        .unwrap_or("[消息]")
+        .chars()
+        .take(64)
+        .collect()
 }
 
 /// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
@@ -198,6 +235,21 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_local_stickers_recent
                 ON local_stickers(in_pack, last_used_at_ms DESC, created_at_ms DESC);
+
+            -- WHY: 收藏存独立快照而非仅存 source_message_id 外键，原消息被撤回或单方删除后收藏仍可离线阅读。
+            CREATE TABLE IF NOT EXISTS local_favorites (
+                id                      TEXT PRIMARY KEY,
+                source_conversation_id  TEXT NOT NULL,
+                source_message_id       TEXT NOT NULL UNIQUE,
+                source_sender_name      TEXT NOT NULL,
+                source_created_at_ms    INTEGER NOT NULL,
+                msg_type                TEXT NOT NULL,
+                content_snapshot        TEXT,
+                attachment_json         TEXT,
+                created_at_ms           INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_favorites_created
+                ON local_favorites(created_at_ms DESC, id DESC);
             ",
         )?;
 
@@ -1279,6 +1331,188 @@ impl LocalStore {
             params![used_at_ms, sticker_id],
         )?;
         Ok(affected > 0)
+    }
+
+    // -------------------- 消息多选管理：收藏快照、合并转发与单方批量删除 --------------------
+
+    const FAVORITE_COLUMNS: &'static str = "id, source_conversation_id, source_message_id, source_sender_name, source_created_at_ms, msg_type, content_snapshot, attachment_json, created_at_ms";
+
+    /// 为一条未撤回的本地消息建立独立收藏快照；同一原消息重复收藏时幂等返回已有记录。
+    ///
+    /// Args:
+    /// - `message_id`: 原消息 ID。
+    /// - `favorite_id`: 新收藏记录 ID（UUIDv7，仅在首次收藏时使用）。
+    /// - `created_at_ms`: 收藏时间（UTC 毫秒）。
+    ///
+    /// Returns:
+    /// 新建或已存在的收藏快照。
+    ///
+    /// Errors:
+    /// 原消息不存在返回 `NOT_FOUND`；已撤回消息返回 `VALIDATION_ERROR`。
+    pub fn add_favorite(
+        &self,
+        message_id: &str,
+        favorite_id: &str,
+        created_at_ms: i64,
+    ) -> CoreResult<LocalFavorite> {
+        let conn = self.lock()?;
+        let existing_sql = format!(
+            "SELECT {} FROM local_favorites WHERE source_message_id = ?1",
+            Self::FAVORITE_COLUMNS
+        );
+        let existing = conn
+            .query_row(&existing_sql, params![message_id], map_favorite_row)
+            .optional()?;
+        if let Some(favorite) = existing {
+            return Ok(favorite);
+        }
+        let message = conn
+            .query_row(
+                "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
+                        msg_type, delivery_origin, hlc_ts, local_status, content_plain,
+                        mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json,
+                        reply_to_msg_id
+                 FROM local_messages WHERE id = ?1",
+                params![message_id],
+                Self::map_message_row,
+            )
+            .optional()?
+            .ok_or_else(|| CoreError::NotFound("消息不存在或已被删除".to_string()))?;
+        if message.recalled_at_ms.is_some() {
+            return Err(CoreError::Validation("已撤回的消息不能收藏".to_string()));
+        }
+        let favorite = LocalFavorite {
+            id: favorite_id.to_string(),
+            source_conversation_id: message.conversation_id,
+            source_message_id: message.id,
+            source_sender_name: message.sender_name,
+            source_created_at_ms: message.created_at_ms,
+            msg_type: message.msg_type,
+            content_snapshot: message.content_plain,
+            attachment_json: message.attachment_json,
+            created_at_ms,
+        };
+        conn.execute(
+            "INSERT INTO local_favorites (
+                id, source_conversation_id, source_message_id, source_sender_name,
+                source_created_at_ms, msg_type, content_snapshot, attachment_json, created_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                favorite.id,
+                favorite.source_conversation_id,
+                favorite.source_message_id,
+                favorite.source_sender_name,
+                favorite.source_created_at_ms,
+                favorite.msg_type,
+                favorite.content_snapshot,
+                favorite.attachment_json,
+                favorite.created_at_ms,
+            ],
+        )?;
+        Ok(favorite)
+    }
+
+    /// 按收藏时间倒序列出本地收藏快照。
+    pub fn list_favorites(&self, limit: usize) -> CoreResult<Vec<LocalFavorite>> {
+        let conn = self.lock()?;
+        let capped = limit.clamp(1, 500) as i64;
+        let sql = format!(
+            "SELECT {} FROM local_favorites ORDER BY created_at_ms DESC, id DESC LIMIT ?1",
+            Self::FAVORITE_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![capped], map_favorite_row)?;
+        let mut favorites = Vec::new();
+        for row in rows {
+            favorites.push(row?);
+        }
+        Ok(favorites)
+    }
+
+    /// 删除一条收藏记录；返回是否确实删除了记录。
+    pub fn remove_favorite(&self, favorite_id: &str) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "DELETE FROM local_favorites WHERE id = ?1",
+            params![favorite_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 单方批量删除指定会话中的若干消息（仅影响本机，FTS5 索引由 DELETE 触发器同步抹除）。
+    ///
+    /// 删除后会重算会话的最新消息摘要与时间；会话本身、草稿与收藏快照保持不变。
+    /// `last_seq` 保持单调不回退，避免重同步时复用序号。
+    pub fn delete_messages_for_me(
+        &self,
+        conversation_id: &str,
+        message_ids: &[String],
+    ) -> CoreResult<usize> {
+        if message_ids.is_empty() {
+            return Err(CoreError::Validation("请选择要删除的消息".to_string()));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_conversations WHERE id = ?1)",
+            params![conversation_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(CoreError::NotFound("会话不存在或已被删除".to_string()));
+        }
+        let mut deleted = 0usize;
+        {
+            let mut stmt =
+                tx.prepare("DELETE FROM local_messages WHERE conversation_id = ?1 AND id = ?2")?;
+            for message_id in message_ids {
+                deleted += stmt.execute(params![conversation_id, message_id])?;
+            }
+        }
+        if deleted > 0 {
+            let latest = tx
+                .query_row(
+                    "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
+                            msg_type, delivery_origin, hlc_ts, local_status, content_plain,
+                            mentions_json, reactions_json, recalled_at_ms, created_at_ms,
+                            attachment_json, reply_to_msg_id
+                     FROM local_messages
+                     WHERE conversation_id = ?1
+                     ORDER BY COALESCE(seq, 9223372036854775807) DESC, created_at_ms DESC
+                     LIMIT 1",
+                    params![conversation_id],
+                    Self::map_message_row,
+                )
+                .optional()?;
+            match latest {
+                Some(message) => {
+                    tx.execute(
+                        "UPDATE local_conversations
+                         SET last_message_preview = ?1, last_message_at_ms = ?2
+                         WHERE id = ?3",
+                        params![
+                            message_preview_text(&message),
+                            message.created_at_ms,
+                            conversation_id
+                        ],
+                    )?;
+                }
+                None => {
+                    tx.execute(
+                        "UPDATE local_conversations
+                         SET last_message_preview = NULL,
+                             last_message_at_ms = NULL,
+                             unread_count = 0,
+                             has_mention = 0,
+                             marked_unread = 0
+                         WHERE id = ?1",
+                        params![conversation_id],
+                    )?;
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(deleted)
     }
 }
 

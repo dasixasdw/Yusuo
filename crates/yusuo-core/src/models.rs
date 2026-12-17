@@ -190,6 +190,53 @@ pub struct LocalSticker {
     pub last_used_at_ms: Option<i64>,
 }
 
+/// 本地收藏的消息快照；原消息之后被撤回或单方删除时，收藏仍保留独立副本。
+///
+/// 字段命名与服务端 `user_favorites.snapshot_json` 的多端同步结构保持 snake_case 一致。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalFavorite {
+    /// 收藏记录 ID（UUIDv7）。
+    pub id: String,
+    /// 原消息所属会话 ID。
+    pub source_conversation_id: String,
+    /// 原消息 ID。
+    pub source_message_id: String,
+    /// 原消息发送者展示名。
+    pub source_sender_name: String,
+    /// 原消息创建时间（UTC 毫秒）。
+    pub source_created_at_ms: i64,
+    /// 原消息类型（`text` / `sticker` / `image` / `file` / `forward_bundle` 等）。
+    pub msg_type: String,
+    /// 收藏时的正文快照；合并转发消息为 `ForwardBundle` JSON。
+    pub content_snapshot: Option<String>,
+    /// 收藏时的附件元数据快照（仅元数据，不复制媒体字节）。
+    pub attachment_json: Option<String>,
+    /// 收藏时间（UTC 毫秒）。
+    pub created_at_ms: i64,
+}
+
+/// 合并转发卡片中的单条记录快照（仅保留展示所需信息，不复制附件字节）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardRecord {
+    /// 原消息发送者展示名。
+    pub sender_name: String,
+    /// 原消息类型。
+    pub msg_type: String,
+    /// 可读文本摘要（文本消息保留原文，附件消息转为 `[图片] 文件名` 形式）。
+    pub content: String,
+    /// 原消息创建时间（UTC 毫秒）。
+    pub created_at_ms: i64,
+}
+
+/// `msg_type = "forward_bundle"` 消息的 `content_plain` JSON 载荷。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ForwardBundle {
+    /// 卡片标题（如「语梭抗量子架构群」的聊天记录）。
+    pub title: String,
+    /// 按原会话时间顺序排列的子消息快照。
+    pub records: Vec<ForwardRecord>,
+}
+
 /// FTS5 本地全文搜索查询条件。
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct SearchQuery {
