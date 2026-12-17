@@ -1,0 +1,62 @@
+name: Server CI (Stage 0 Quality Gate)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/server/**"
+      - ".github/workflows/server-ci.yml"
+  pull_request:
+    paths:
+      - "apps/server/**"
+      - ".github/workflows/server-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: server-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  lint-type-test:
+    name: Ruff · basedpyright · pytest
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/server
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install uv
+        uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+
+      - name: Set up Python 3.12
+        run: uv python install 3.12
+
+      - name: Install locked dependencies
+        run: uv sync --frozen --python 3.12
+
+      - name: Ruff lint check
+        run: uv run ruff check .
+
+      - name: Ruff format check
+        run: uv run ruff format --check .
+
+      - name: basedpyright strict type check
+        run: uv run basedpyright
+
+      - name: Run pytest test suite
+        run: uv run pytest -v
+
+  docker-build-check:
+    name: Verify Server Dockerfile Build
+    runs-on: ubuntu-latest
+    needs: lint-type-test
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Build server image (no push)
+        run: docker build -t yusuo-server:ci apps/server

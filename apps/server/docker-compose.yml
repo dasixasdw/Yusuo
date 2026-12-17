@@ -1,0 +1,55 @@
+# 语梭 Yusuo 2C4G 轻量服务器单机编排（PostgreSQL 17 + FastAPI）
+# SECURITY: 所有内部端口仅绑定 127.0.0.1，公网流量必须经宿主机 Caddy :443 或 openHiTLS :8443 接入
+# OPS: 强制限制 Docker JSON 日志体积，避免长期运行撑爆系统盘
+
+services:
+  yusuo-pg:
+    image: postgres:17-alpine
+    container_name: yusuo-pg
+    restart: unless-stopped
+    environment:
+      POSTGRES_DB: ${YUSUO_PG_DB:-yusuo}
+      POSTGRES_USER: ${YUSUO_PG_USER:-yusuo}
+      POSTGRES_PASSWORD: ${YUSUO_PG_PASSWORD:?YUSUO_PG_PASSWORD must be set}
+    ports:
+      - "127.0.0.1:5432:5432"
+    volumes:
+      - yusuo-pg-data:/var/lib/postgresql/data
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U ${YUSUO_PG_USER:-yusuo} -d ${YUSUO_PG_DB:-yusuo}"]
+      interval: 10s
+      timeout: 5s
+      retries: 5
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+  yusuo-api:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: yusuo-api
+    restart: unless-stopped
+    depends_on:
+      yusuo-pg:
+        condition: service_healthy
+    env_file:
+      - .env
+    environment:
+      # 容器内通过服务名访问同机 PostgreSQL，宿主机侧端口仍仅监听 127.0.0.1
+      YUSUO_DATABASE_URL: postgresql+asyncpg://${YUSUO_PG_USER:-yusuo}:${YUSUO_PG_PASSWORD}@yusuo-pg:5432/${YUSUO_PG_DB:-yusuo}
+    ports:
+      - "127.0.0.1:8000:8000"
+    volumes:
+      - yusuo-api-cache:/app/cache
+    logging:
+      driver: json-file
+      options:
+        max-size: "20m"
+        max-file: "5"
+
+volumes:
+  yusuo-pg-data:
+  yusuo-api-cache:

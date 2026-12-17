@@ -1,0 +1,22 @@
+# 语梭 Yusuo 本地代码提交质量门禁（Stage 0 基线）
+repos:
+  - repo: https://github.com/pre-commit/pre-commit-hooks
+    rev: v5.0.0
+    hooks:
+      - id: check-yaml
+      - id: check-json
+      - id: check-toml
+      - id: check-merge-conflict
+      - id: detect-private-key
+      - id: end-of-file-fixer
+      - id: trailing-whitespace
+
+  - repo: https://github.com/astral-sh/ruff-pre-commit
+    rev: v0.8.4
+    hooks:
+      - id: ruff
+        args: [--fix, --config, apps/server/pyproject.toml]
+        files: ^apps/server/
+      - id: ruff-format
+        args: [--config, apps/server/pyproject.toml]
+        files: ^apps/server/

@@ -1,0 +1,116 @@
+"""
+模块职责: FastAPI 应用工厂、生命周期管理（数据库池初始化 / 默认超管安全引导）与健康探针端点。
+关键依赖: yusuo_server.core, yusuo_server.modules.admin.bootstrap。
+安全不变量: /healthz 不暴露敏感配置；/readyz 仅输出各核心依赖布尔连通态。
+运维关联: Docker HEALTHCHECK 访问 /healthz，发布验收与监控探针访问 /readyz。
+"""
+
+from __future__ import annotations
+
+from collections.abc import AsyncGenerator
+from contextlib import asynccontextmanager
+
+from fastapi import FastAPI, Request, status
+from fastapi.responses import JSONResponse
+from pydantic import BaseModel, Field
+
+from yusuo_server.core.config import Settings, get_settings
+from yusuo_server.core.db import build_async_engine, build_session_factory, check_db_ready
+from yusuo_server.core.logging import configure_logging, get_logger
+from yusuo_server.core.middleware import register_middleware_and_handlers
+from yusuo_server.modules.admin.bootstrap import ensure_bootstrap_super_admin
+
+_LOGGER = get_logger(__name__)
+
+
+class HealthzResponse(BaseModel):
+    """存活探针标准响应（不检查外部依赖，确保进程活着即秒返）。"""
+
+    status: str = Field(default="ok")
+    version: str = Field(..., description="当前运行版本标识")
+
+
+class ReadyzResponse(BaseModel):
+    """就绪探针标准响应（汇总数据库等核心依赖连通态）。"""
+
+    status: str = Field(..., description="ready 或 degraded")
+    version: str = Field(..., description="当前运行版本标识")
+    checks: dict[str, bool] = Field(..., description="各依赖组件实时探测结果")
+
+
+def create_app(
+    settings: Settings | None = None,
+    *,
+    run_bootstrap: bool = True,
+) -> FastAPI:
+    """创建并装配 Yusuo 云端 FastAPI 应用实例。
+
+    Args:
+        settings: 可选显式注入配置（便于测试隔离）；默认读取环境变量单例。
+        run_bootstrap: 启动 lifespan 时是否执行默认超级管理员幂等引导。
+
+    Returns:
+        已完成中间件、异常处理与路由装配的 ``FastAPI`` 实例。
+    """
+    resolved_settings = settings or get_settings()
+    configure_logging(resolved_settings.log_level)
+
+    @asynccontextmanager
+    async def lifespan(app_instance: FastAPI) -> AsyncGenerator[None, None]:
+        """管理异步数据库引擎与启动期初始化生命周期。"""
+        engine = build_async_engine(resolved_settings)
+        session_factory = build_session_factory(engine)
+        app_instance.state.settings = resolved_settings
+        app_instance.state.engine = engine
+        app_instance.state.session_factory = session_factory
+
+        _LOGGER.info(
+            "server_starting",
+            env=resolved_settings.env,
+            version=resolved_settings.app_version,
+        )
+
+        if run_bootstrap:
+            async with session_factory() as session:
+                await ensure_bootstrap_super_admin(session, resolved_settings)
+
+        try:
+            yield
+        finally:
+            await engine.dispose()
+            _LOGGER.info("server_stopped", version=resolved_settings.app_version)
+
+    is_prod = resolved_settings.env == "production"
+    application = FastAPI(
+        title="Yusuo Server API",
+        version=resolved_settings.app_version,
+        # SECURITY: 生产环境关闭交互式文档入口，避免暴露完整后台管理接口面
+        docs_url=None if is_prod else "/docs",
+        redoc_url=None if is_prod else "/redoc",
+        openapi_url=None if is_prod else "/openapi.json",
+        lifespan=lifespan,
+    )
+
+    register_middleware_and_handlers(application, resolved_settings)
+
+    @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
+    async def healthz() -> HealthzResponse:
+        """进程存活探针（Liveness）：无外部 IO，供容器与网关高频检测。"""
+        return HealthzResponse(status="ok", version=resolved_settings.app_version)
+
+    @application.get("/readyz", response_model=ReadyzResponse, tags=["ops"])
+    async def readyz(request: Request) -> JSONResponse:
+        """依赖就绪探针（Readiness）：实时检测 PostgreSQL 连通态。"""
+        db_ok = await check_db_ready(request.app.state.engine)
+        payload = ReadyzResponse(
+            status="ready" if db_ok else "degraded",
+            version=resolved_settings.app_version,
+            checks={"database": db_ok},
+        )
+        http_status = status.HTTP_200_OK if db_ok else status.HTTP_503_SERVICE_UNAVAILABLE
+        return JSONResponse(status_code=http_status, content=payload.model_dump())
+
+    return application
+
+
+app = create_app()
