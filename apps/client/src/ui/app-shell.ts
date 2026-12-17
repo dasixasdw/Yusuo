@@ -6,6 +6,7 @@
 
 import type {
   AttachmentMeta,
+  ClientPreferences,
   ConversationDraft,
   CoreBridge,
   LocalConversation,
@@ -13,11 +14,43 @@ import type {
   SearchHit,
   SystemStatus,
   TlsProfile,
+  UserProfile,
 } from "../bridge/core-bridge";
 import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
 
-type ActiveTab = "chat" | "drive" | "ai" | "admin" | "settings";
+type ActiveTab = "chat" | "drive" | "ai" | "admin" | "me" | "settings";
 type ThemeChoice = "system" | "light" | "dark";
+type SettingsSection =
+  | "account"
+  | "messages"
+  | "notifications"
+  | "general"
+  | "storage"
+  | "about";
+type ConversationAction = "pin" | "mute" | "unread" | "clear" | "delete";
+
+const DEFAULT_PROFILE: UserProfile = {
+  display_name: "语梭用户",
+  signature: "",
+  region: "",
+  avatar_data_url: null,
+};
+
+const DEFAULT_PREFERENCES: ClientPreferences = {
+  enter_to_send: true,
+  show_message_preview: true,
+  auto_mark_read_on_open: true,
+  show_unread_badge: true,
+};
+
+const SETTINGS_MENU: ReadonlyArray<{ id: SettingsSection; icon: string; label: string }> = [
+  { id: "account", icon: "🔐", label: "账号与安全" },
+  { id: "messages", icon: "💬", label: "消息管理" },
+  { id: "notifications", icon: "🔔", label: "消息通知" },
+  { id: "general", icon: "⚙️", label: "通用设置" },
+  { id: "storage", icon: "🧹", label: "存储空间" },
+  { id: "about", icon: "ℹ️", label: "关于语梭" },
+];
 
 const COMPOSER_HEIGHT_KEY = "yusuo-composer-height";
 const COMPOSER_MIN_HEIGHT = 48;
@@ -97,6 +130,17 @@ function applyThemeChoice(choice: ThemeChoice): void {
   }
 }
 
+function profileInitial(displayName: string): string {
+  return Array.from(displayName.trim())[0] ?? "语";
+}
+
+function conversationTypeLabel(type: string): string {
+  if (type === "self") return "文件传输助手";
+  if (type === "group") return "群聊";
+  if (type === "direct") return "单聊";
+  return "聊天";
+}
+
 function installDialogOutsideFallback(dialog: HTMLDialogElement): void {
   if ("closedBy" in HTMLDialogElement.prototype) {
     return;
@@ -122,6 +166,15 @@ export class YusuoAppShell {
 
   private status: SystemStatus | null = null;
   private activeTab: ActiveTab = "chat";
+  private settingsSection: SettingsSection = "account";
+  private profile: UserProfile = { ...DEFAULT_PROFILE };
+  private preferences: ClientPreferences = { ...DEFAULT_PREFERENCES };
+  private managedConvId: string | null = null;
+  private pendingConversationAction: {
+    action: "clear" | "delete";
+    conversationId: string;
+  } | null = null;
+  private pendingAvatarDataUrl: string | null | undefined = undefined;
   private showLoginScreen = false;
   private mobileInThread = false;
   private conversations: LocalConversation[] = [];
@@ -154,6 +207,26 @@ export class YusuoAppShell {
 
   private isSuperAdmin(): boolean {
     return this.status?.current_role === "super_admin";
+  }
+
+  private totalUnreadCount(): number {
+    return this.conversations.reduce((total, conv) => {
+      if (conv.unread_count > 0) return total + conv.unread_count;
+      return total + (conv.marked_unread ? 1 : 0);
+    }, 0);
+  }
+
+  private hasUnread(conv: LocalConversation): boolean {
+    return conv.unread_count > 0 || conv.marked_unread || conv.has_mention;
+  }
+
+  private renderAvatar(extraClass = "", id = ""): string {
+    const className = ["avatar", extraClass].filter(Boolean).join(" ");
+    const idAttr = id ? ` id="${escapeHtml(id)}"` : "";
+    if (this.profile.avatar_data_url) {
+      return `<span class="${className}"${idAttr}><img src="${escapeHtml(this.profile.avatar_data_url)}" alt="个人头像" /></span>`;
+    }
+    return `<span class="${className}"${idAttr} aria-hidden="true">${escapeHtml(profileInitial(this.profile.display_name))}</span>`;
   }
 
   public async mount(): Promise<void> {
@@ -199,12 +272,16 @@ export class YusuoAppShell {
   }
 
   private async refreshAll(markInitialActiveRead = false): Promise<void> {
-    const [status, convs, draftsList] = await Promise.all([
+    const [status, convs, draftsList, profile, preferences] = await Promise.all([
       this.bridge.getSystemStatus(),
       this.bridge.listConversations(),
       this.bridge.listDrafts(),
+      this.bridge.getUserProfile(),
+      this.bridge.getClientPreferences(),
     ]);
     this.status = status;
+    this.profile = profile;
+    this.preferences = preferences;
     // SECURITY: 普通用户严禁停留在超管控制面板
     if (!this.isSuperAdmin() && this.activeTab === "admin") {
       this.activeTab = "chat";
@@ -212,16 +289,26 @@ export class YusuoAppShell {
     this.conversations = convs;
     this.drafts = new Map(draftsList.map((d) => [d.conversation_id, d]));
 
+    if (this.activeConvId && !convs.some((c) => c.id === this.activeConvId)) {
+      this.activeConvId = convs[0]?.id ?? null;
+    }
     if (!this.activeConvId && convs.length > 0) {
       this.activeConvId = convs[0].id;
     }
-    if (markInitialActiveRead && this.activeConvId && window.innerWidth > 860) {
+    if (
+      markInitialActiveRead &&
+      this.preferences.auto_mark_read_on_open &&
+      this.activeConvId &&
+      window.innerWidth > 860
+    ) {
       await this.bridge.markConversationRead(this.activeConvId);
       this.conversations = await this.bridge.listConversations();
     }
     if (this.activeConvId) {
       this.messages = await this.bridge.listMessages(this.activeConvId, 100);
       await this.hydrateMessageMediaUrls(this.messages);
+    } else {
+      this.messages = [];
     }
     this.render();
   }
@@ -232,7 +319,9 @@ export class YusuoAppShell {
     this.showAttachMenu = false;
     this.showMentionStrip = false;
     // 已读即立刻消除未读气泡与 @我 提醒
-    await this.bridge.markConversationRead(convId);
+    if (this.preferences.auto_mark_read_on_open) {
+      await this.bridge.markConversationRead(convId);
+    }
     const [convs, msgs] = await Promise.all([
       this.bridge.listConversations(),
       this.bridge.listMessages(convId, 100),
@@ -242,6 +331,148 @@ export class YusuoAppShell {
     await this.hydrateMessageMediaUrls(this.messages);
     this.render();
     this.scrollLatestIntoViewFallback();
+  }
+
+  private openConversationManager(conversationId: string): void {
+    if (!this.conversations.some((conv) => conv.id === conversationId)) return;
+    this.managedConvId = conversationId;
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#conv-manage-dialog");
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  private openConversationConfirm(action: "clear" | "delete", conversationId: string): void {
+    this.managedConvId = null;
+    this.pendingConversationAction = { action, conversationId };
+    this.render();
+    const dialog = this.root.querySelector<HTMLDialogElement>("#conv-confirm-dialog");
+    if (dialog && !dialog.open) {
+      dialog.showModal();
+    }
+  }
+
+  private async updatePreferences(patch: Partial<ClientPreferences>): Promise<void> {
+    try {
+      this.preferences = await this.bridge.saveClientPreferences({
+        ...this.preferences,
+        ...patch,
+      });
+      this.render();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`保存设置失败：${reason}`);
+    }
+  }
+
+  private async markAllConversationsRead(): Promise<void> {
+    const unread = this.conversations.filter((conv) => this.hasUnread(conv));
+    if (unread.length === 0) {
+      this.showToast("当前没有未读会话");
+      return;
+    }
+    for (const conv of unread) {
+      await this.bridge.markConversationRead(conv.id);
+    }
+    await this.refreshAll();
+    this.showToast(`已将 ${unread.length} 个会话标为已读`);
+  }
+
+  private async runConversationAction(
+    action: ConversationAction,
+    conversationId: string,
+  ): Promise<void> {
+    const conv = this.conversations.find((item) => item.id === conversationId);
+    if (!conv) return;
+    if (action === "clear" || action === "delete") {
+      this.openConversationConfirm(action, conversationId);
+      return;
+    }
+    this.managedConvId = null;
+    let message = "";
+    try {
+      if (action === "pin") {
+        await this.bridge.updateConversationPrefs(conversationId, { is_pinned: !conv.is_pinned });
+        message = conv.is_pinned ? "已取消置顶" : "已置顶会话";
+      } else if (action === "mute") {
+        const nextMute = conv.muted_until_ms ? null : Date.now() + 24 * 3_600_000;
+        await this.bridge.updateConversationPrefs(conversationId, { muted_until_ms: nextMute });
+        message = nextMute ? "已开启消息免打扰（24 小时）" : "已恢复消息提醒";
+      } else if (action === "unread") {
+        if (this.hasUnread(conv)) {
+          await this.bridge.markConversationRead(conversationId);
+          message = "已标为已读";
+        } else {
+          await this.bridge.updateConversationPrefs(conversationId, { marked_unread: true });
+          message = "已标为未读";
+        }
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`操作失败：${reason}`);
+      return;
+    }
+    await this.refreshAll();
+    this.showToast(message);
+  }
+
+  private async executePendingConversationAction(): Promise<void> {
+    const pending = this.pendingConversationAction;
+    this.pendingConversationAction = null;
+    if (!pending) return;
+    try {
+      if (pending.action === "clear") {
+        const removed = await this.bridge.clearConversationMessages(pending.conversationId);
+        await this.refreshAll();
+        this.showToast(removed > 0 ? `已清空 ${removed} 条本地聊天记录` : "聊天记录已清空");
+      } else {
+        await this.bridge.deleteConversation(pending.conversationId);
+        if (this.activeConvId === pending.conversationId) {
+          this.activeConvId = null;
+        }
+        await this.refreshAll();
+        this.showToast("聊天已删除");
+      }
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`操作失败：${reason}`);
+    }
+  }
+
+  private setProfileDialogAvatarPreview(dataUrl: string | null, displayName: string): void {
+    const preview = this.root.querySelector<HTMLElement>("#profile-avatar-preview");
+    if (!preview) return;
+    if (dataUrl) {
+      const img = document.createElement("img");
+      img.src = dataUrl;
+      img.alt = "个人头像预览";
+      preview.replaceChildren(img);
+    } else {
+      preview.textContent = profileInitial(displayName || this.profile.display_name);
+    }
+  }
+
+  private openProfileEditor(): void {
+    this.pendingAvatarDataUrl = undefined;
+    const dialog = this.root.querySelector<HTMLDialogElement>("#profile-edit-dialog");
+    if (!dialog) return;
+    const nameInput = dialog.querySelector<HTMLInputElement>("#profile-name-input");
+    const signatureInput = dialog.querySelector<HTMLInputElement>("#profile-signature-input");
+    const regionInput = dialog.querySelector<HTMLInputElement>("#profile-region-input");
+    const avatarInput = dialog.querySelector<HTMLInputElement>("#profile-avatar-input");
+    const error = dialog.querySelector<HTMLElement>("#profile-form-error");
+    if (nameInput) nameInput.value = this.profile.display_name;
+    if (signatureInput) signatureInput.value = this.profile.signature;
+    if (regionInput) regionInput.value = this.profile.region;
+    if (avatarInput) avatarInput.value = "";
+    if (error) error.textContent = "";
+    this.setProfileDialogAvatarPreview(
+      this.profile.avatar_data_url,
+      this.profile.display_name,
+    );
+    if (!dialog.open) dialog.showModal();
+    nameInput?.focus();
   }
 
   private async handleSendFiles(files: FileList | File[]): Promise<void> {
@@ -363,23 +594,35 @@ export class YusuoAppShell {
             if (c.e2ee_enabled) tags.push(`<span class="tag-pill tag-e2ee">E2EE</span>`);
             const previewText = draft
               ? draft.draft_text
-              : (c.last_message_preview ?? "暂无消息");
+              : !this.preferences.show_message_preview && this.hasUnread(c)
+                ? "有新消息"
+                : (c.last_message_preview ?? "暂无消息");
 
             return `
-              <button type="button" class="conv-item" data-conv-id="${escapeHtml(c.id)}" aria-selected="${selected}">
-                <div class="conv-item-row">
-                  <span class="conv-name">${c.is_pinned ? "📌 " : ""}${escapeHtml(c.title)}</span>
-                  <span class="conv-meta">
-                    ${c.muted_until_ms ? "🔕" : ""}
-                    ${c.last_message_at_ms ? formatClock(c.last_message_at_ms) : ""}
-                    ${c.unread_count > 0 || c.marked_unread ? `<span class="badge-unread">${Math.max(c.unread_count, 1)}</span>` : ""}
-                  </span>
-                </div>
-                <div class="conv-item-row">
-                  <span class="conv-preview">${escapeHtml(previewText)}</span>
-                  <span class="conv-tags">${tags.join("")}</span>
-                </div>
-              </button>
+              <div class="conv-item-wrap">
+                <button type="button" class="conv-item" data-conv-id="${escapeHtml(c.id)}" aria-selected="${selected}">
+                  <div class="conv-item-row">
+                    <span class="conv-name">${c.is_pinned ? "📌 " : ""}${escapeHtml(c.title)}</span>
+                    <span class="conv-meta">
+                      ${c.muted_until_ms ? "🔕" : ""}
+                      ${c.last_message_at_ms ? formatClock(c.last_message_at_ms) : ""}
+                      ${c.unread_count > 0 || c.marked_unread ? `<span class="badge-unread">${Math.max(c.unread_count, 1)}</span>` : ""}
+                    </span>
+                  </div>
+                  <div class="conv-item-row">
+                    <span class="conv-preview">${escapeHtml(previewText)}</span>
+                    <span class="conv-tags">${tags.join("")}</span>
+                  </div>
+                </button>
+                <button
+                  type="button"
+                  class="conv-more-btn"
+                  data-conv-menu="${escapeHtml(c.id)}"
+                  aria-label="管理会话 ${escapeHtml(c.title)}"
+                  aria-haspopup="dialog"
+                  title="管理会话（置顶 / 免打扰 / 清空 / 删除）"
+                >⋯</button>
+              </div>
             `;
           })
           .join("");
@@ -389,7 +632,10 @@ export class YusuoAppShell {
         <div class="sidebar-header">
           <div class="sidebar-top-row">
             <h2 class="sidebar-title">消息</h2>
-            <span class="conv-meta" title="本地统一增量同步游标">sync #${this.status?.local_sync_cursor ?? 0}</span>
+            <span class="sidebar-top-actions">
+              <button type="button" class="link-btn" id="btn-mark-all-read" ${this.totalUnreadCount() === 0 ? "disabled" : ""}>全部已读</button>
+              <span class="conv-meta" title="本地统一增量同步游标 · 右键会话可管理">sync #${this.status?.local_sync_cursor ?? 0}</span>
+            </span>
           </div>
           <input
             id="fts-search-input"
@@ -708,65 +954,410 @@ export class YusuoAppShell {
     `;
   }
 
-  private renderSettingsView(): string {
+  private renderMeView(): string {
+    const st = this.status;
+    const theme = readStoredTheme();
+    const themeLabel = theme === "light" ? "浅色模式" : theme === "dark" ? "深色模式" : "跟随系统";
+    const roleLabel =
+      st?.current_role === "super_admin"
+        ? "超级管理员"
+        : st?.current_role === "admin"
+          ? "管理员"
+          : st?.current_role === "user"
+            ? "普通用户"
+            : "本地体验";
+    const usernameLabel = st?.current_username ? `@${st.current_username}` : "本地账号";
+    const unreadConversations = this.conversations.filter((conv) => this.hasUnread(conv)).length;
+    const signature = this.profile.signature || "尚未填写个性签名";
+    const region = this.profile.region || "未设置地区";
+
+    return `
+      <section class="main-pane" aria-label="个人中心">
+        <header class="pane-header">
+          <div>
+            <h1 class="pane-title">我</h1>
+            <div class="pane-subtitle">个人资料、消息与客户端偏好</div>
+          </div>
+          <button type="button" class="btn-secondary" data-open-settings="general">打开设置</button>
+        </header>
+        <div class="me-layout">
+          <div class="me-content">
+            <section class="me-profile-card" aria-label="个人资料">
+              ${this.renderAvatar("avatar-xl")}
+              <div class="me-profile-info">
+                <div class="me-profile-name-row">
+                  <h2 class="me-profile-name">${escapeHtml(this.profile.display_name)}</h2>
+                  <span class="role-chip">${escapeHtml(roleLabel)}</span>
+                </div>
+                <p class="me-profile-id">语梭号：${escapeHtml(usernameLabel)}</p>
+                <p class="me-profile-signature">${escapeHtml(signature)}</p>
+                <p class="me-profile-region">${escapeHtml(region)} · ${escapeHtml(st?.logged_in ? "云端会话在线" : "本地离线模式")}</p>
+              </div>
+              <button type="button" class="btn-primary" data-edit-profile>编辑资料</button>
+            </section>
+
+            <div class="me-section-label">个人与消息</div>
+            <section class="me-menu" aria-label="个人与消息管理">
+              <button type="button" class="me-menu-item" data-edit-profile>
+                <span class="me-menu-icon" aria-hidden="true">👤</span>
+                <span class="me-menu-main"><span class="me-menu-title">个人资料</span><span class="me-menu-desc">头像、昵称、个性签名与所在地区</span></span>
+                <span class="me-menu-arrow" aria-hidden="true">›</span>
+              </button>
+              <button type="button" class="me-menu-item" data-open-settings="messages">
+                <span class="me-menu-icon" aria-hidden="true">💬</span>
+                <span class="me-menu-main"><span class="me-menu-title">消息管理</span><span class="me-menu-desc">置顶、免打扰、清空聊天记录与删除会话</span></span>
+                <span class="me-menu-meta">${unreadConversations > 0 ? `${unreadConversations} 个未读会话` : "暂无未读"}</span>
+              </button>
+              <button type="button" class="me-menu-item" data-open-settings="notifications">
+                <span class="me-menu-icon" aria-hidden="true">🔔</span>
+                <span class="me-menu-main"><span class="me-menu-title">消息通知</span><span class="me-menu-desc">未读角标与消息内容预览</span></span>
+                <span class="me-menu-meta">${this.preferences.show_message_preview ? "显示预览" : "仅提示有新消息"}</span>
+              </button>
+              <button type="button" class="me-menu-item" data-open-settings="storage">
+                <span class="me-menu-icon" aria-hidden="true">🧹</span>
+                <span class="me-menu-main"><span class="me-menu-title">存储空间</span><span class="me-menu-desc">本地媒体缓存与聊天记录占用</span></span>
+                <span class="me-menu-meta">${formatBytes(st?.media_cache.used_bytes ?? 0)}</span>
+              </button>
+            </section>
+
+            <div class="me-section-label">客户端</div>
+            <section class="me-menu" aria-label="客户端设置">
+              <button type="button" class="me-menu-item" data-open-settings="general">
+                <span class="me-menu-icon" aria-hidden="true">⚙️</span>
+                <span class="me-menu-main"><span class="me-menu-title">通用设置</span><span class="me-menu-desc">外观主题、回车发送与自动已读</span></span>
+                <span class="me-menu-meta">${themeLabel} · ${this.preferences.enter_to_send ? "回车发送" : "Ctrl+Enter 发送"}</span>
+              </button>
+              <button type="button" class="me-menu-item" data-open-settings="account">
+                <span class="me-menu-icon" aria-hidden="true">🔐</span>
+                <span class="me-menu-main"><span class="me-menu-title">账号与安全</span><span class="me-menu-desc">账号信息与抗量子 TLS 传输栈</span></span>
+                <span class="me-menu-arrow" aria-hidden="true">›</span>
+              </button>
+              <button type="button" class="me-menu-item" data-open-settings="about">
+                <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
+                <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "0.1.0")}</span>
+              </button>
+            </section>
+            <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
+          </div>
+        </div>
+      </section>
+    `;
+  }
+
+  private renderSettingToggle(
+    title: string,
+    description: string,
+    key: keyof ClientPreferences,
+  ): string {
+    return `
+      <label class="setting-row">
+        <span class="setting-row-info">
+          <span class="setting-row-title">${escapeHtml(title)}</span>
+          <span class="setting-row-desc">${escapeHtml(description)}</span>
+        </span>
+        <input
+          class="switch"
+          type="checkbox"
+          role="switch"
+          data-pref-toggle="${key}"
+          ${this.preferences[key] ? "checked" : ""}
+        />
+      </label>
+    `;
+  }
+
+  private renderMessageManagement(): string {
+    const total = this.conversations.length;
+    const unread = this.conversations.filter((conv) => this.hasUnread(conv)).length;
+    const muted = this.conversations.filter((conv) => conv.muted_until_ms).length;
+    const rows =
+      total === 0
+        ? `<p class="settings-empty">暂无会话。删除后可在消息页恢复新的会话。</p>`
+        : this.conversations
+            .map((conv) => {
+              const draft = this.drafts.get(conv.id);
+              const status = this.hasUnread(conv)
+                ? `${conv.unread_count > 0 ? `${conv.unread_count} 条未读` : "标为未读"}${conv.has_mention ? " · @我" : ""}`
+                : "已读";
+              return `
+                <div class="manage-conv-row">
+                  <div class="manage-conv-info">
+                    <div class="manage-conv-title">${conv.is_pinned ? "📌 " : ""}${escapeHtml(conv.title)}</div>
+                    <div class="manage-conv-sub">${escapeHtml(conversationTypeLabel(conv.type))} · ${escapeHtml(status)}${conv.muted_until_ms ? " · 🔕 免打扰" : ""}${draft ? " · 有草稿" : ""}</div>
+                  </div>
+                  <button type="button" class="btn-secondary" data-conv-menu="${escapeHtml(conv.id)}" aria-haspopup="dialog">管理</button>
+                </div>
+              `;
+            })
+            .join("");
+
+    return `
+      <div class="settings-heading">
+        <h2>消息管理</h2>
+        <p>像微信一样集中管理会话：置顶、消息免打扰、标为未读、清空聊天记录或删除聊天。</p>
+      </div>
+      <div class="panel-grid">
+        <div class="stat-tile"><span class="stat-label">会话总数</span><span class="stat-value">${total}</span></div>
+        <div class="stat-tile"><span class="stat-label">未读会话</span><span class="stat-value">${unread}</span></div>
+        <div class="stat-tile"><span class="stat-label">免打扰</span><span class="stat-value">${muted}</span></div>
+        <div class="stat-tile"><span class="stat-label">草稿</span><span class="stat-value">${this.drafts.size}</span></div>
+      </div>
+      <div class="settings-action-row">
+        <button type="button" class="btn-primary" id="btn-settings-mark-all-read" ${unread === 0 ? "disabled" : ""}>全部标为已读</button>
+        <span class="settings-hint">在消息页右键会话，或点击会话右上角「⋯」也可以打开同一套管理操作。</span>
+      </div>
+      <section class="panel-section">
+        <h2 class="panel-heading">会话清单</h2>
+        <div class="manage-conv-list">${rows}</div>
+      </section>
+    `;
+  }
+
+  private renderSettingsDetail(): string {
     const st = this.status;
     const theme = readStoredTheme();
     const isDesktop = st?.platform !== "mobile";
-    const cacheUsed = formatBytes(st?.media_cache.used_bytes ?? 0);
-    const cacheCap = formatBytes(st?.media_cache.cap_bytes ?? 0);
+    const cacheUsed = st?.media_cache.used_bytes ?? 0;
+    const cacheCap = st?.media_cache.cap_bytes ?? 0;
+    const cachePercent = cacheCap > 0 ? Math.min(100, (cacheUsed / cacheCap) * 100) : 0;
+    const roleLabel =
+      st?.current_role === "super_admin"
+        ? "超级管理员"
+        : st?.current_role === "admin"
+          ? "管理员"
+          : st?.current_role === "user"
+            ? "普通用户"
+            : "本地体验";
+    const usernameLabel = st?.current_username ? `@${st.current_username}` : "本地账号";
 
-    return `
-      <section class="main-pane" aria-label="安全与客户端设置">
-        <header class="pane-header">
-          <div>
-            <h1 class="pane-title">安全、传输栈与本机能力</h1>
-            <div class="pane-subtitle">运行形态：${isDesktop ? "桌面端 (Tauri v2 Desktop)" : "移动端 (Tauri v2 Mobile 静态链接)"}</div>
+    switch (this.settingsSection) {
+      case "account":
+        return `
+          <div class="settings-heading">
+            <h2>账号与安全</h2>
+            <p>管理个人资料、当前账号信息与抗量子传输栈。</p>
           </div>
-        </header>
-        <div class="page-scroll">
-          <div class="panel-section">
-            <h2 style="font-size:0.96rem;">界面外观（跟随系统 / 浅色 / 深色）</h2>
+          <section class="panel-section">
+            <h2 class="panel-heading">个人资料</h2>
+            <div class="settings-profile-line">
+              ${this.renderAvatar("avatar-lg")}
+              <div class="settings-profile-text">
+                <strong>${escapeHtml(this.profile.display_name)}</strong>
+                <span>${escapeHtml(usernameLabel)} · ${escapeHtml(roleLabel)}</span>
+                <span>${escapeHtml(this.profile.signature || "尚未填写个性签名")}</span>
+              </div>
+              <button type="button" class="btn-secondary" data-edit-profile>编辑资料</button>
+            </div>
+            <p class="settings-hint">账号：${escapeHtml(st?.current_username ?? "未登录云端（本地离线模式）")} · 登录状态：${st?.logged_in ? "在线" : "离线"}。资料仅保存在此设备的本地核心。</p>
+          </section>
+          <section class="panel-section">
+            <h2 class="panel-heading">抗量子 TLS 1.3 传输栈</h2>
+            <p class="settings-hint">当前激活：<code class="md-inline-code">${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</code>。切换算法会断开当前会话并退回登录页；本地聊天记录与草稿完整保留。</p>
+            <div class="segmented-row">
+              <button type="button" class="seg-btn" data-request-tls="x25519mlkem768" aria-pressed="${st?.tls_profile === "x25519mlkem768"}">X25519MLKEM768 (:443)</button>
+              <button type="button" class="seg-btn" data-request-tls="x25519-polarlac" aria-pressed="${st?.tls_profile === "x25519-polarlac"}">X25519 + Polar-LAC (:8443)</button>
+            </div>
+          </section>
+        `;
+      case "messages":
+        return this.renderMessageManagement();
+      case "notifications":
+        return `
+          <div class="settings-heading">
+            <h2>消息通知</h2>
+            <p>决定消息在会话列表与主导航中如何提醒；所有开关即时生效并持久化到本机。</p>
+          </div>
+          <section class="settings-group">
+            ${this.renderSettingToggle("显示消息内容预览", "关闭后，有未读消息的会话只显示「有新消息」，不在列表中露出聊天内容。", "show_message_preview")}
+            ${this.renderSettingToggle("主导航显示未读数字", "在左侧「消息」入口上汇总显示未读会话数量，关闭后仍保留会话内未读标识。", "show_unread_badge")}
+          </section>
+          <p class="settings-hint">消息免打扰只针对单个会话：可在消息页右键会话，或在「消息管理」里开启。</p>
+        `;
+      case "general":
+        return `
+          <div class="settings-heading">
+            <h2>通用设置</h2>
+            <p>外观和输入习惯会实时保存到本机，下次打开客户端继续生效。</p>
+          </div>
+          <section class="panel-section">
+            <h2 class="panel-heading">界面外观</h2>
             <div class="segmented-row" role="group" aria-label="界面主题选择">
               <button type="button" class="seg-btn" data-theme="system" aria-pressed="${theme === "system"}">跟随系统</button>
               <button type="button" class="seg-btn" data-theme="light" aria-pressed="${theme === "light"}">浅色模式</button>
               <button type="button" class="seg-btn" data-theme="dark" aria-pressed="${theme === "dark"}">深色模式</button>
             </div>
+          </section>
+          <section class="settings-group">
+            ${this.renderSettingToggle("回车发送消息", "开启后按 Enter 发送、Shift+Enter 换行；关闭后使用 Ctrl/Cmd+Enter 发送，Enter 用于换行。", "enter_to_send")}
+            ${this.renderSettingToggle("打开会话时自动标为已读", "关闭后，打开会话不会清除未读气泡；可在「消息管理」中手动标为已读。", "auto_mark_read_on_open")}
+          </section>
+        `;
+      case "storage":
+        return `
+          <div class="settings-heading">
+            <h2>存储空间</h2>
+            <p>查看本地媒体缓存占用，并快速清理不再需要的本地缓存。</p>
           </div>
-
-          <div class="panel-section">
-            <h2 style="font-size:0.96rem;">抗量子 TLS 1.3 传输栈切换</h2>
-            <p style="margin:0;font-size:0.84rem;color:var(--text-secondary);">
-              当前激活：<code class="md-inline-code">${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</code>。
-              切换算法将优雅断开旧连接并退回登录页重连，本地 SQLite 聊天记录与草稿 100% 保留。
-            </p>
-            <div class="segmented-row">
-              <button type="button" class="seg-btn" data-request-tls="x25519mlkem768" aria-pressed="${st?.tls_profile === "x25519mlkem768"}">
-                X25519MLKEM768 (:443)
-              </button>
-              <button type="button" class="seg-btn" data-request-tls="x25519-polarlac" aria-pressed="${st?.tls_profile === "x25519-polarlac"}">
-                X25519 + Polar-LAC (:8443)
-              </button>
-            </div>
-          </div>
-
-          <div class="panel-section">
-            <h2 style="font-size:0.96rem;">${isDesktop ? "桌面可编程本地 API 与内置 MCP Server" : "移动端静态链接合规与存储护栏"}</h2>
+          <section class="panel-section">
+            <h2 class="panel-heading">本地媒体 LRU 缓存</h2>
+            <div class="settings-usage-row"><strong>${formatBytes(cacheUsed)}</strong><span>${formatBytes(cacheUsed)} / ${formatBytes(cacheCap)}</span></div>
+            <div class="meter-track"><div class="meter-fill" style="inline-size:${cachePercent.toFixed(1)}%;"></div></div>
             <div class="panel-grid">
-              <div class="stat-tile">
-                <span class="stat-label">${isDesktop ? "本地监听地址（仅 127.0.0.1）" : "本地监听端口"}</span>
-                <span class="stat-value">${escapeHtml(st?.local_api_address ?? "已禁用（零端口合规）")}</span>
-              </div>
-              <div class="stat-tile">
-                <span class="stat-label">本地媒体 LRU 缓存</span>
-                <span class="stat-value">${cacheUsed} / ${cacheCap}</span>
-              </div>
+              <div class="stat-tile"><span class="stat-label">已用缓存</span><span class="stat-value">${formatBytes(cacheUsed)}</span></div>
+              <div class="stat-tile"><span class="stat-label">缓存条目</span><span class="stat-value">${st?.media_cache.item_count ?? 0}</span></div>
+              <div class="stat-tile"><span class="stat-label">缓存上限</span><span class="stat-value">${formatBytes(cacheCap)}</span></div>
             </div>
             <div>
               <button type="button" class="btn-danger" id="btn-clear-cache">一键清空本地媒体缓存</button>
             </div>
+          </section>
+          <section class="panel-section">
+            <h2 class="panel-heading">聊天记录管理</h2>
+            <p class="settings-hint">清空单个会话的聊天记录，或删除整个会话及本地 FTS5 索引。删除操作不可撤销，媒体缓存可在上方单独清理。</p>
+            <div><button type="button" class="btn-secondary" data-settings-section="messages">前往消息管理</button></div>
+          </section>
+        `;
+      case "about":
+        return `
+          <div class="settings-heading">
+            <h2>关于语梭</h2>
+            <p>本地优先的跨端沟通工作台 · 当前页面运行在 ${isDesktop ? "桌面端 (Tauri v2 Desktop)" : "移动端 (Tauri v2 Mobile 静态链接)"}。</p>
           </div>
+          <section class="panel-section">
+            <div class="about-brand-row">
+              <span class="brand-mark" aria-hidden="true">语</span>
+              <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "0.1.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+            </div>
+            <div class="panel-grid">
+              <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>
+              <div class="stat-tile"><span class="stat-label">本地同步游标</span><span class="stat-value">#${st?.local_sync_cursor ?? 0}</span></div>
+            </div>
+          </section>
+          <section class="panel-section">
+            <h2 class="panel-heading">${isDesktop ? "桌面本地 API 与内置 MCP" : "移动端静态链接与隐私护栏"}</h2>
+            <div class="panel-grid">
+              <div class="stat-tile"><span class="stat-label">${isDesktop ? "本地监听地址（仅 127.0.0.1）" : "本地监听端口"}</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.local_api_address ?? "已禁用（零端口合规）")}</span></div>
+              <div class="stat-tile"><span class="stat-label">当前主密钥身份</span><span class="stat-value">${escapeHtml(st?.negotiated_tls_group ?? "unknown")}</span></div>
+            </div>
+            <p class="settings-hint">头像、昵称与偏好保存在本地 SQLite；聊天记录经由本地核心读写，本页面不会上传个人资料。</p>
+          </section>
+        `;
+    }
+  }
+
+  private renderSettingsView(): string {
+    const active =
+      SETTINGS_MENU.find((item) => item.id === this.settingsSection) ?? SETTINGS_MENU[0];
+    return `
+      <section class="main-pane" aria-label="设置中心">
+        <header class="pane-header">
+          <div class="pane-header-left">
+            <button type="button" class="btn-secondary" id="btn-settings-back">← 我</button>
+            <div>
+              <h1 class="pane-title">设置</h1>
+              <div class="pane-subtitle">${escapeHtml(active.label)} · 更改会自动保存在本机</div>
+            </div>
+          </div>
+        </header>
+        <div class="settings-layout">
+          <nav class="settings-menu" aria-label="设置分类">
+            <div class="settings-menu-title">设置</div>
+            ${SETTINGS_MENU.map(
+              (item) => `
+                <button type="button" class="settings-menu-item" data-settings-section="${item.id}" aria-current="${item.id === this.settingsSection ? "page" : "false"}">
+                  <span aria-hidden="true">${item.icon}</span><span>${item.label}</span>
+                </button>
+              `,
+            ).join("")}
+          </nav>
+          <div class="page-scroll settings-content">${this.renderSettingsDetail()}</div>
         </div>
       </section>
+    `;
+  }
+
+  private renderConversationManagerDialog(): string {
+    const conv = this.conversations.find((item) => item.id === this.managedConvId);
+    if (!conv) return "";
+    const unread = this.hasUnread(conv);
+    return `
+      <dialog id="conv-manage-dialog" closedby="any" aria-labelledby="conv-manage-title">
+        <div class="manage-dialog-head">
+          <span class="avatar avatar-sm" aria-hidden="true">${escapeHtml(conv.title.slice(0, 1))}</span>
+          <div>
+            <h1 id="conv-manage-title" class="manage-dialog-title">${escapeHtml(conv.title)}</h1>
+            <p class="settings-hint">${escapeHtml(conversationTypeLabel(conv.type))} · 本地会话管理</p>
+          </div>
+        </div>
+        <div class="manage-dialog-options">
+          <button type="button" class="manage-option" data-manage-action="pin" data-manage-conv="${escapeHtml(conv.id)}">${conv.is_pinned ? "取消置顶" : "置顶会话"}</button>
+          <button type="button" class="manage-option" data-manage-action="mute" data-manage-conv="${escapeHtml(conv.id)}">${conv.muted_until_ms ? "恢复消息提醒" : "消息免打扰（24 小时）"}</button>
+          <button type="button" class="manage-option" data-manage-action="unread" data-manage-conv="${escapeHtml(conv.id)}">${unread ? "标为已读" : "标为未读"}</button>
+          <button type="button" class="manage-option manage-option-danger" data-manage-action="clear" data-manage-conv="${escapeHtml(conv.id)}">清空聊天记录</button>
+          <button type="button" class="manage-option manage-option-danger" data-manage-action="delete" data-manage-conv="${escapeHtml(conv.id)}">删除聊天</button>
+        </div>
+        <div class="dialog-actions">
+          <button type="button" class="btn-secondary" data-close-conv-manage>完成</button>
+        </div>
+      </dialog>
+    `;
+  }
+
+  private renderConversationConfirmDialog(): string {
+    const pending = this.pendingConversationAction;
+    if (!pending) return "";
+    const conv = this.conversations.find((item) => item.id === pending.conversationId);
+    const title = pending.action === "clear" ? "清空聊天记录" : "删除聊天";
+    const description =
+      pending.action === "clear"
+        ? `将清空与「${conv?.title ?? "该会话"}」的全部本地聊天记录和草稿，保留会话入口。此操作不可撤销，本地 FTS5 索引同步清除。`
+        : `将删除与「${conv?.title ?? "该会话"}」的会话、全部本地消息与草稿。此操作不可撤销，本地 FTS5 索引同步清除。`;
+    return `
+      <dialog id="conv-confirm-dialog" aria-labelledby="conv-confirm-title">
+        <h1 id="conv-confirm-title" class="manage-dialog-title">${title}</h1>
+        <p class="settings-hint">${escapeHtml(description)}</p>
+        <div class="dialog-actions">
+          <button type="button" class="btn-secondary" id="btn-conv-confirm-cancel">取消</button>
+          <button type="button" class="btn-danger" id="btn-conv-confirm-ok">确认${title}</button>
+        </div>
+      </dialog>
+    `;
+  }
+
+  private renderProfileEditDialog(): string {
+    return `
+      <dialog id="profile-edit-dialog" aria-labelledby="profile-edit-title">
+        <h1 id="profile-edit-title" class="manage-dialog-title">编辑个人资料</h1>
+        <form id="profile-form" novalidate>
+          <div class="profile-edit-avatar-row">
+            ${this.renderAvatar("avatar-xl avatar-xl-edit", "profile-avatar-preview")}
+            <div>
+              <label class="btn-secondary profile-avatar-picker" for="profile-avatar-input">选择图片</label>
+              <input id="profile-avatar-input" type="file" accept="image/png,image/jpeg,image/webp,image/gif" hidden />
+              <button type="button" class="link-btn" id="btn-profile-avatar-reset">恢复默认头像</button>
+              <p class="settings-hint">支持 PNG / JPG / WebP / GIF，建议 512 KiB 以内。</p>
+            </div>
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="profile-name-input">昵称</label>
+            <input id="profile-name-input" class="field-control" type="text" maxlength="32" placeholder="请输入昵称" required />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="profile-region-input">地区</label>
+            <input id="profile-region-input" class="field-control" type="text" maxlength="32" placeholder="例如：广东 深圳" />
+          </div>
+          <div class="field-row">
+            <label class="field-label" for="profile-signature-input">个性签名</label>
+            <input id="profile-signature-input" class="field-control" type="text" maxlength="80" placeholder="写一句想说的话" />
+          </div>
+          <p id="profile-form-error" class="form-error" role="alert"></p>
+          <div class="dialog-actions">
+            <button type="button" class="btn-secondary" id="btn-profile-cancel">取消</button>
+            <button type="submit" class="btn-primary">保存资料</button>
+          </div>
+        </form>
+      </dialog>
     `;
   }
 
@@ -780,6 +1371,8 @@ export class YusuoAppShell {
         return this.renderAiView();
       case "admin":
         return this.isSuperAdmin() ? this.renderAdminView() : this.renderChatMain();
+      case "me":
+        return this.renderMeView();
       case "settings":
         return this.renderSettingsView();
     }
@@ -794,6 +1387,7 @@ export class YusuoAppShell {
 
     const tlsShort =
       this.status?.tls_profile === "x25519-polarlac" ? "P-LAC" : "MLKEM";
+    const unreadTotal = this.totalUnreadCount();
 
     this.root.innerHTML = `
       <div class="yusuo-shell" data-view="${this.activeTab}" data-mobile-thread="${this.mobileInThread}">
@@ -802,6 +1396,7 @@ export class YusuoAppShell {
           <div class="nav-group">
             <button type="button" class="nav-btn" data-nav="chat" aria-current="${this.activeTab === "chat" ? "page" : "false"}">
               <span aria-hidden="true">💬</span><span>消息</span>
+              ${this.preferences.show_unread_badge && unreadTotal > 0 ? `<span class="nav-badge" aria-label="${unreadTotal} 条未读">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
             </button>
             <button type="button" class="nav-btn" data-nav="drive" aria-current="${this.activeTab === "drive" ? "page" : "false"}">
               <span aria-hidden="true">☁️</span><span>云盘</span>
@@ -816,8 +1411,8 @@ export class YusuoAppShell {
                    </button>`
                 : ""
             }
-            <button type="button" class="nav-btn" data-nav="settings" aria-current="${this.activeTab === "settings" ? "page" : "false"}">
-              <span aria-hidden="true">⚙️</span><span>设置</span>
+            <button type="button" class="nav-btn" data-nav="me" aria-current="${this.activeTab === "me" || this.activeTab === "settings" ? "page" : "false"}">
+              <span aria-hidden="true">👤</span><span>我</span>
             </button>
           </div>
           <button type="button" class="tls-rail-pill" id="btn-rail-tls" title="当前抗量子 TLS 传输栈，点击切换">
@@ -865,6 +1460,10 @@ export class YusuoAppShell {
         </div>
       </dialog>
 
+      ${this.renderProfileEditDialog()}
+      ${this.managedConvId ? this.renderConversationManagerDialog() : ""}
+      ${this.pendingConversationAction ? this.renderConversationConfirmDialog() : ""}
+
       ${this.toastText ? `<div class="toast-banner" role="status">${escapeHtml(this.toastText)}</div>` : ""}
     `;
 
@@ -888,11 +1487,117 @@ export class YusuoAppShell {
     });
   }
 
+  private bindProfileDialogEvents(): void {
+    const dialog = this.root.querySelector<HTMLDialogElement>("#profile-edit-dialog");
+    if (!dialog) return;
+    const form = dialog.querySelector<HTMLFormElement>("#profile-form");
+    const error = dialog.querySelector<HTMLElement>("#profile-form-error");
+    const nameInput = dialog.querySelector<HTMLInputElement>("#profile-name-input");
+    const signatureInput = dialog.querySelector<HTMLInputElement>("#profile-signature-input");
+    const regionInput = dialog.querySelector<HTMLInputElement>("#profile-region-input");
+    const avatarInput = dialog.querySelector<HTMLInputElement>("#profile-avatar-input");
+
+    dialog.addEventListener("close", () => {
+      this.pendingAvatarDataUrl = undefined;
+      if (error) error.textContent = "";
+    });
+
+    dialog
+      .querySelector<HTMLButtonElement>("#btn-profile-cancel")
+      ?.addEventListener("click", () => {
+        dialog.close();
+      });
+
+    dialog
+      .querySelector<HTMLButtonElement>("#btn-profile-avatar-reset")
+      ?.addEventListener("click", () => {
+        this.pendingAvatarDataUrl = null;
+        if (avatarInput) avatarInput.value = "";
+        this.setProfileDialogAvatarPreview(
+          null,
+          nameInput?.value || this.profile.display_name,
+        );
+      });
+
+    avatarInput?.addEventListener("change", () => {
+      const file = avatarInput.files?.[0];
+      if (!file) return;
+      const allowedTypes = new Set(["image/png", "image/jpeg", "image/webp", "image/gif"]);
+      if (!allowedTypes.has(file.type)) {
+        if (error) error.textContent = "头像仅支持 PNG、JPG、WebP 或 GIF 图片。";
+        avatarInput.value = "";
+        return;
+      }
+      if (file.size > 512 * 1024) {
+        if (error) error.textContent = "头像图片请控制在 512 KiB 以内。";
+        avatarInput.value = "";
+        return;
+      }
+      const reader = new FileReader();
+      reader.onload = () => {
+        if (typeof reader.result !== "string") {
+          if (error) error.textContent = "读取头像失败，请重试。";
+          return;
+        }
+        this.pendingAvatarDataUrl = reader.result;
+        if (error) error.textContent = "";
+        this.setProfileDialogAvatarPreview(
+          reader.result,
+          nameInput?.value || this.profile.display_name,
+        );
+      };
+      reader.onerror = () => {
+        if (error) error.textContent = "读取头像失败，请重试。";
+      };
+      reader.readAsDataURL(file);
+    });
+
+    nameInput?.addEventListener("input", () => {
+      const hasPreviewImage = dialog.querySelector("#profile-avatar-preview img") !== null;
+      if (!hasPreviewImage) {
+        this.setProfileDialogAvatarPreview(null, nameInput.value || this.profile.display_name);
+      }
+    });
+
+    form?.addEventListener("submit", async (event) => {
+      event.preventDefault();
+      if (!nameInput) return;
+      const displayName = nameInput.value.trim();
+      if (!displayName) {
+        if (error) error.textContent = "昵称不能为空。";
+        nameInput.focus();
+        return;
+      }
+      if (error) error.textContent = "";
+      try {
+        this.profile = await this.bridge.saveUserProfile({
+          display_name: displayName,
+          signature: signatureInput?.value.trim() ?? "",
+          region: regionInput?.value.trim() ?? "",
+          avatar_data_url:
+            this.pendingAvatarDataUrl === undefined
+              ? this.profile.avatar_data_url
+              : this.pendingAvatarDataUrl,
+        });
+        this.pendingAvatarDataUrl = undefined;
+        dialog.close();
+        await this.refreshAll();
+        this.showToast("个人资料已保存");
+      } catch (err) {
+        if (error) {
+          error.textContent = err instanceof Error ? err.message : String(err);
+        }
+      }
+    });
+  }
+
   private bindWorkspaceEvents(): void {
     // 导航切换
     this.root.querySelectorAll<HTMLButtonElement>("[data-nav]").forEach((btn) => {
       btn.addEventListener("click", () => {
         this.activeTab = btn.dataset.nav as ActiveTab;
+        this.managedConvId = null;
+        this.pendingConversationAction = null;
         if (this.activeTab === "chat") {
           this.mobileInThread = false;
         }
@@ -902,8 +1607,115 @@ export class YusuoAppShell {
 
     this.root.querySelector<HTMLButtonElement>("#btn-rail-tls")?.addEventListener("click", () => {
       this.activeTab = "settings";
+      this.settingsSection = "account";
       this.render();
     });
+
+    // 「我」与设置中心：个人资料、消息管理、通知偏好
+    this.root.querySelectorAll<HTMLButtonElement>("[data-open-settings]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.activeTab = "settings";
+        this.settingsSection = (btn.dataset.openSettings as SettingsSection) ?? "general";
+        this.managedConvId = null;
+        this.render();
+      });
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-settings-back")?.addEventListener("click", () => {
+      this.activeTab = "me";
+      this.render();
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-settings-section]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const section = btn.dataset.settingsSection as SettingsSection | undefined;
+        if (section) {
+          this.settingsSection = section;
+          this.render();
+        }
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-edit-profile]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.openProfileEditor();
+      });
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-mark-all-read")?.addEventListener("click", () => {
+      void this.markAllConversationsRead();
+    });
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-settings-mark-all-read")
+      ?.addEventListener("click", () => {
+        void this.markAllConversationsRead();
+      });
+
+    this.root.querySelectorAll<HTMLInputElement>("[data-pref-toggle]").forEach((input) => {
+      input.addEventListener("change", () => {
+        const key = input.dataset.prefToggle as keyof ClientPreferences | undefined;
+        if (key) {
+          void this.updatePreferences({ [key]: input.checked } as Partial<ClientPreferences>);
+        }
+      });
+    });
+
+    // 会话管理入口：消息列表 ⋯、右键菜单与设置中的会话清单
+    this.root.querySelectorAll<HTMLButtonElement>("[data-conv-menu]").forEach((btn) => {
+      btn.addEventListener("click", (event) => {
+        event.stopPropagation();
+        const cid = btn.dataset.convMenu;
+        if (cid) this.openConversationManager(cid);
+      });
+    });
+
+    const manageDialog = this.root.querySelector<HTMLDialogElement>("#conv-manage-dialog");
+    if (manageDialog) {
+      installDialogOutsideFallback(manageDialog);
+      manageDialog.querySelectorAll<HTMLButtonElement>("[data-manage-action]").forEach((btn) => {
+        btn.addEventListener("click", () => {
+          const action = btn.dataset.manageAction as ConversationAction | undefined;
+          const cid = btn.dataset.manageConv;
+          if (action && cid) void this.runConversationAction(action, cid);
+        });
+      });
+      manageDialog.querySelector<HTMLButtonElement>("[data-close-conv-manage]")?.addEventListener(
+        "click",
+        () => {
+          this.managedConvId = null;
+          this.render();
+        },
+      );
+      manageDialog.addEventListener("close", () => {
+        if (this.managedConvId) {
+          this.managedConvId = null;
+          this.render();
+        }
+      });
+    }
+
+    const confirmDialog = this.root.querySelector<HTMLDialogElement>("#conv-confirm-dialog");
+    if (confirmDialog) {
+      confirmDialog
+        .querySelector<HTMLButtonElement>("#btn-conv-confirm-cancel")
+        ?.addEventListener("click", () => {
+          this.pendingConversationAction = null;
+          this.render();
+        });
+      confirmDialog
+        .querySelector<HTMLButtonElement>("#btn-conv-confirm-ok")
+        ?.addEventListener("click", () => {
+          void this.executePendingConversationAction();
+        });
+      confirmDialog.addEventListener("close", () => {
+        if (this.pendingConversationAction) {
+          this.pendingConversationAction = null;
+          this.render();
+        }
+      });
+    }
+
+    this.bindProfileDialogEvents();
 
     // 移动端返回会话列表
     this.root.querySelector<HTMLButtonElement>("#btn-mobile-back")?.addEventListener("click", () => {
@@ -912,12 +1724,17 @@ export class YusuoAppShell {
     });
 
     // 会话选择
-    this.root.querySelectorAll<HTMLButtonElement>("[data-conv-id]").forEach((btn) => {
+    this.root.querySelectorAll<HTMLButtonElement>(".conv-item[data-conv-id]").forEach((btn) => {
       btn.addEventListener("click", () => {
         const cid = btn.dataset.convId;
         if (cid) {
           void this.selectConversation(cid);
         }
+      });
+      btn.addEventListener("contextmenu", (event) => {
+        event.preventDefault();
+        const cid = btn.dataset.convId;
+        if (cid) this.openConversationManager(cid);
       });
     });
 
@@ -1006,6 +1823,17 @@ export class YusuoAppShell {
             refreshed.focus();
             refreshed.setSelectionRange(pos, pos);
           }
+        }
+      });
+      composer.addEventListener("keydown", (event) => {
+        if (event.key !== "Enter" || event.isComposing) return;
+        const hasModifier = event.ctrlKey || event.metaKey;
+        const shouldSend = this.preferences.enter_to_send
+          ? !event.shiftKey && !event.altKey
+          : hasModifier && !event.shiftKey;
+        if (shouldSend) {
+          event.preventDefault();
+          this.root.querySelector<HTMLFormElement>("#composer-form")?.requestSubmit();
         }
       });
     }

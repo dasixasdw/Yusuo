@@ -18,9 +18,10 @@ use uuid::Uuid;
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation, LocalMessage,
-    LocalSendStatus, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
-    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MOBILE_LRU_CAP_BYTES,
+    ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
+    LocalMessage, LocalSendStatus, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
+    TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES,
+    MOBILE_LRU_CAP_BYTES,
 };
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
@@ -254,6 +255,40 @@ impl YusuoCore {
     /// 获取全部本地非空会话草稿。
     pub fn list_drafts(&self) -> CoreResult<Vec<ConversationDraft>> {
         self.store.list_drafts()
+    }
+
+    /// 读取本地个人资料（未设置时返回默认昵称，不依赖云端登录态）。
+    pub fn get_user_profile(&self) -> CoreResult<UserProfile> {
+        self.store.get_user_profile()
+    }
+
+    /// 校验并保存本地个人资料，返回裁剪空白后的最终资料。
+    pub fn save_user_profile(&self, profile: &UserProfile) -> CoreResult<UserProfile> {
+        self.store.save_user_profile(profile)
+    }
+
+    /// 读取客户端本地偏好设置。
+    pub fn get_client_preferences(&self) -> CoreResult<ClientPreferences> {
+        self.store.get_client_preferences()
+    }
+
+    /// 保存客户端本地偏好设置并返回规范化后的最终值。
+    pub fn save_client_preferences(
+        &self,
+        preferences: &ClientPreferences,
+    ) -> CoreResult<ClientPreferences> {
+        self.store.save_client_preferences(preferences)?;
+        Ok(*preferences)
+    }
+
+    /// 清空单个会话的消息、草稿和摘要计数，但保留会话本身。
+    pub fn clear_conversation_messages(&self, conversation_id: &str) -> CoreResult<usize> {
+        self.store.clear_conversation_messages(conversation_id)
+    }
+
+    /// 从本地删除会话及其全部消息与草稿。
+    pub fn delete_conversation(&self, conversation_id: &str) -> CoreResult<bool> {
+        self.store.delete_conversation(conversation_id)
     }
 
     /// 客户端发送状态机：先原子落本地 SQLite (`sending`)，在线时上送云端转 `sent`，失败标记 `failed` 可一键重发。

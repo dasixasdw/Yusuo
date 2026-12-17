@@ -14,8 +14,9 @@ use chrono::Utc;
 use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use yusuo_core::{
-    ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation, LocalMessage, PlatformKind,
-    SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, YusuoCore,
+    ClientPreferences, ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation,
+    LocalMessage, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult,
+    UserProfile, YusuoCore,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -36,8 +37,19 @@ struct ClientAppState {
 struct UpdatePrefsInput {
     conversation_id: String,
     is_pinned: Option<bool>,
-    muted_until_ms: Option<Option<i64>>,
+    muted_until_ms: Option<i64>,
+    clear_muted: Option<bool>,
     marked_unread: Option<bool>,
+}
+
+fn resolved_muted_until(input: &UpdatePrefsInput) -> Option<Option<i64>> {
+    // WHY: Tauri IPC JSON 的 null 无法区分 Option<Option<i64>> 的「不更新」与「清空」；
+    // 使用显式 clear_muted 标志保证「恢复提醒」能真正把 muted_until_ms 置空。
+    if input.clear_muted.unwrap_or(false) {
+        Some(None)
+    } else {
+        input.muted_until_ms.map(Some)
+    }
 }
 
 fn map_err(err: yusuo_core::CoreError) -> String {
@@ -118,19 +130,71 @@ fn list_drafts(state: State<'_, ClientAppState>) -> Result<Vec<ConversationDraft
 }
 
 #[tauri::command]
+fn get_user_profile(state: State<'_, ClientAppState>) -> Result<UserProfile, String> {
+    state.core.get_user_profile().map_err(map_err)
+}
+
+#[tauri::command]
+fn save_user_profile(
+    state: State<'_, ClientAppState>,
+    profile: UserProfile,
+) -> Result<UserProfile, String> {
+    state.core.save_user_profile(&profile).map_err(map_err)
+}
+
+#[tauri::command]
+fn get_client_preferences(state: State<'_, ClientAppState>) -> Result<ClientPreferences, String> {
+    state.core.get_client_preferences().map_err(map_err)
+}
+
+#[tauri::command]
+fn save_client_preferences(
+    state: State<'_, ClientAppState>,
+    preferences: ClientPreferences,
+) -> Result<ClientPreferences, String> {
+    state
+        .core
+        .save_client_preferences(&preferences)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn update_conversation_prefs(
     state: State<'_, ClientAppState>,
     input: UpdatePrefsInput,
 ) -> Result<(), String> {
+    let muted_until_ms = resolved_muted_until(&input);
     state
         .core
         .store()
         .update_conversation_prefs(
             &input.conversation_id,
             input.is_pinned,
-            input.muted_until_ms,
+            muted_until_ms,
             input.marked_unread,
         )
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn clear_conversation_messages(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+) -> Result<usize, String> {
+    state
+        .core
+        .clear_conversation_messages(&conversation_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn delete_conversation(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .delete_conversation(&conversation_id)
         .map_err(map_err)
 }
 
@@ -341,10 +405,16 @@ pub fn run() {
             list_conversations,
             list_messages,
             send_message,
+            delete_conversation,
+            clear_conversation_messages,
             recall_message,
             search_messages,
             set_draft,
             list_drafts,
+            get_user_profile,
+            save_user_profile,
+            get_client_preferences,
+            save_client_preferences,
             update_conversation_prefs,
             switch_tls_profile,
             clear_media_cache,
@@ -357,5 +427,39 @@ pub fn run() {
 
     if let Err(err) = builder.run(tauri::generate_context!()) {
         eprintln!("Yusuo Tauri runtime exited with error: {err}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{resolved_muted_until, UpdatePrefsInput};
+
+    fn base_input() -> UpdatePrefsInput {
+        UpdatePrefsInput {
+            conversation_id: "conv-test".to_string(),
+            is_pinned: None,
+            muted_until_ms: None,
+            clear_muted: None,
+            marked_unread: None,
+        }
+    }
+
+    #[test]
+    fn muted_preferences_distinguish_clear_from_no_change() {
+        assert_eq!(resolved_muted_until(&base_input()), None);
+        assert_eq!(
+            resolved_muted_until(&UpdatePrefsInput {
+                muted_until_ms: Some(123),
+                ..base_input()
+            }),
+            Some(Some(123))
+        );
+        assert_eq!(
+            resolved_muted_until(&UpdatePrefsInput {
+                clear_muted: Some(true),
+                ..base_input()
+            }),
+            Some(None)
+        );
     }
 }

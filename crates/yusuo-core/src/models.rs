@@ -193,6 +193,56 @@ pub struct ConversationDraft {
     pub updated_at_ms: i64,
 }
 
+/// 本地个人资料（与云端账号解耦，优先保证离线可用与隐私留在本机）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserProfile {
+    /// 展示昵称（必填，最多 32 个字符）。
+    pub display_name: String,
+    /// 个性签名（最多 80 个字符）。
+    pub signature: String,
+    /// 所在地区（最多 32 个字符）。
+    pub region: String,
+    /// 头像图片的 Data URL（仅允许 png/jpeg/webp/gif，最大 512 KiB）。
+    pub avatar_data_url: Option<String>,
+}
+
+impl Default for UserProfile {
+    fn default() -> Self {
+        Self {
+            display_name: "语梭用户".to_string(),
+            signature: String::new(),
+            region: String::new(),
+            avatar_data_url: None,
+        }
+    }
+}
+
+/// 客户端本地偏好设置（设置中心修改后立即持久化并影响界面行为）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ClientPreferences {
+    /// 输入框按 Enter 发送、Shift+Enter 换行；关闭后改用 Ctrl/Cmd+Enter 发送。
+    pub enter_to_send: bool,
+    /// 会话列表未读会话是否展示消息内容预览；关闭后仅展示「有新消息」。
+    pub show_message_preview: bool,
+    /// 打开会话时是否自动清除未读与 @ 我 提醒。
+    pub auto_mark_read_on_open: bool,
+    /// 主导航「消息」是否展示未读汇总数字。
+    pub show_unread_badge: bool,
+}
+
+impl Default for ClientPreferences {
+    fn default() -> Self {
+        Self {
+            enter_to_send: true,
+            show_message_preview: true,
+            auto_mark_read_on_open: true,
+            show_unread_badge: true,
+        }
+    }
+}
+
 /// 本地媒体 LRU 磁盘缓存统计。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LruCacheStats {

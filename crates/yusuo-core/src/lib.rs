@@ -14,9 +14,10 @@ pub mod sync;
 pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
-    ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation, LocalMessage,
-    LocalSendStatus, LruCacheStats, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
-    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MOBILE_LRU_CAP_BYTES,
+    ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
+    LocalMessage, LocalSendStatus, LruCacheStats, PlatformKind, SearchHit, SearchQuery,
+    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
+    MOBILE_LRU_CAP_BYTES,
 };
 
 #[cfg(test)]

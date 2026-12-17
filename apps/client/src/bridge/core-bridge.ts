@@ -79,6 +79,20 @@ export interface SearchHit {
   snippet: string;
 }
 
+export interface UserProfile {
+  display_name: string;
+  signature: string;
+  region: string;
+  avatar_data_url: string | null;
+}
+
+export interface ClientPreferences {
+  enter_to_send: boolean;
+  show_message_preview: boolean;
+  auto_mark_read_on_open: boolean;
+  show_unread_badge: boolean;
+}
+
 export interface ConversationDraft {
   conversation_id: string;
   draft_text: string;
@@ -94,6 +108,10 @@ export interface TlsSwitchResult {
 export interface CoreBridge {
   readonly isTauriRuntime: boolean;
   getSystemStatus(): Promise<SystemStatus>;
+  getUserProfile(): Promise<UserProfile>;
+  saveUserProfile(profile: UserProfile): Promise<UserProfile>;
+  getClientPreferences(): Promise<ClientPreferences>;
+  saveClientPreferences(preferences: ClientPreferences): Promise<ClientPreferences>;
   listConversations(): Promise<LocalConversation[]>;
   listMessages(conversationId: string, limit?: number): Promise<LocalMessage[]>;
   sendMessage(conversationId: string, content: string): Promise<LocalMessage>;
@@ -108,6 +126,8 @@ export interface CoreBridge {
     conversationId: string,
     prefs: { is_pinned?: boolean; muted_until_ms?: number | null; marked_unread?: boolean },
   ): Promise<void>;
+  clearConversationMessages(conversationId: string): Promise<number>;
+  deleteConversation(conversationId: string): Promise<boolean>;
   switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult>;
   clearMediaCache(): Promise<number>;
 }
@@ -122,6 +142,22 @@ class TauriCoreBridge implements CoreBridge {
 
   public getSystemStatus(): Promise<SystemStatus> {
     return invoke<SystemStatus>("get_system_status");
+  }
+
+  public getUserProfile(): Promise<UserProfile> {
+    return invoke<UserProfile>("get_user_profile");
+  }
+
+  public saveUserProfile(profile: UserProfile): Promise<UserProfile> {
+    return invoke<UserProfile>("save_user_profile", { profile });
+  }
+
+  public getClientPreferences(): Promise<ClientPreferences> {
+    return invoke<ClientPreferences>("get_client_preferences");
+  }
+
+  public saveClientPreferences(preferences: ClientPreferences): Promise<ClientPreferences> {
+    return invoke<ClientPreferences>("save_client_preferences", { preferences });
   }
 
   public listConversations(): Promise<LocalConversation[]> {
@@ -204,14 +240,33 @@ class TauriCoreBridge implements CoreBridge {
     conversationId: string,
     prefs: { is_pinned?: boolean; muted_until_ms?: number | null; marked_unread?: boolean },
   ): Promise<void> {
+    const input: {
+      conversation_id: string;
+      is_pinned: boolean | null;
+      muted_until_ms?: number;
+      clear_muted?: boolean;
+      marked_unread: boolean | null;
+    } = {
+      conversation_id: conversationId,
+      is_pinned: prefs.is_pinned ?? null,
+      marked_unread: prefs.marked_unread ?? null,
+    };
+    if (prefs.muted_until_ms === null) {
+      input.clear_muted = true;
+    } else if (prefs.muted_until_ms !== undefined) {
+      input.muted_until_ms = prefs.muted_until_ms;
+    }
     return invoke<void>("update_conversation_prefs", {
-      input: {
-        conversation_id: conversationId,
-        is_pinned: prefs.is_pinned ?? null,
-        muted_until_ms: prefs.muted_until_ms !== undefined ? prefs.muted_until_ms : null,
-        marked_unread: prefs.marked_unread ?? null,
-      },
+      input,
     });
+  }
+
+  public clearConversationMessages(conversationId: string): Promise<number> {
+    return invoke<number>("clear_conversation_messages", { conversationId });
+  }
+
+  public deleteConversation(conversationId: string): Promise<boolean> {
+    return invoke<boolean>("delete_conversation", { conversationId });
   }
 
   public switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult> {
@@ -233,6 +288,18 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   private currentUsername = "alice";
   // SECURITY: 默认以普通用户身份预览，仅 super_admin 角色才可见超级管理员控制面板
   private currentRole: "user" | "super_admin" = "user";
+  private profile: UserProfile = {
+    display_name: "语梭用户",
+    signature: "本地优先，安全沟通。",
+    region: "广东 深圳",
+    avatar_data_url: null,
+  };
+  private preferences: ClientPreferences = {
+    enter_to_send: true,
+    show_message_preview: true,
+    auto_mark_read_on_open: true,
+    show_unread_badge: true,
+  };
   private cacheBytes = 148 * 1024 * 1024;
   private cacheItems = 34;
   private drafts = new Map<string, ConversationDraft>();
@@ -364,6 +431,45 @@ class BrowserPreviewCoreBridge implements CoreBridge {
         created_at_ms: now - 3_600_000,
       },
     ];
+  }
+
+  public async getUserProfile(): Promise<UserProfile> {
+    return { ...this.profile };
+  }
+
+  public async saveUserProfile(profile: UserProfile): Promise<UserProfile> {
+    const displayName = profile.display_name.trim();
+    if (!displayName) throw new Error("昵称不能为空");
+    if ([...displayName].length > 32) throw new Error("昵称最多 32 个字符");
+    const signature = profile.signature.trim();
+    if ([...signature].length > 80) throw new Error("个性签名最多 80 个字符");
+    const region = profile.region.trim();
+    if ([...region].length > 32) throw new Error("地区最多 32 个字符");
+    const avatar = profile.avatar_data_url?.trim() || null;
+    if (avatar && !/^data:image\/(png|jpeg|webp|gif);base64,/.test(avatar)) {
+      throw new Error("头像仅支持 png、jpeg、webp 或 gif 图片");
+    }
+    if (avatar && avatar.length > 720_000) {
+      throw new Error("头像图片过大，请选择 512 KiB 以内的图片");
+    }
+    this.profile = {
+      display_name: displayName,
+      signature,
+      region,
+      avatar_data_url: avatar,
+    };
+    return { ...this.profile };
+  }
+
+  public async getClientPreferences(): Promise<ClientPreferences> {
+    return { ...this.preferences };
+  }
+
+  public async saveClientPreferences(
+    preferences: ClientPreferences,
+  ): Promise<ClientPreferences> {
+    this.preferences = { ...preferences };
+    return { ...this.preferences };
   }
 
   public async getSystemStatus(): Promise<SystemStatus> {
@@ -566,6 +672,31 @@ class BrowserPreviewCoreBridge implements CoreBridge {
     if (prefs.is_pinned !== undefined) conv.is_pinned = prefs.is_pinned;
     if (prefs.muted_until_ms !== undefined) conv.muted_until_ms = prefs.muted_until_ms;
     if (prefs.marked_unread !== undefined) conv.marked_unread = prefs.marked_unread;
+  }
+
+  public async clearConversationMessages(conversationId: string): Promise<number> {
+    const conv = this.conversations.find((c) => c.id === conversationId);
+    if (!conv) throw new Error("会话不存在或已被删除");
+    const before = this.messages.length;
+    this.messages = this.messages.filter((m) => m.conversation_id !== conversationId);
+    this.drafts.delete(conversationId);
+    conv.unread_count = 0;
+    conv.has_mention = false;
+    conv.marked_unread = false;
+    conv.last_seq = 0;
+    conv.last_read_seq = 0;
+    conv.last_message_preview = null;
+    conv.last_message_at_ms = null;
+    return before - this.messages.length;
+  }
+
+  public async deleteConversation(conversationId: string): Promise<boolean> {
+    const index = this.conversations.findIndex((c) => c.id === conversationId);
+    if (index < 0) return false;
+    this.conversations.splice(index, 1);
+    this.messages = this.messages.filter((m) => m.conversation_id !== conversationId);
+    this.drafts.delete(conversationId);
+    return true;
   }
 
   public async switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult> {

@@ -14,9 +14,11 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage, LocalSendStatus,
-    SearchHit, SearchQuery, TlsProfile,
+    ClientPreferences, ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage,
+    LocalSendStatus, SearchHit, SearchQuery, TlsProfile, UserProfile,
 };
+
+const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
 
 /// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
 #[derive(Clone)]
@@ -253,6 +255,81 @@ impl LocalStore {
         Ok(())
     }
 
+    // -------------------- 本地个人资料与客户端偏好 --------------------
+
+    /// 读取本地个人资料；从未设置时返回默认资料，不依赖云端登录态。
+    pub fn get_user_profile(&self) -> CoreResult<UserProfile> {
+        match self.get_config("user_profile")? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(UserProfile::default()),
+        }
+    }
+
+    /// 校验、裁剪空白并持久化本地个人资料。
+    pub fn save_user_profile(&self, profile: &UserProfile) -> CoreResult<UserProfile> {
+        let display_name = profile.display_name.trim();
+        if display_name.is_empty() {
+            return Err(CoreError::Validation("昵称不能为空".to_string()));
+        }
+        if display_name.chars().count() > 32 {
+            return Err(CoreError::Validation("昵称最多 32 个字符".to_string()));
+        }
+        let signature = profile.signature.trim();
+        if signature.chars().count() > 80 {
+            return Err(CoreError::Validation("个性签名最多 80 个字符".to_string()));
+        }
+        let region = profile.region.trim();
+        if region.chars().count() > 32 {
+            return Err(CoreError::Validation("地区最多 32 个字符".to_string()));
+        }
+        let avatar_data_url = match profile.avatar_data_url.as_deref().map(str::trim) {
+            None | Some("") => None,
+            Some(value) => {
+                let allowed_prefixes = [
+                    "data:image/png;base64,",
+                    "data:image/jpeg;base64,",
+                    "data:image/webp;base64,",
+                    "data:image/gif;base64,",
+                ];
+                if !allowed_prefixes
+                    .iter()
+                    .any(|prefix| value.starts_with(prefix))
+                {
+                    return Err(CoreError::Validation(
+                        "头像仅支持 png、jpeg、webp 或 gif 图片".to_string(),
+                    ));
+                }
+                if value.len() > MAX_PROFILE_AVATAR_DATA_URL_LEN {
+                    return Err(CoreError::Validation(
+                        "头像图片过大，请选择 512 KiB 以内的图片".to_string(),
+                    ));
+                }
+                Some(value.to_string())
+            }
+        };
+        let normalized = UserProfile {
+            display_name: display_name.to_string(),
+            signature: signature.to_string(),
+            region: region.to_string(),
+            avatar_data_url,
+        };
+        self.set_config("user_profile", &serde_json::to_string(&normalized)?)?;
+        Ok(normalized)
+    }
+
+    /// 读取客户端本地偏好设置，未配置时返回默认值。
+    pub fn get_client_preferences(&self) -> CoreResult<ClientPreferences> {
+        match self.get_config("client_preferences")? {
+            Some(raw) => Ok(serde_json::from_str(&raw)?),
+            None => Ok(ClientPreferences::default()),
+        }
+    }
+
+    /// 持久化客户端本地偏好设置。
+    pub fn save_client_preferences(&self, preferences: &ClientPreferences) -> CoreResult<()> {
+        self.set_config("client_preferences", &serde_json::to_string(preferences)?)
+    }
+
     // -------------------- 会话与草稿 --------------------
 
     /// 幂等写入或更新本地会话摘要。
@@ -422,6 +499,70 @@ impl LocalStore {
             out.push(item?);
         }
         Ok(out)
+    }
+
+    /// 清空指定会话的全部消息与草稿并重置摘要计数；会话本身保留（类似微信「清空聊天记录」）。
+    pub fn clear_conversation_messages(&self, conversation_id: &str) -> CoreResult<usize> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_conversations WHERE id = ?1)",
+            params![conversation_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Err(CoreError::NotFound("会话不存在或已被删除".to_string()));
+        }
+        let deleted = tx.execute(
+            "DELETE FROM local_messages WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM conversation_drafts WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        tx.execute(
+            "UPDATE local_conversations
+             SET unread_count = 0,
+                 has_mention = 0,
+                 marked_unread = 0,
+                 last_seq = 0,
+                 last_read_seq = 0,
+                 last_message_preview = NULL,
+                 last_message_at_ms = NULL
+             WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        tx.commit()?;
+        Ok(deleted)
+    }
+
+    /// 删除指定会话及其全部本地消息、草稿与 FTS5 索引记录（类似微信「删除聊天」）。
+    pub fn delete_conversation(&self, conversation_id: &str) -> CoreResult<bool> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let exists: i64 = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM local_conversations WHERE id = ?1)",
+            params![conversation_id],
+            |row| row.get(0),
+        )?;
+        if exists == 0 {
+            return Ok(false);
+        }
+        tx.execute(
+            "DELETE FROM local_messages WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM conversation_drafts WHERE conversation_id = ?1",
+            params![conversation_id],
+        )?;
+        tx.execute(
+            "DELETE FROM local_conversations WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        tx.commit()?;
+        Ok(true)
     }
 
     // -------------------- 消息存储、发送状态机与批量入库 --------------------
@@ -915,5 +1056,163 @@ impl LocalStore {
         tx.execute("DELETE FROM media_cache_entries", [])?;
         tx.commit()?;
         Ok(paths)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_conversation() -> LocalConversation {
+        LocalConversation {
+            id: "conv-manage-test".to_string(),
+            conv_type: "group".to_string(),
+            title: "管理测试群".to_string(),
+            is_pinned: false,
+            muted_until_ms: None,
+            marked_unread: true,
+            unread_count: 2,
+            has_mention: true,
+            last_seq: 2,
+            last_read_seq: 0,
+            last_message_preview: Some("待清空的消息".to_string()),
+            last_message_at_ms: Some(2),
+            e2ee_enabled: false,
+        }
+    }
+
+    fn sample_message(id: &str, seq: i64, content: &str) -> LocalMessage {
+        LocalMessage {
+            id: id.to_string(),
+            conversation_id: "conv-manage-test".to_string(),
+            seq: Some(seq),
+            client_msg_id: format!("client-{id}"),
+            sender_id: "self".to_string(),
+            sender_name: "我".to_string(),
+            msg_type: "text".to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{seq}:0"),
+            local_status: "sent".to_string(),
+            content_plain: Some(content.to_string()),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: seq,
+            attachment_json: None,
+        }
+    }
+
+    #[test]
+    fn profile_preferences_roundtrip_and_validation() -> Result<(), Box<dyn std::error::Error>> {
+        let store = LocalStore::open_in_memory()?;
+        assert_eq!(store.get_user_profile()?, UserProfile::default());
+        assert_eq!(
+            store.get_client_preferences()?,
+            ClientPreferences::default()
+        );
+
+        let saved = store.save_user_profile(&UserProfile {
+            display_name: "  小语  ".to_string(),
+            signature: "  保持好奇  ".to_string(),
+            region: "  深圳  ".to_string(),
+            avatar_data_url: Some("data:image/png;base64,AAAA".to_string()),
+        })?;
+        assert_eq!(saved.display_name, "小语");
+        assert_eq!(saved.signature, "保持好奇");
+        assert_eq!(saved.region, "深圳");
+        assert_eq!(store.get_user_profile()?, saved);
+        assert!(store
+            .save_user_profile(&UserProfile {
+                display_name: "   ".to_string(),
+                ..UserProfile::default()
+            })
+            .is_err());
+        assert!(store
+            .save_user_profile(&UserProfile {
+                avatar_data_url: Some("https://example.com/avatar.png".to_string()),
+                ..UserProfile::default()
+            })
+            .is_err());
+
+        let changed = ClientPreferences {
+            enter_to_send: false,
+            show_message_preview: false,
+            auto_mark_read_on_open: false,
+            show_unread_badge: false,
+        };
+        store.save_client_preferences(&changed)?;
+        assert_eq!(store.get_client_preferences()?, changed);
+        Ok(())
+    }
+
+    #[test]
+    fn clear_and_delete_conversation_remove_messages_drafts_and_fts(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let store = LocalStore::open_in_memory()?;
+        store.upsert_conversation(&sample_conversation())?;
+        store.update_conversation_prefs("conv-manage-test", None, Some(Some(123_456)), None)?;
+        let muted = store
+            .list_conversations()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| std::io::Error::other("muted conversation disappeared"))?;
+        assert_eq!(muted.muted_until_ms, Some(123_456));
+        store.update_conversation_prefs("conv-manage-test", None, Some(None), None)?;
+        let unmuted = store
+            .list_conversations()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| std::io::Error::other("unmuted conversation disappeared"))?;
+        assert_eq!(unmuted.muted_until_ms, None);
+        store.upsert_messages_batch(&[
+            sample_message("msg-1", 1, "部署脚本检索测试"),
+            sample_message("msg-2", 2, "另一条消息"),
+        ])?;
+        store.set_draft("conv-manage-test", "尚未发送的草稿")?;
+        assert_eq!(
+            store
+                .search_messages(&SearchQuery {
+                    q: "部署脚本".to_string(),
+                    ..SearchQuery::default()
+                })?
+                .len(),
+            1
+        );
+
+        assert_eq!(store.clear_conversation_messages("conv-manage-test")?, 2);
+        assert!(store.list_messages("conv-manage-test", 100)?.is_empty());
+        assert!(store.get_draft("conv-manage-test")?.is_none());
+        assert!(store
+            .search_messages(&SearchQuery {
+                q: "部署脚本".to_string(),
+                ..SearchQuery::default()
+            })?
+            .is_empty());
+        let cleared = store
+            .list_conversations()?
+            .into_iter()
+            .next()
+            .ok_or_else(|| std::io::Error::other("cleared conversation disappeared"))?;
+        assert_eq!(cleared.last_seq, 0);
+        assert_eq!(cleared.unread_count, 0);
+        assert!(!cleared.has_mention);
+        assert!(cleared.last_message_preview.is_none());
+        assert!(store.clear_conversation_messages("missing").is_err());
+
+        store.upsert_conversation(&sample_conversation())?;
+        store.upsert_messages_batch(&[sample_message("msg-3", 1, "将随会话一起删除")])?;
+        store.set_draft("conv-manage-test", "草稿也要删除")?;
+        assert!(store.delete_conversation("conv-manage-test")?);
+        assert!(store.list_conversations()?.is_empty());
+        assert!(store.list_messages("conv-manage-test", 100)?.is_empty());
+        assert!(store.get_draft("conv-manage-test")?.is_none());
+        assert!(store
+            .search_messages(&SearchQuery {
+                q: "一起删除".to_string(),
+                ..SearchQuery::default()
+            })?
+            .is_empty());
+        assert!(!store.delete_conversation("conv-manage-test")?);
+        Ok(())
     }
 }
