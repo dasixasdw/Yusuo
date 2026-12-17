@@ -2133,3 +2133,280 @@ dialog#profile-edit-dialog {
     border-end-end-radius: 0;
   }
 }
+
+/* ==================== GIF 动图标记、自定义表情包与输入框上方表情包面板 ==================== */
+
+.att-image-btn,
+.msg-sticker-btn,
+.sticker-send-btn {
+  position: relative;
+}
+
+.gif-badge {
+  position: absolute;
+  inset-inline-start: 8px;
+  inset-block-end: 8px;
+  z-index: 1;
+  padding: 0.08rem 0.34rem;
+  border-radius: 4px;
+  background: rgba(4, 10, 23, 0.78);
+  color: #ffffff;
+  font-size: 0.62rem;
+  font-weight: 700;
+  letter-spacing: 0.06em;
+  line-height: 1.45;
+  pointer-events: none;
+  backdrop-filter: blur(4px);
+}
+
+.msg-row.is-sticker {
+  max-inline-size: min(230px, 72%);
+}
+
+.msg-row.is-sticker .msg-bubble,
+.msg-row.is-sticker.is-self .msg-bubble {
+  padding: 0;
+  border-color: transparent;
+  border-radius: var(--radius-md);
+  background: transparent;
+}
+
+.msg-sticker-btn {
+  display: block;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-md);
+  background: transparent;
+  cursor: zoom-in;
+}
+
+.msg-sticker-img {
+  display: block;
+  inline-size: auto;
+  block-size: auto;
+  max-inline-size: min(180px, 55vw);
+  max-block-size: 180px;
+  border-radius: var(--radius-md);
+  object-fit: contain;
+}
+
+.msg-sticker-btn:hover .msg-sticker-img {
+  filter: brightness(1.06);
+}
+
+.msg-sticker-loading {
+  display: inline-block;
+  padding: 0.45rem 0.65rem;
+  border: 1px dashed var(--border-hairline);
+  border-radius: var(--radius-md);
+  color: var(--text-muted);
+  font-size: 0.8rem;
+}
+
+.sticker-gif-badge {
+  inset-inline-start: 8px;
+  inset-block-end: 8px;
+}
+
+.sticker-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 0.55rem;
+  max-block-size: 280px;
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  margin: 0 1.15rem 0.45rem;
+  padding: 0.65rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg-subtle) 88%, transparent);
+  scrollbar-width: thin;
+}
+
+.sticker-panel-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+}
+
+.sticker-panel-heading {
+  display: flex;
+  align-items: baseline;
+  flex-wrap: wrap;
+  gap: 0.5rem;
+  min-inline-size: 0;
+}
+
+.sticker-panel-title {
+  font-size: 0.85rem;
+  color: var(--text-primary);
+}
+
+.sticker-panel-hint {
+  font-size: 0.72rem;
+  color: var(--text-muted);
+}
+
+.sticker-panel-close {
+  flex-shrink: 0;
+  min-block-size: 26px;
+  padding: 0.12rem 0.5rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: 999px;
+  background: transparent;
+  color: var(--text-muted);
+  font-size: 0.7rem;
+}
+
+.sticker-panel-close:hover {
+  border-color: var(--accent-brand);
+  color: var(--accent-brand);
+}
+
+.sticker-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(78px, 1fr));
+  gap: 0.55rem;
+  align-content: start;
+}
+
+.sticker-tile {
+  position: relative;
+  aspect-ratio: 1;
+  min-inline-size: 0;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+}
+
+.sticker-tile:hover,
+.sticker-tile:focus-within {
+  border-color: var(--accent-brand);
+}
+
+.sticker-send-btn {
+  display: grid;
+  place-items: center;
+  inline-size: 100%;
+  block-size: 100%;
+  min-block-size: 0;
+  padding: 0.3rem;
+  overflow: hidden;
+  border: 0;
+  border-radius: inherit;
+  background: transparent;
+  cursor: pointer;
+}
+
+.sticker-thumb {
+  display: block;
+  inline-size: auto;
+  block-size: auto;
+  max-inline-size: 100%;
+  max-block-size: 100%;
+  border-radius: calc(var(--radius-md) - 2px);
+  object-fit: contain;
+}
+
+.sticker-missing {
+  display: grid;
+  place-items: center;
+  block-size: 100%;
+  color: var(--text-muted);
+  font-size: 1.4rem;
+}
+
+.sticker-remove-btn {
+  position: absolute;
+  inset-block-start: -7px;
+  inset-inline-end: -7px;
+  display: grid;
+  place-items: center;
+  inline-size: 23px;
+  block-size: 23px;
+  min-block-size: 23px;
+  padding: 0;
+  border: 1px solid var(--border-strong);
+  border-radius: 50%;
+  background: var(--bg-surface);
+  color: var(--text-muted);
+  font-size: 1rem;
+  line-height: 1;
+  opacity: 0;
+  transition: opacity 120ms ease;
+}
+
+.sticker-tile:hover .sticker-remove-btn,
+.sticker-tile:focus-within .sticker-remove-btn,
+.sticker-send-btn:hover + .sticker-remove-btn {
+  opacity: 1;
+}
+
+.sticker-remove-btn:hover {
+  border-color: var(--accent-danger);
+  color: var(--accent-danger);
+}
+
+.sticker-empty {
+  display: flex;
+  align-items: center;
+  gap: 0.65rem;
+  padding: 0.35rem 0.25rem 0.55rem;
+  color: var(--text-secondary);
+}
+
+.sticker-empty-icon {
+  font-size: 1.5rem;
+}
+
+.sticker-empty strong {
+  display: block;
+  margin-block-end: 0.15rem;
+  font-size: 0.82rem;
+}
+
+.sticker-empty p {
+  margin: 0;
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  line-height: 1.45;
+}
+
+.sticker-count {
+  margin-inline-start: 0.1rem;
+  padding: 0 0.32rem;
+  border-radius: 999px;
+  background: var(--bg-subtle);
+  font-family: var(--font-mono);
+  font-size: 0.68rem;
+}
+
+.composer-toolbar-hint {
+  margin-inline-start: auto;
+  overflow: hidden;
+  color: var(--text-muted);
+  font-size: 0.74rem;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+@media (hover: none) {
+  .sticker-remove-btn {
+    opacity: 1;
+  }
+}
+
+@container shell (inline-size <= 860px) {
+  .composer-toolbar-hint {
+    display: none;
+  }
+
+  .composer-toolbar {
+    flex-wrap: wrap;
+  }
+
+  .sticker-panel {
+    margin-inline: 0.65rem;
+  }
+}

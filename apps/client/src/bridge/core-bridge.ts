@@ -53,6 +53,7 @@ export interface AttachmentMeta {
   size_bytes: number;
   sha256: string;
   object_id: string;
+  sticker_id?: string | null;
 }
 
 export interface LocalMessage {
@@ -83,6 +84,20 @@ export interface MessageReaction {
 
 export interface SendMessageOptions {
   mentionsJson?: string | null;
+  replyToMessageId?: string | null;
+}
+
+export interface LocalSticker {
+  id: string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  created_at_ms: number;
+  last_used_at_ms: number | null;
+}
+
+export interface SendStickerOptions {
   replyToMessageId?: string | null;
 }
 
@@ -134,6 +149,15 @@ export interface CoreBridge {
   toggleMessageReaction(messageId: string, emoji: string): Promise<MessageReaction[]>;
   sendAttachment(conversationId: string, file: File): Promise<LocalMessage>;
   getMediaObjectUrl(objectId: string, mimeType: string): Promise<string | null>;
+  listStickers(): Promise<LocalSticker[]>;
+  addStickerFromMedia(objectId: string, fileName: string): Promise<LocalSticker>;
+  getStickerObjectUrl(stickerId: string, mimeType: string): Promise<string | null>;
+  removeSticker(stickerId: string): Promise<boolean>;
+  sendStickerMessage(
+    conversationId: string,
+    stickerId: string,
+    options?: SendStickerOptions,
+  ): Promise<LocalMessage>;
   markConversationRead(conversationId: string): Promise<void>;
   recallMessage(messageId: string): Promise<boolean>;
   searchMessages(q: string, conversationId?: string): Promise<SearchHit[]>;
@@ -153,9 +177,34 @@ function detectTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+const STICKER_MIME_TYPES: ReadonlySet<string> = new Set([
+  "image/png",
+  "image/jpeg",
+  "image/gif",
+  "image/webp",
+  "image/bmp",
+]);
+const PREVIEW_STICKER_MAX_BYTES = 8 * 1024 * 1024;
+
+function inferPreviewAttachmentMime(fileName: string, declaredMime: string): string {
+  const normalized = declaredMime.trim().toLowerCase();
+  if (normalized && normalized !== "application/octet-stream") return normalized;
+  const lower = fileName.toLowerCase();
+  if (lower.endsWith(".gif")) return "image/gif";
+  if (lower.endsWith(".png")) return "image/png";
+  if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+  if (lower.endsWith(".webp")) return "image/webp";
+  if (lower.endsWith(".bmp")) return "image/bmp";
+  if (lower.endsWith(".mp4")) return "video/mp4";
+  if (lower.endsWith(".webm")) return "video/webm";
+  if (lower.endsWith(".mov")) return "video/quicktime";
+  return "application/octet-stream";
+}
+
 class TauriCoreBridge implements CoreBridge {
   public readonly isTauriRuntime = true;
   private readonly mediaUrlCache = new Map<string, string>();
+  private readonly stickerObjectUrlCache = new Map<string, string>();
 
   public getSystemStatus(): Promise<SystemStatus> {
     return invoke<SystemStatus>("get_system_status");
@@ -220,7 +269,11 @@ class TauriCoreBridge implements CoreBridge {
       try {
         const meta = JSON.parse(msg.attachment_json) as AttachmentMeta;
         if (!this.mediaUrlCache.has(meta.object_id)) {
-          this.mediaUrlCache.set(meta.object_id, URL.createObjectURL(file));
+          // WHY: 文件选择器可能不填 MIME（如 .gif）；使用 Rust 魔数 / 扩展名回退后的 MIME 建 Blob，保证 GIF 动画正常解码。
+          const normalized = new Blob([buffer], {
+            type: meta.mime_type || file.type || "application/octet-stream",
+          });
+          this.mediaUrlCache.set(meta.object_id, URL.createObjectURL(normalized));
         }
       } catch {
         // 忽略解析异常，稍后按需从 Rust LRU 读取
@@ -240,6 +293,43 @@ class TauriCoreBridge implements CoreBridge {
     const url = URL.createObjectURL(blob);
     this.mediaUrlCache.set(objectId, url);
     return url;
+  }
+
+  public listStickers(): Promise<LocalSticker[]> {
+    return invoke<LocalSticker[]>("list_stickers");
+  }
+
+  public addStickerFromMedia(objectId: string, fileName: string): Promise<LocalSticker> {
+    return invoke<LocalSticker>("add_sticker_from_media", { objectId, fileName });
+  }
+
+  public async getStickerObjectUrl(stickerId: string, mimeType: string): Promise<string | null> {
+    const cached = this.stickerObjectUrlCache.get(stickerId);
+    if (cached) return cached;
+    const raw = await invoke<number[] | null>("read_sticker_bytes", { stickerId });
+    if (!raw) return null;
+    const blob = new Blob([new Uint8Array(raw)], {
+      type: mimeType || "application/octet-stream",
+    });
+    const url = URL.createObjectURL(blob);
+    this.stickerObjectUrlCache.set(stickerId, url);
+    return url;
+  }
+
+  public removeSticker(stickerId: string): Promise<boolean> {
+    return invoke<boolean>("remove_sticker", { stickerId });
+  }
+
+  public sendStickerMessage(
+    conversationId: string,
+    stickerId: string,
+    options: SendStickerOptions = {},
+  ): Promise<LocalMessage> {
+    return invoke<LocalMessage>("send_sticker", {
+      conversationId,
+      stickerId,
+      replyToMessageId: options.replyToMessageId ?? null,
+    });
   }
 
   public async markConversationRead(conversationId: string): Promise<void> {
@@ -332,6 +422,9 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   private cacheItems = 34;
   private drafts = new Map<string, ConversationDraft>();
   private mediaUrls = new Map<string, string>();
+  private stickers: LocalSticker[] = [];
+  private hiddenStickerIds = new Set<string>();
+  private stickerUrls = new Map<string, string>();
   private conversations: LocalConversation[];
   private messages: LocalMessage[];
 
@@ -592,11 +685,12 @@ class BrowserPreviewCoreBridge implements CoreBridge {
     const now = Date.now();
     const conv = this.conversations.find((c) => c.id === conversationId);
     const nextSeq = (conv?.last_seq ?? 0) + 1;
-    const mime = (file.type || "application/octet-stream").toLowerCase();
+    const mime = inferPreviewAttachmentMime(file.name, file.type);
     const kind = mime.startsWith("image/") ? "image" : mime.startsWith("video/") ? "video" : "file";
     const previewTag = kind === "image" ? "[图片]" : kind === "video" ? "[视频]" : "[文件]";
     const objectId = `att_preview_${now}_${Math.random().toString(36).slice(2, 8)}`;
-    const blobUrl = URL.createObjectURL(file);
+    // 统一用回退后的 MIME 建 Blob URL，避免空 MIME 的 .gif 被浏览器当成不可动画的二进制。
+    const blobUrl = URL.createObjectURL(new Blob([await file.arrayBuffer()], { type: mime }));
     this.mediaUrls.set(objectId, blobUrl);
     this.cacheBytes += file.size;
     this.cacheItems += 1;
@@ -644,6 +738,137 @@ class BrowserPreviewCoreBridge implements CoreBridge {
 
   public async getMediaObjectUrl(objectId: string): Promise<string | null> {
     return this.mediaUrls.get(objectId) ?? null;
+  }
+
+  public async listStickers(): Promise<LocalSticker[]> {
+    return this.stickers
+      .filter((sticker) => !this.hiddenStickerIds.has(sticker.id))
+      .sort(
+        (a, b) =>
+          (b.last_used_at_ms ?? 0) - (a.last_used_at_ms ?? 0) ||
+          b.created_at_ms - a.created_at_ms,
+      )
+      .map((sticker) => ({ ...sticker }));
+  }
+
+  public async addStickerFromMedia(objectId: string, fileName: string): Promise<LocalSticker> {
+    let sourceMeta: AttachmentMeta | null = null;
+    for (const message of this.messages) {
+      if (!message.attachment_json) continue;
+      try {
+        const meta = JSON.parse(message.attachment_json) as AttachmentMeta;
+        if (meta.object_id === objectId) {
+          sourceMeta = meta;
+          break;
+        }
+      } catch {
+        // 忽略无效旧附件元数据
+      }
+    }
+    const sha256 = sourceMeta?.sha256 ?? objectId;
+    const existing = this.stickers.find((sticker) => sticker.sha256 === sha256);
+    if (existing) {
+      this.hiddenStickerIds.delete(existing.id);
+      return { ...existing };
+    }
+    const sourceUrl = this.mediaUrls.get(objectId);
+    if (!sourceUrl) throw new Error("原图片缓存已失效，无法添加为表情包");
+    const blob = await (await fetch(sourceUrl)).blob();
+    const mime = (sourceMeta?.mime_type || blob.type || "").toLowerCase();
+    if (!STICKER_MIME_TYPES.has(mime)) {
+      throw new Error("表情包仅支持 PNG、JPEG、GIF、WebP 或 BMP 图片");
+    }
+    if (blob.size > PREVIEW_STICKER_MAX_BYTES) {
+      throw new Error("表情包图片不能超过 8 MiB");
+    }
+    const now = Date.now();
+    const sticker: LocalSticker = {
+      id: `sticker-preview-${now}-${Math.random().toString(36).slice(2, 8)}`,
+      file_name: fileName.trim() || sourceMeta?.file_name || "表情包",
+      mime_type: mime,
+      size_bytes: blob.size,
+      sha256,
+      created_at_ms: now,
+      last_used_at_ms: null,
+    };
+    this.stickers.push(sticker);
+    this.stickerUrls.set(sticker.id, URL.createObjectURL(blob));
+    return { ...sticker };
+  }
+
+  public async getStickerObjectUrl(stickerId: string): Promise<string | null> {
+    return this.stickerUrls.get(stickerId) ?? null;
+  }
+
+  public async removeSticker(stickerId: string): Promise<boolean> {
+    if (!this.stickers.some((sticker) => sticker.id === stickerId)) return false;
+    if (this.hiddenStickerIds.has(stickerId)) return false;
+    this.hiddenStickerIds.add(stickerId);
+    return true;
+  }
+
+  public async sendStickerMessage(
+    conversationId: string,
+    stickerId: string,
+    options: SendStickerOptions = {},
+  ): Promise<LocalMessage> {
+    const sticker = this.stickers.find(
+      (item) => item.id === stickerId && !this.hiddenStickerIds.has(item.id),
+    );
+    if (!sticker) throw new Error("表情包不存在或已从表情包中移除");
+    const replyToMessageId = options.replyToMessageId ?? null;
+    if (replyToMessageId) {
+      const quoted = this.messages.find((m) => m.id === replyToMessageId);
+      if (!quoted || quoted.conversation_id !== conversationId) {
+        throw new Error("引用的原消息不存在");
+      }
+      if (quoted.recalled_at_ms !== null) {
+        throw new Error("已撤回的消息不能被引用");
+      }
+    }
+    const now = Date.now();
+    const conv = this.conversations.find((c) => c.id === conversationId);
+    const nextSeq = (conv?.last_seq ?? 0) + 1;
+    const meta: AttachmentMeta = {
+      kind: "sticker",
+      file_name: sticker.file_name,
+      mime_type: sticker.mime_type,
+      size_bytes: sticker.size_bytes,
+      sha256: sticker.sha256,
+      object_id: `sticker_${sticker.sha256}`,
+      sticker_id: sticker.id,
+    };
+    const msg: LocalMessage = {
+      id: `local-sticker-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: conversationId,
+      seq: nextSeq,
+      client_msg_id: `cm-sticker-${now}`,
+      sender_id: "self",
+      sender_name: "我",
+      msg_type: "sticker",
+      delivery_origin: "server",
+      hlc_ts: `${now}:0`,
+      local_status: "sent",
+      content_plain: "[表情包]",
+      mentions_json: null,
+      reactions_json: null,
+      recalled_at_ms: null,
+      created_at_ms: now,
+      attachment_json: JSON.stringify(meta),
+      reply_to_msg_id: replyToMessageId,
+    };
+    this.messages.push(msg);
+    sticker.last_used_at_ms = now;
+    if (conv) {
+      conv.last_seq = nextSeq;
+      conv.last_read_seq = nextSeq;
+      conv.unread_count = 0;
+      conv.has_mention = false;
+      conv.marked_unread = false;
+      conv.last_message_preview = replyToMessageId ? "回复：[表情包]" : "[表情包]";
+      conv.last_message_at_ms = now;
+    }
+    return msg;
   }
 
   public async markConversationRead(conversationId: string): Promise<void> {

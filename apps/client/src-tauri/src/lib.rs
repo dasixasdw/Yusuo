@@ -15,8 +15,8 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use yusuo_core::{
     ClientPreferences, ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
-    TlsSwitchResult, UserProfile, YusuoCore,
+    LocalMessage, LocalReaction, LocalSticker, PlatformKind, SearchHit, SearchQuery, SystemStatus,
+    TlsProfile, TlsSwitchResult, UserProfile, YusuoCore,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -276,6 +276,49 @@ fn read_cached_media(
 }
 
 #[tauri::command]
+fn list_stickers(state: State<'_, ClientAppState>) -> Result<Vec<LocalSticker>, String> {
+    state.core.list_stickers().map_err(map_err)
+}
+
+#[tauri::command]
+fn read_sticker_bytes(
+    state: State<'_, ClientAppState>,
+    sticker_id: String,
+) -> Result<Option<Vec<u8>>, String> {
+    state.core.read_sticker_bytes(&sticker_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn add_sticker_from_media(
+    state: State<'_, ClientAppState>,
+    object_id: String,
+    file_name: String,
+) -> Result<LocalSticker, String> {
+    state
+        .core
+        .add_sticker_from_media(&object_id, &file_name)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn remove_sticker(state: State<'_, ClientAppState>, sticker_id: String) -> Result<bool, String> {
+    state.core.remove_sticker(&sticker_id).map_err(map_err)
+}
+
+#[tauri::command]
+fn send_sticker(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    sticker_id: String,
+    reply_to_message_id: Option<String>,
+) -> Result<LocalMessage, String> {
+    state
+        .core
+        .send_sticker_message(&conversation_id, &sticker_id, reply_to_message_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
     parse_yusuo_deep_link(&raw_url)
 }
@@ -445,6 +488,11 @@ pub fn run() {
             mark_conversation_read,
             send_attachment,
             read_cached_media,
+            list_stickers,
+            read_sticker_bytes,
+            add_sticker_from_media,
+            remove_sticker,
+            send_sticker,
             parse_deep_link,
         ]);
 

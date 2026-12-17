@@ -19,9 +19,9 @@ use uuid::Uuid;
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, LocalSendStatus, PlatformKind, SearchHit, SearchQuery,
-    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
-    MAX_CHAT_ATTACHMENT_BYTES, MOBILE_LRU_CAP_BYTES,
+    LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, PlatformKind, SearchHit,
+    SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
+    MAX_CHAT_ATTACHMENT_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
@@ -58,6 +58,52 @@ impl CoreConfig {
             PlatformKind::Mobile => MOBILE_LRU_CAP_BYTES,
         })
     }
+}
+
+/// 按文件头魔数识别可作为表情包的图片类型，避免仅信任调用方传入的 MIME。
+fn sniff_sticker_mime(bytes: &[u8]) -> Option<&'static str> {
+    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        Some("image/png")
+    } else if bytes.starts_with(b"GIF87a") || bytes.starts_with(b"GIF89a") {
+        Some("image/gif")
+    } else if bytes.starts_with(&[0xff, 0xd8, 0xff]) {
+        Some("image/jpeg")
+    } else if bytes.len() >= 12 && bytes.starts_with(b"RIFF") && &bytes[8..12] == b"WEBP" {
+        Some("image/webp")
+    } else if bytes.starts_with(b"BM") {
+        Some("image/bmp")
+    } else {
+        None
+    }
+}
+
+/// 部分系统文件选择器不填 MIME；按扩展名回退识别常见图片 / 视频，确保 GIF 能以动图渲染。
+fn infer_attachment_mime(file_name: &str, declared_mime: &str) -> String {
+    let declared = declared_mime.trim().to_ascii_lowercase();
+    if !declared.is_empty() && declared != "application/octet-stream" {
+        return declared;
+    }
+    let lower_name = file_name.to_ascii_lowercase();
+    let inferred = if lower_name.ends_with(".gif") {
+        "image/gif"
+    } else if lower_name.ends_with(".png") {
+        "image/png"
+    } else if lower_name.ends_with(".jpg") || lower_name.ends_with(".jpeg") {
+        "image/jpeg"
+    } else if lower_name.ends_with(".webp") {
+        "image/webp"
+    } else if lower_name.ends_with(".bmp") {
+        "image/bmp"
+    } else if lower_name.ends_with(".mp4") {
+        "video/mp4"
+    } else if lower_name.ends_with(".webm") {
+        "video/webm"
+    } else if lower_name.ends_with(".mov") {
+        "video/quicktime"
+    } else {
+        "application/octet-stream"
+    };
+    inferred.to_string()
 }
 
 #[derive(Debug, Clone, Default)]
@@ -300,6 +346,33 @@ impl YusuoCore {
         self.store.toggle_message_reaction(message_id, emoji)
     }
 
+    /// 将可选引用目标裁剪为 `None` 或已校验的同会话未撤回消息 ID。
+    fn resolve_reply_target(
+        &self,
+        conversation_id: &str,
+        reply_to_msg_id: Option<&str>,
+    ) -> CoreResult<Option<String>> {
+        let reply_to_msg_id = reply_to_msg_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string);
+        if let Some(target_id) = &reply_to_msg_id {
+            let target = self
+                .store
+                .get_message_by_id(target_id)?
+                .ok_or_else(|| CoreError::NotFound("引用的原消息不存在".to_string()))?;
+            if target.conversation_id != conversation_id {
+                return Err(CoreError::Validation(
+                    "只能引用当前会话中的消息".to_string(),
+                ));
+            }
+            if target.recalled_at_ms.is_some() {
+                return Err(CoreError::Validation("已撤回的消息不能被引用".to_string()));
+            }
+        }
+        Ok(reply_to_msg_id)
+    }
+
     /// 客户端发送状态机：先原子落本地 SQLite (`sending`)，在线时上送云端转 `sent`，失败标记 `failed` 可一键重发。
     pub async fn send_text_message(
         &self,
@@ -345,25 +418,8 @@ impl YusuoCore {
                 Some(parsed.to_string())
             }
         };
-        let reply_to_msg_id = reply_to_msg_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(ToString::to_string);
-        if let Some(target_id) = &reply_to_msg_id {
-            let target = self
-                .store
-                .get_message_by_id(target_id)?
-                .ok_or_else(|| CoreError::NotFound("引用的原消息不存在".to_string()))?;
-            if target.conversation_id != conversation_id {
-                return Err(CoreError::Validation(
-                    "只能引用当前会话中的消息".to_string(),
-                ));
-            }
-            if target.recalled_at_ms.is_some() {
-                return Err(CoreError::Validation("已撤回的消息不能被引用".to_string()));
-            }
-        }
+        let reply_to_msg_id =
+            self.resolve_reply_target(conversation_id, reply_to_msg_id.as_deref())?;
 
         let now_ms = Utc::now().timestamp_millis();
         let client_msg_id = existing_client_msg_id.unwrap_or_else(|| Uuid::now_v7().to_string());
@@ -561,7 +617,7 @@ impl YusuoCore {
             ));
         }
 
-        let mime_lower = mime_type.trim().to_ascii_lowercase();
+        let mime_lower = infer_attachment_mime(clean_name, mime_type);
         let (msg_type, kind, preview_tag) = if mime_lower.starts_with("image/") {
             ("image", "image", "[图片]")
         } else if mime_lower.starts_with("video/") {
@@ -606,7 +662,7 @@ impl YusuoCore {
         let attachment_meta = json!({
             "kind": kind,
             "file_name": clean_name,
-            "mime_type": if mime_lower.is_empty() { "application/octet-stream" } else { mime_lower.as_str() },
+            "mime_type": mime_lower,
             "size_bytes": bytes.len(),
             "sha256": sha256,
             "object_id": object_id,
@@ -655,6 +711,156 @@ impl YusuoCore {
     /// 读取本地媒体缓存字节（供前端在线预览图片、视频或下载文件）。
     pub fn read_cached_media(&self, object_id: &str) -> CoreResult<Option<Vec<u8>>> {
         self.media_cache.read_bytes(object_id)
+    }
+
+    // -------------------- 本地表情包（独立于媒体 LRU 缓存，支持 PNG / JPEG / GIF / WebP / BMP） --------------------
+
+    /// 列出自定义表情包，最近发送过的排在前面。
+    pub fn list_stickers(&self) -> CoreResult<Vec<LocalSticker>> {
+        self.store.list_stickers()
+    }
+
+    /// 读取表情包图片 / GIF 原始字节，供 Tauri 界面生成本地 Blob URL。
+    pub fn read_sticker_bytes(&self, sticker_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        self.store.read_sticker_bytes(sticker_id)
+    }
+
+    /// 从媒体缓存中的聊天图片 / GIF 创建表情包（按内容 SHA-256 幂等去重，8 MiB 上限）。
+    pub fn add_sticker_from_media(
+        &self,
+        object_id: &str,
+        file_name: &str,
+    ) -> CoreResult<LocalSticker> {
+        let clean_name = file_name.trim();
+        if clean_name.is_empty() || clean_name.contains(['/', '\\', '\0']) {
+            return Err(CoreError::Validation("表情包文件名不合法".to_string()));
+        }
+        let bytes = self
+            .media_cache
+            .read_bytes(object_id)?
+            .ok_or_else(|| CoreError::NotFound("原图片缓存已失效，无法添加为表情包".to_string()))?;
+        if bytes.len() as u64 > MAX_STICKER_BYTES {
+            return Err(CoreError::Validation(
+                "表情包图片不能超过 8 MiB".to_string(),
+            ));
+        }
+        let mime_type = sniff_sticker_mime(&bytes).ok_or_else(|| {
+            CoreError::Validation("表情包仅支持 PNG、JPEG、GIF、WebP 或 BMP 图片".to_string())
+        })?;
+        let sha256 = hex::encode(Sha256::digest(&bytes));
+        if let Some(existing) = self.store.find_sticker_by_sha(&sha256)? {
+            // 相同图片此前可能被移出面板；复用原 ID 与字节，历史表情消息仍可显示。
+            self.store.set_sticker_in_pack(&existing.id, true)?;
+            return Ok(existing);
+        }
+        let sticker = LocalSticker {
+            id: Uuid::now_v7().to_string(),
+            file_name: clean_name.to_string(),
+            mime_type: mime_type.to_string(),
+            size_bytes: bytes.len() as i64,
+            sha256,
+            created_at_ms: Utc::now().timestamp_millis(),
+            last_used_at_ms: None,
+        };
+        self.store.insert_sticker(&sticker, &bytes)?;
+        Ok(sticker)
+    }
+
+    /// 将表情包从输入栏上方表情包面板移除；保留原始字节，确保历史消息仍能正常显示。
+    pub fn remove_sticker(&self, sticker_id: &str) -> CoreResult<bool> {
+        self.store.set_sticker_in_pack(sticker_id, false)
+    }
+
+    /// 发送一条本地表情包消息；图片 / GIF 字节由 `local_stickers` 持久保存，不受媒体 LRU 淘汰影响。
+    pub fn send_sticker_message(
+        &self,
+        conversation_id: &str,
+        sticker_id: &str,
+        reply_to_msg_id: Option<String>,
+    ) -> CoreResult<LocalMessage> {
+        let sticker = self
+            .store
+            .get_active_sticker(sticker_id)?
+            .ok_or_else(|| CoreError::NotFound("表情包不存在或已从表情包中移除".to_string()))?;
+        let reply_to_msg_id =
+            self.resolve_reply_target(conversation_id, reply_to_msg_id.as_deref())?;
+        let now_ms = Utc::now().timestamp_millis();
+        let (sender_id, sender_name) = {
+            let guard = self
+                .session
+                .read()
+                .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+            (
+                guard
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-self".to_string()),
+                guard
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "本机用户".to_string()),
+            )
+        };
+        let next_seq = self
+            .store
+            .list_messages(conversation_id, 500)?
+            .iter()
+            .filter_map(|message| message.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+        let attachment_meta = json!({
+            "kind": "sticker",
+            "file_name": sticker.file_name,
+            "mime_type": sticker.mime_type,
+            "size_bytes": sticker.size_bytes,
+            "sha256": sticker.sha256,
+            "object_id": format!("sticker_{}", sticker.sha256),
+            "sticker_id": sticker.id,
+        });
+        let msg = LocalMessage {
+            id: Uuid::now_v7().to_string(),
+            conversation_id: conversation_id.to_string(),
+            seq: Some(next_seq),
+            client_msg_id: Uuid::now_v7().to_string(),
+            sender_id,
+            sender_name,
+            msg_type: "sticker".to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{now_ms}:0"),
+            local_status: LocalSendStatus::Sent.as_str().to_string(),
+            content_plain: Some("[表情包]".to_string()),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: now_ms,
+            attachment_json: Some(attachment_meta.to_string()),
+            reply_to_msg_id: reply_to_msg_id.clone(),
+        };
+        self.store
+            .upsert_messages_batch(std::slice::from_ref(&msg))?;
+        self.store.touch_sticker_last_used(sticker_id, now_ms)?;
+        if let Some(mut conv) = self
+            .store
+            .list_conversations()?
+            .into_iter()
+            .find(|conv| conv.id == conversation_id)
+        {
+            conv.last_seq = conv.last_seq.max(next_seq);
+            conv.last_read_seq = conv.last_read_seq.max(next_seq);
+            conv.unread_count = 0;
+            conv.has_mention = false;
+            conv.marked_unread = false;
+            conv.last_message_preview = Some(if reply_to_msg_id.is_some() {
+                "回复：[表情包]".to_string()
+            } else {
+                "[表情包]".to_string()
+            });
+            conv.last_message_at_ms = Some(now_ms);
+            self.store.upsert_conversation(&conv)?;
+        }
+        self.emit_local_event("message.new", serde_json::to_value(&msg)?);
+        Ok(msg)
     }
 
     /// 增量追平云端 `GET /v1/sync/delta?cursor={local_sync_cursor}` 并落本地 SQLite。

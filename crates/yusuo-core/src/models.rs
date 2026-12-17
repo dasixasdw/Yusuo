@@ -12,6 +12,8 @@ pub const DESKTOP_LRU_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 pub const MOBILE_LRU_CAP_BYTES: u64 = 1024 * 1024 * 1024;
 /// 聊天单个附件上限（与云端 ChatAttachmentInitRequest 的 100 MiB 约束保持一致）。
 pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
+/// 单个本地表情包图片字节上限（8 MiB，足够容纳常见动图且避免 SQLite 过度膨胀）。
+pub const MAX_STICKER_BYTES: u64 = 8 * 1024 * 1024;
 
 /// 运行平台形态（决定本地 API 启停与 LRU 上限）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -167,6 +169,25 @@ pub struct LocalReaction {
     pub count: i64,
     /// 当前本机用户是否已对该消息添加此表情。
     pub reacted_by_me: bool,
+}
+
+/// 本地表情包元数据；图片 / GIF 原始字节保存在 `local_stickers` 表，独立于媒体 LRU 缓存。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalSticker {
+    /// 表情包本地 ID；历史消息通过该 ID 关联原始图片。
+    pub id: String,
+    /// 添加时的文件展示名。
+    pub file_name: String,
+    /// 经字节魔数识别的图片 MIME 类型（PNG / JPEG / GIF / WebP / BMP）。
+    pub mime_type: String,
+    /// 图片字节数。
+    pub size_bytes: i64,
+    /// 图片内容 SHA-256，用于去重。
+    pub sha256: String,
+    /// 首次添加到表情包的时间。
+    pub created_at_ms: i64,
+    /// 最近一次发送该表情包的时间。
+    pub last_used_at_ms: Option<i64>,
 }
 
 /// FTS5 本地全文搜索查询条件。

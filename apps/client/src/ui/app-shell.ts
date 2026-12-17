@@ -11,6 +11,7 @@ import type {
   CoreBridge,
   LocalConversation,
   LocalMessage,
+  LocalSticker,
   MessageReaction,
   SearchHit,
   SystemStatus,
@@ -199,8 +200,15 @@ function summarizeMessageForQuote(message: LocalMessage | undefined): string {
   if (message.recalled_at_ms !== null) return "原消息已撤回";
   const attachment = parseAttachmentMeta(message.attachment_json);
   if (attachment) {
-    const label =
-      attachment.kind === "image" ? "[图片]" : attachment.kind === "video" ? "[视频]" : "[文件]";
+    const isGif = attachment.mime_type.toLowerCase() === "image/gif";
+    if (attachment.kind === "sticker") return isGif ? "[GIF 表情包]" : "[表情包]";
+    const label = attachment.kind === "image"
+      ? isGif
+        ? "[GIF]"
+        : "[图片]"
+      : attachment.kind === "video"
+        ? "[视频]"
+        : "[文件]";
     return `${label} ${attachment.file_name}`;
   }
   const text = (message.content_plain ?? "").replace(/\s+/g, " ").trim();
@@ -269,6 +277,9 @@ export class YusuoAppShell {
   private showAttachMenu = false;
   private showMentionStrip = false;
   private mediaObjectUrls = new Map<string, string>();
+  private stickers: LocalSticker[] = [];
+  private stickerObjectUrls = new Map<string, string>();
+  private showStickerPanel = false;
   private previewMedia: { kind: "image" | "video"; url: string; fileName: string } | null = null;
   private dragDepth = 0;
   private toastTimer: number | null = null;
@@ -310,7 +321,7 @@ export class YusuoAppShell {
         this.render();
       }
     });
-    // WHY: 桌面端消息菜单是轻量非模态浮层，需要自己处理点击外部、Esc 与滚动关闭。
+    // WHY: 桌面端消息菜单是轻量非模态浮层，需要自己处理点击外部与 Esc 关闭。
     document.addEventListener(
       "pointerdown",
       (event) => {
@@ -333,17 +344,6 @@ export class YusuoAppShell {
       }
       this.closeMessageActions();
     });
-    window.addEventListener(
-      "scroll",
-      (event) => {
-        if (!this.messageActionId || this.messageActionPresentation !== "popover") return;
-        const overlay = this.root.querySelector<HTMLElement>("#message-action-dialog");
-        const target = event.target;
-        if (overlay && target instanceof Node && overlay.contains(target)) return;
-        this.closeMessageActions();
-      },
-      true,
-    );
     window.addEventListener("resize", () => {
       if (this.messageActionId && this.messageActionPresentation === "popover") {
         this.syncMessageActionOverlay();
@@ -370,7 +370,20 @@ export class YusuoAppShell {
     for (const m of msgs) {
       if (m.recalled_at_ms !== null) continue;
       const meta = parseAttachmentMeta(m.attachment_json);
-      if (!meta || this.mediaObjectUrls.has(meta.object_id)) continue;
+      if (!meta) continue;
+      if (meta.kind === "sticker") {
+        const stickerId = meta.sticker_id;
+        if (!stickerId || this.stickerObjectUrls.has(stickerId)) continue;
+        tasks.push(
+          this.bridge.getStickerObjectUrl(stickerId, meta.mime_type).then((url) => {
+            if (url) {
+              this.stickerObjectUrls.set(stickerId, url);
+            }
+          }),
+        );
+        continue;
+      }
+      if (this.mediaObjectUrls.has(meta.object_id)) continue;
       tasks.push(
         this.bridge.getMediaObjectUrl(meta.object_id, meta.mime_type).then((url) => {
           if (url) {
@@ -384,13 +397,31 @@ export class YusuoAppShell {
     }
   }
 
+  private async hydrateStickerObjectUrls(stickers: LocalSticker[]): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    for (const sticker of stickers) {
+      if (this.stickerObjectUrls.has(sticker.id)) continue;
+      tasks.push(
+        this.bridge.getStickerObjectUrl(sticker.id, sticker.mime_type).then((url) => {
+          if (url) {
+            this.stickerObjectUrls.set(sticker.id, url);
+          }
+        }),
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
   private async refreshAll(markInitialActiveRead = false): Promise<void> {
-    const [status, convs, draftsList, profile, preferences] = await Promise.all([
+    const [status, convs, draftsList, profile, preferences, stickers] = await Promise.all([
       this.bridge.getSystemStatus(),
       this.bridge.listConversations(),
       this.bridge.listDrafts(),
       this.bridge.getUserProfile(),
       this.bridge.getClientPreferences(),
+      this.bridge.listStickers(),
     ]);
     this.status = status;
     this.profile = profile;
@@ -401,6 +432,7 @@ export class YusuoAppShell {
     }
     this.conversations = convs;
     this.drafts = new Map(draftsList.map((d) => [d.conversation_id, d]));
+    this.stickers = stickers;
 
     if (this.activeConvId && !convs.some((c) => c.id === this.activeConvId)) {
       this.activeConvId = convs[0]?.id ?? null;
@@ -423,6 +455,7 @@ export class YusuoAppShell {
     } else {
       this.messages = [];
     }
+    await this.hydrateStickerObjectUrls(this.stickers);
     if (this.messageActionId && !this.messages.some((m) => m.id === this.messageActionId)) {
       this.messageActionId = null;
     }
@@ -440,6 +473,7 @@ export class YusuoAppShell {
     this.mobileInThread = true;
     this.showAttachMenu = false;
     this.showMentionStrip = false;
+    this.showStickerPanel = false;
     this.messageActionId = null;
     this.replyTargetId = null;
     // 已读即立刻消除未读气泡与 @我 提醒
@@ -739,6 +773,54 @@ export class YusuoAppShell {
     }
   }
 
+  private async addMessageImageToSticker(messageId: string): Promise<void> {
+    const message = this.messages.find((item) => item.id === messageId);
+    const meta = message ? parseAttachmentMeta(message.attachment_json) : null;
+    if (!message || message.recalled_at_ms !== null || !meta || meta.kind !== "image") return;
+    const alreadySaved = this.stickers.some((sticker) => sticker.sha256 === meta.sha256);
+    this.messageActionId = null;
+    this.emojiPickerExpanded = false;
+    try {
+      await this.bridge.addStickerFromMedia(meta.object_id, meta.file_name);
+      this.showAttachMenu = false;
+      this.showMentionStrip = false;
+      this.showStickerPanel = true;
+      await this.refreshAll();
+      this.showToast(alreadySaved ? "这张图片已经在表情包里了" : "已添加到表情包");
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`添加表情包失败：${reason}`);
+    }
+  }
+
+  private async sendStickerToActiveConversation(stickerId: string): Promise<void> {
+    if (!this.activeConvId) return;
+    const replyToMessageId = this.replyTargetId;
+    try {
+      await this.bridge.sendStickerMessage(this.activeConvId, stickerId, {
+        replyToMessageId,
+      });
+      this.replyTargetId = null;
+      this.messageActionId = null;
+      await this.refreshAll();
+      this.scrollLatestIntoViewFallback();
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`发送表情包失败：${reason}`);
+    }
+  }
+
+  private async removeStickerFromPack(stickerId: string): Promise<void> {
+    try {
+      await this.bridge.removeSticker(stickerId);
+      await this.refreshAll();
+      this.showToast("已从表情包中移除，历史消息仍可显示");
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.showToast(`移除表情包失败：${reason}`);
+    }
+  }
+
   private buildMentionsJson(text: string, conversationType: string): string | null {
     const matched = MENTION_CANDIDATES.filter(
       (candidate) =>
@@ -931,6 +1013,55 @@ export class YusuoAppShell {
     `;
   }
 
+  private renderStickerPanel(): string {
+    const tiles = this.stickers
+      .map((sticker) => {
+        const url = this.stickerObjectUrls.get(sticker.id) ?? "";
+        const isGif = sticker.mime_type.toLowerCase() === "image/gif";
+        const label = escapeHtml(sticker.file_name || "表情包");
+        return `
+          <div class="sticker-tile">
+            ${
+              url
+                ? `<button type="button" class="sticker-send-btn" data-send-sticker="${escapeHtml(sticker.id)}" aria-label="发送表情包 ${label}" title="${label}">
+                     <img class="sticker-thumb" src="${url}" alt="表情包 ${label}" draggable="false" loading="lazy" />
+                     ${isGif ? `<span class="gif-badge sticker-gif-badge" aria-hidden="true">GIF</span>` : ""}
+                   </button>`
+                : `<span class="sticker-missing" aria-hidden="true">🖼️</span>`
+            }
+            <button type="button" class="sticker-remove-btn" data-remove-sticker="${escapeHtml(sticker.id)}" aria-label="从表情包中移除 ${label}" title="从表情包中移除">×</button>
+          </div>
+        `;
+      })
+      .join("");
+    return `
+      <section class="sticker-panel" id="sticker-panel" aria-label="自定义表情包">
+        <div class="sticker-panel-head">
+          <div class="sticker-panel-heading">
+            <strong class="sticker-panel-title">我的表情包</strong>
+            <span class="sticker-panel-hint">${
+              this.stickers.length > 0
+                ? `${this.stickers.length} 个 · 最近使用优先 · 点击直接发送`
+                : "收藏聊天里的图片或 GIF，随时发送"
+            }</span>
+          </div>
+          <button type="button" class="sticker-panel-close" id="btn-close-sticker-panel" aria-label="收起表情包">收起 ▴</button>
+        </div>
+        ${
+          this.stickers.length > 0
+            ? `<div class="sticker-grid">${tiles}</div>`
+            : `<div class="sticker-empty">
+                 <span class="sticker-empty-icon" aria-hidden="true">🖼️</span>
+                 <div>
+                   <strong>还没有自定义表情包</strong>
+                   <p>桌面端右键、移动端长按聊天中的图片或 GIF，选择“添加为表情包”。</p>
+                 </div>
+               </div>`
+        }
+      </section>
+    `;
+  }
+
   private renderChatMain(): string {
     const conv = this.conversations.find((c) => c.id === this.activeConvId);
     if (!conv) {
@@ -990,6 +1121,7 @@ export class YusuoAppShell {
         } else if (attMeta) {
           const mediaUrl = this.mediaObjectUrls.get(attMeta.object_id) ?? "";
           const sizeLabel = formatBytes(attMeta.size_bytes);
+          const isGif = attMeta.mime_type.toLowerCase() === "image/gif";
           if (attMeta.kind === "image") {
             bubbleInnerHtml = `
               <div class="att-media-card">
@@ -997,6 +1129,7 @@ export class YusuoAppShell {
                   mediaUrl
                     ? `<button type="button" class="att-image-btn" data-preview-kind="image" data-preview-oid="${escapeHtml(attMeta.object_id)}" data-preview-name="${escapeHtml(attMeta.file_name)}" aria-label="点击在线放大预览图片 ${escapeHtml(attMeta.file_name)}">
                          <img class="att-image-thumb" src="${mediaUrl}" alt="${escapeHtml(attMeta.file_name)}" loading="lazy" />
+                         ${isGif ? `<span class="gif-badge" aria-hidden="true">GIF</span>` : ""}
                        </button>`
                     : `<div class="att-file-card"><span class="att-file-name">🖼️ ${escapeHtml(attMeta.file_name)}</span><span class="att-file-size">${sizeLabel}</span></div>`
                 }
@@ -1010,6 +1143,15 @@ export class YusuoAppShell {
                 </div>
               </div>
             `;
+          } else if (attMeta.kind === "sticker") {
+            const stickerId = attMeta.sticker_id ?? "";
+            const stickerUrl = this.stickerObjectUrls.get(stickerId) ?? "";
+            bubbleInnerHtml = stickerUrl
+              ? `<button type="button" class="msg-sticker-btn" data-preview-sticker="${escapeHtml(stickerId)}" data-preview-name="${escapeHtml(attMeta.file_name)}" aria-label="查看表情包 ${escapeHtml(attMeta.file_name)}">
+                   <img class="msg-sticker-img" src="${stickerUrl}" alt="表情包：${escapeHtml(attMeta.file_name)}" loading="lazy" draggable="false" />
+                   ${isGif ? `<span class="gif-badge sticker-gif-badge" aria-hidden="true">GIF</span>` : ""}
+                 </button>`
+              : `<span class="msg-sticker-loading">🖼️ 表情包加载中…</span>`;
           } else if (attMeta.kind === "video") {
             bubbleInnerHtml = `
               <div class="att-media-card">
@@ -1051,7 +1193,7 @@ export class YusuoAppShell {
         }
 
         return `
-          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""}" data-message-id="${escapeHtml(m.id)}" ${isLatest ? 'tabindex="-1"' : ""}>
+          <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""} ${attMeta?.kind === "sticker" ? "is-sticker" : ""}" data-message-id="${escapeHtml(m.id)}" ${isLatest ? 'tabindex="-1"' : ""}>
             <div class="msg-head">
               <span>${escapeHtml(m.sender_name || m.sender_id)}</span>
               <span>${formatClock(m.created_at_ms)}</span>
@@ -1089,6 +1231,8 @@ export class YusuoAppShell {
       `
       : "";
 
+    const stickerPanelHtml = this.showStickerPanel ? this.renderStickerPanel() : "";
+
     const attachMenuHtml = this.showAttachMenu
       ? `
         <div class="attach-menu" role="menu" aria-label="选择发送附件类型">
@@ -1118,7 +1262,7 @@ export class YusuoAppShell {
           <div class="drop-overlay-card">
             <span style="font-size:1.8rem;">📥</span>
             <span class="drop-overlay-title">松开鼠标自动发送图片、视频或文件</span>
-            <span class="drop-overlay-sub">图片与视频支持在线预览 · 单文件上限 100 MiB</span>
+          <span class="drop-overlay-sub">图片、GIF 与视频支持在线预览 · 单文件上限 100 MiB</span>
           </div>
         </div>
 
@@ -1148,10 +1292,12 @@ export class YusuoAppShell {
           <div class="composer-resizer" id="composer-resizer" role="separator" aria-orientation="horizontal" aria-label="上下拖拽调整消息输入栏高度" title="上下拖拽调整输入栏高度"></div>
           ${replyPreviewHtml}
           ${mentionStripHtml}
+          ${stickerPanelHtml}
           <div class="composer-toolbar">
             <button type="button" class="btn-attach-plus" id="btn-attach-plus" aria-label="添加图片、视频或文件" aria-expanded="${this.showAttachMenu}" title="发送图片、视频或文件">＋</button>
             <button type="button" class="btn-secondary" id="btn-toggle-mention" aria-pressed="${this.showMentionStrip}" title="展开横版 @提及栏">@ 提及</button>
-            <span style="font-size:0.74rem;color:var(--text-muted);margin-inline-start:auto;">右键 / 长按消息可引用、添加表情评价</span>
+            <button type="button" class="btn-secondary" id="btn-toggle-sticker" aria-pressed="${this.showStickerPanel}" title="展开自定义表情包" aria-controls="sticker-panel">😀 表情包${this.stickers.length > 0 ? ` <span class="sticker-count">${this.stickers.length}</span>` : ""}</button>
+            <span class="composer-toolbar-hint">右键图片可添加表情包 · 右键消息可引用、评价</span>
             ${attachMenuHtml}
             <input type="file" id="input-pick-media" accept="image/*,video/*" multiple hidden />
             <input type="file" id="input-pick-file" multiple hidden />
@@ -1650,6 +1796,8 @@ export class YusuoAppShell {
         .map((reaction) => reaction.emoji),
     );
     const sender = isSelfMessage(message) ? "我" : message.sender_name || "成员";
+    const attachment = parseAttachmentMeta(message.attachment_json);
+    const canAddSticker = attachment?.kind === "image";
     const quickEmojis = quickReactionEmojis(this.recentReactionEmojis);
     const renderEmojiButton = (emoji: string): string => `
       <button
@@ -1703,6 +1851,7 @@ export class YusuoAppShell {
       ${fullEmojiPicker}
       <div class="msg-action-buttons">
         <button type="button" class="manage-option" data-quote-message="${escapeHtml(message.id)}">↩ 引用这条消息</button>
+        ${canAddSticker ? `<button type="button" class="manage-option" data-add-sticker="${escapeHtml(message.id)}">😀 添加为表情包</button>` : ""}
         <button type="button" class="manage-option" data-copy-message="${escapeHtml(message.id)}">⧉ 复制消息文字</button>
         ${recallInMenu}
       </div>
@@ -2021,7 +2170,9 @@ export class YusuoAppShell {
       row.addEventListener("pointerdown", (event) => {
         if (event.pointerType === "mouse") return;
         const target = event.target as HTMLElement | null;
-        if (target?.closest("button, a, input, video, audio")) return;
+        const interactive = target?.closest("button, a, input, video, audio");
+        // 图片按钮允许长按收藏表情包；其它按钮仍只响应点击，避免放大预览与长按冲突。
+        if (interactive && !interactive.matches(".att-image-btn")) return;
         cancelPress();
         pressX = event.clientX;
         pressY = event.clientY;
@@ -2103,6 +2254,12 @@ export class YusuoAppShell {
         ?.addEventListener("click", () => {
           const messageId = this.messageActionId;
           if (messageId) this.startReplyTo(messageId);
+        });
+      messageOverlay
+        .querySelector<HTMLButtonElement>("[data-add-sticker]")
+        ?.addEventListener("click", () => {
+          const messageId = this.messageActionId;
+          if (messageId) void this.addMessageImageToSticker(messageId);
         });
       messageOverlay
         .querySelector<HTMLButtonElement>("[data-copy-message]")
@@ -2430,6 +2587,7 @@ export class YusuoAppShell {
     this.root.querySelector<HTMLButtonElement>("#btn-toggle-mention")?.addEventListener("click", () => {
       this.showMentionStrip = !this.showMentionStrip;
       this.showAttachMenu = false;
+      this.showStickerPanel = false;
       this.render();
       this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
     });
@@ -2463,9 +2621,38 @@ export class YusuoAppShell {
       });
     });
 
+    // 输入框上方表情包面板：展开 / 收起、发送与移除。
+    this.root.querySelector<HTMLButtonElement>("#btn-toggle-sticker")?.addEventListener("click", () => {
+      this.showStickerPanel = !this.showStickerPanel;
+      this.showAttachMenu = false;
+      this.showMentionStrip = false;
+      this.render();
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-close-sticker-panel")?.addEventListener("click", () => {
+      this.showStickerPanel = false;
+      this.render();
+      this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-send-sticker]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const stickerId = btn.dataset.sendSticker;
+        if (stickerId) void this.sendStickerToActiveConversation(stickerId);
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-remove-sticker]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const stickerId = btn.dataset.removeSticker;
+        if (stickerId) void this.removeStickerFromPack(stickerId);
+      });
+    });
+
     // + 号附件菜单与文件/图片视频选择
     this.root.querySelector<HTMLButtonElement>("#btn-attach-plus")?.addEventListener("click", () => {
       this.showAttachMenu = !this.showAttachMenu;
+      this.showStickerPanel = false;
       this.render();
     });
 
@@ -2543,6 +2730,21 @@ export class YusuoAppShell {
         const url = this.mediaObjectUrls.get(oid);
         if (!url) return;
         this.previewMedia = { kind, url, fileName };
+        this.render();
+      });
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-preview-sticker]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const stickerId = btn.dataset.previewSticker;
+        if (!stickerId) return;
+        const url = this.stickerObjectUrls.get(stickerId);
+        if (!url) return;
+        this.previewMedia = {
+          kind: "image",
+          url,
+          fileName: btn.dataset.previewName ?? "表情包",
+        };
         this.render();
       });
     });

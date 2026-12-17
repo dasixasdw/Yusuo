@@ -15,10 +15,22 @@ use rusqlite::{params, Connection, OptionalExtension};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage,
-    LocalReaction, LocalSendStatus, SearchHit, SearchQuery, TlsProfile, UserProfile,
+    LocalReaction, LocalSendStatus, LocalSticker, SearchHit, SearchQuery, TlsProfile, UserProfile,
 };
 
 const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
+
+fn map_sticker_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalSticker> {
+    Ok(LocalSticker {
+        id: row.get(0)?,
+        file_name: row.get(1)?,
+        mime_type: row.get(2)?,
+        size_bytes: row.get(3)?,
+        sha256: row.get(4)?,
+        created_at_ms: row.get(5)?,
+        last_used_at_ms: row.get(6)?,
+    })
+}
 
 /// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
 #[derive(Clone)]
@@ -172,6 +184,20 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_media_cache_lru
                 ON media_cache_entries(last_accessed_ms ASC);
+
+            CREATE TABLE IF NOT EXISTS local_stickers (
+                id               TEXT PRIMARY KEY,
+                file_name        TEXT NOT NULL,
+                mime_type        TEXT NOT NULL,
+                size_bytes       INTEGER NOT NULL,
+                sha256           TEXT NOT NULL UNIQUE,
+                data             BLOB NOT NULL,
+                in_pack          INTEGER NOT NULL DEFAULT 1,
+                created_at_ms    INTEGER NOT NULL,
+                last_used_at_ms  INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_stickers_recent
+                ON local_stickers(in_pack, last_used_at_ms DESC, created_at_ms DESC);
             ",
         )?;
 
@@ -1151,6 +1177,108 @@ impl LocalStore {
         tx.execute("DELETE FROM media_cache_entries", [])?;
         tx.commit()?;
         Ok(paths)
+    }
+
+    // -------------------- 本地表情包（图片 / GIF 字节独立于媒体 LRU 缓存） --------------------
+
+    const STICKER_COLUMNS: &'static str =
+        "id, file_name, mime_type, size_bytes, sha256, created_at_ms, last_used_at_ms";
+
+    /// 列出当前表情包面板中的表情（最近使用的排在前面）。
+    pub fn list_stickers(&self) -> CoreResult<Vec<LocalSticker>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {} FROM local_stickers WHERE in_pack = 1
+             ORDER BY COALESCE(last_used_at_ms, 0) DESC, created_at_ms DESC, id DESC",
+            Self::STICKER_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_sticker_row)?;
+        let mut stickers = Vec::new();
+        for row in rows {
+            stickers.push(row?);
+        }
+        Ok(stickers)
+    }
+
+    /// 获取一个仍在表情包面板中的表情（发送表情包消息时使用）。
+    pub fn get_active_sticker(&self, sticker_id: &str) -> CoreResult<Option<LocalSticker>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {} FROM local_stickers WHERE id = ?1 AND in_pack = 1",
+            Self::STICKER_COLUMNS
+        );
+        let sticker = conn
+            .query_row(&sql, params![sticker_id], map_sticker_row)
+            .optional()?;
+        Ok(sticker)
+    }
+
+    /// 按内容 SHA-256 查找表情包（包括已从面板移除但历史消息仍引用的记录）。
+    pub fn find_sticker_by_sha(&self, sha256: &str) -> CoreResult<Option<LocalSticker>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {} FROM local_stickers WHERE sha256 = ?1",
+            Self::STICKER_COLUMNS
+        );
+        let sticker = conn
+            .query_row(&sql, params![sha256], map_sticker_row)
+            .optional()?;
+        Ok(sticker)
+    }
+
+    /// 新保存一个表情包（字节写入 SQLite BLOB，不依赖媒体 LRU 的自动淘汰）。
+    pub fn insert_sticker(&self, sticker: &LocalSticker, data: &[u8]) -> CoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO local_stickers (
+                id, file_name, mime_type, size_bytes, sha256, data, in_pack, created_at_ms, last_used_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, 1, ?7, ?8)",
+            params![
+                sticker.id,
+                sticker.file_name,
+                sticker.mime_type,
+                sticker.size_bytes,
+                sticker.sha256,
+                data,
+                sticker.created_at_ms,
+                sticker.last_used_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 将已有表情包重新放回面板（再次添加相同图片时复用原 ID，保持历史消息可显示）。
+    pub fn set_sticker_in_pack(&self, sticker_id: &str, in_pack: bool) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_stickers SET in_pack = ?1 WHERE id = ?2",
+            params![if in_pack { 1_i64 } else { 0_i64 }, sticker_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 读取表情包图片 / GIF 原始字节（包括已从面板移除、但历史消息仍需要的表情）。
+    pub fn read_sticker_bytes(&self, sticker_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        let conn = self.lock()?;
+        let data = conn
+            .query_row(
+                "SELECT data FROM local_stickers WHERE id = ?1",
+                params![sticker_id],
+                |row| row.get::<_, Vec<u8>>(0),
+            )
+            .optional()?;
+        Ok(data)
+    }
+
+    /// 刷新表情包最近使用时间，用于面板内“最近使用优先”排序。
+    pub fn touch_sticker_last_used(&self, sticker_id: &str, used_at_ms: i64) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_stickers SET last_used_at_ms = ?1 WHERE id = ?2 AND in_pack = 1",
+            params![used_at_ms, sticker_id],
+        )?;
+        Ok(affected > 0)
     }
 }
 

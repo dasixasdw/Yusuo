@@ -15,9 +15,9 @@ pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation,
-    LocalMessage, LocalReaction, LocalSendStatus, LruCacheStats, PlatformKind, SearchHit,
-    SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
-    MOBILE_LRU_CAP_BYTES,
+    LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, LruCacheStats, PlatformKind,
+    SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile,
+    DESKTOP_LRU_CAP_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 
 #[cfg(test)]
@@ -462,6 +462,114 @@ mod tests {
             .await
             .is_err());
         assert!(core.toggle_message_reaction(&original.id, "👍").is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn test_sticker_save_dedupe_gif_send_and_remove() -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        core.store().upsert_conversation(&LocalConversation {
+            id: "conv_sticker".to_string(),
+            conv_type: "group".to_string(),
+            title: "表情包测试群".to_string(),
+            is_pinned: false,
+            muted_until_ms: None,
+            marked_unread: false,
+            unread_count: 0,
+            has_mention: false,
+            last_seq: 0,
+            last_read_seq: 0,
+            last_message_preview: None,
+            last_message_at_ms: None,
+            e2ee_enabled: false,
+        })?;
+
+        // 1) 普通图片保存为表情包，重复添加相同字节返回同一 ID。
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAKE_STICKER_PNG";
+        let image =
+            core.send_attachment_message("conv_sticker", "来源.png", "image/png", png_bytes)?;
+        let image_meta: serde_json::Value = serde_json::from_str(
+            image
+                .attachment_json
+                .as_deref()
+                .ok_or("missing image meta")?,
+        )?;
+        let image_oid = image_meta["object_id"]
+            .as_str()
+            .ok_or("missing image oid")?;
+        let saved = core.add_sticker_from_media(image_oid, "来源.png")?;
+        assert_eq!(saved.mime_type, "image/png");
+        assert_eq!(saved.size_bytes, png_bytes.len() as i64);
+        assert_eq!(
+            core.read_sticker_bytes(&saved.id)?.as_deref(),
+            Some(png_bytes.as_slice())
+        );
+        assert_eq!(core.list_stickers()?.len(), 1);
+        let duplicate = core.add_sticker_from_media(image_oid, "别名.png")?;
+        assert_eq!(duplicate.id, saved.id);
+        assert_eq!(core.list_stickers()?.len(), 1);
+
+        // 2) MIME 为空时按 .gif 扩展名回退识别，动图作为 image 附件显示并可作为表情包保存。
+        let gif_bytes = b"GIF89aFAKE_ANIMATED_GIF";
+        let gif_message =
+            core.send_attachment_message("conv_sticker", "动图.gif", "", gif_bytes)?;
+        assert_eq!(gif_message.msg_type, "image");
+        let gif_meta: serde_json::Value = serde_json::from_str(
+            gif_message
+                .attachment_json
+                .as_deref()
+                .ok_or("missing gif meta")?,
+        )?;
+        assert_eq!(gif_meta["mime_type"], "image/gif");
+        let gif_oid = gif_meta["object_id"].as_str().ok_or("missing gif oid")?;
+        let gif_sticker = core.add_sticker_from_media(gif_oid, "动图.gif")?;
+        assert_eq!(gif_sticker.mime_type, "image/gif");
+        assert_eq!(core.list_stickers()?.len(), 2);
+
+        // 3) 发送表情包消息，支持引用并刷新最近使用排序。
+        let sent =
+            core.send_sticker_message("conv_sticker", &gif_sticker.id, Some(image.id.clone()))?;
+        assert_eq!(sent.msg_type, "sticker");
+        assert_eq!(sent.content_plain.as_deref(), Some("[表情包]"));
+        assert_eq!(sent.reply_to_msg_id.as_deref(), Some(image.id.as_str()));
+        let sent_meta: serde_json::Value = serde_json::from_str(
+            sent.attachment_json
+                .as_deref()
+                .ok_or("missing sent sticker meta")?,
+        )?;
+        assert_eq!(sent_meta["kind"], "sticker");
+        assert_eq!(sent_meta["sticker_id"], gif_sticker.id);
+        assert_eq!(sent_meta["mime_type"], "image/gif");
+        let listed = core.list_stickers()?;
+        assert_eq!(listed[0].id, gif_sticker.id);
+        assert!(listed[0].last_used_at_ms.is_some());
+
+        // 4) 从面板移除后不可再发送，但字节与历史消息仍保留；重新添加复用原 ID。
+        assert!(core.remove_sticker(&gif_sticker.id)?);
+        assert_eq!(core.list_stickers()?.len(), 1);
+        assert_eq!(
+            core.read_sticker_bytes(&gif_sticker.id)?.as_deref(),
+            Some(gif_bytes.as_slice())
+        );
+        assert!(core
+            .send_sticker_message("conv_sticker", &gif_sticker.id, None)
+            .is_err());
+        let readded = core.add_sticker_from_media(gif_oid, "动图.gif")?;
+        assert_eq!(readded.id, gif_sticker.id);
+        assert_eq!(core.list_stickers()?.len(), 2);
+
+        // 5) 非图片字节不能伪装成表情包。
+        let bad =
+            core.send_attachment_message("conv_sticker", "伪造.gif", "image/gif", b"not an image")?;
+        let bad_meta: serde_json::Value =
+            serde_json::from_str(bad.attachment_json.as_deref().ok_or("missing bad meta")?)?;
+        let bad_oid = bad_meta["object_id"].as_str().ok_or("missing bad oid")?;
+        assert!(core.add_sticker_from_media(bad_oid, "伪造.gif").is_err());
         Ok(())
     }
 }
