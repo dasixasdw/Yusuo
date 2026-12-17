@@ -7,7 +7,8 @@
 | 组件 | 选型 | 说明 |
 | :--- | :--- | :--- |
 | **云存储** | **腾讯云 100 GB 轻量对象存储**（同地域内网访问） | `HEAD` 校验、`CopyObject` 零流量转发/转存、沙箱快照与 `pg_dump` 备份全部走内网 **0 流量费** |
-| **服务端 SDK** | `cos-python-sdk-v5`（通过 `asyncio.to_thread` 封装） | 生成预签名上传/下载 URL、分片中止与批量删除 |
+| **访问与隔离模式** | **私有读写 + 仅服务端访问（默认 `server_proxy`）** | 桶 ACL 强制私有读写，仅服务端持最小权限管理员/CAM 密钥经同地域免费内网调用对象存储；客户端全量流式经抗量子 TLS 网关由服务端代理读写（64 KB 异步流式零内存堆积 + 并发信号量护栏），客户端绝不直接触碰对象存储端点 |
+| **服务端 SDK** | `cos-python-sdk-v5`（通过 `asyncio.to_thread` 封装） | 同地域 HTTPS 内网流式上传/下载、分片合并、`HEAD` 校验、`CopyObject` 与批量清理（预留大带宽扩容期可选切 `presigned_direct`） |
 | **配额强一致** | **PostgreSQL 行锁 `SELECT ... FOR UPDATE`** | 严防同一账号并发多传突破 5 GB 上限 |
 | **定时调度** | **FastAPI 内置 `APScheduler`** + 宿主机 `docker` / `logrotate` | 15 分钟 / 30 分钟 / 每小时 / 每日分层清理与水位告警 |
 | **客户端缓存** | **Rust Core LRU 磁盘缓存**（桌面 5 GB / 移动 1 GB 上限） | 自动淘汰久未访问的聊天媒体，绝不撑爆手机存储 |
@@ -68,10 +69,14 @@ CREATE INDEX idx_drive_user_sha ON drive_files(user_id, sha256) WHERE status = '
 CREATE INDEX idx_drive_trash_exp ON drive_files(trashed_at) WHERE status = 'trashed';
 ```
 
-### 2. 防超配与防篡改四步闭环
-1. **同用户 SHA-256 秒传检测**：`POST /v1/files/presign` 传入 `sha256`、`size_bytes`、`name`；若该用户已有同 `sha256` 的 `active` 文件，直接创建元数据引用（按物理去重策略选择不重复占存储桶）。
-2. **行锁预占**：事务内执行 `SELECT drive_quota_bytes, drive_used_bytes, drive_reserved_bytes FROM users WHERE id = $1 FOR UPDATE`，严格校验 `drive_used_bytes + drive_reserved_bytes + size_bytes <= drive_quota_bytes`；通过后增加 `drive_reserved_bytes`，生成 `status = 'pending'` 记录与绑定精确 `Content-Length` 的 COS 预签名 URL（> 8 MB 自动启用 4–8 MB 分片上传）。
-3. **内网 `HEAD` 验真转正**：客户端直传完毕后调 `POST /v1/files/{id}/complete` → 服务端经同地域免费内网调用 COS `HEAD Object` 校验**真实文件字节数**与 `ETag`（杜绝客户端谎报小体积上传大文件！）→ 事务内扣减 `drive_reserved_bytes`、按真实字节累加 `drive_used_bytes`、标记 `status = 'active'`。
+### 2. 防超配与服务端独占存储访问闭环（默认 `server_proxy` 模式）
+1. **同用户 SHA-256 秒传检测**：客户端先提交元数据（`sha256`、`size_bytes`、`name`）；若该用户已有同 `sha256` 的 `active` 文件，直接创建元数据引用不重复落桶。
+2. **行锁预占**：事务内执行 `SELECT drive_quota_bytes, drive_used_bytes, drive_reserved_bytes FROM users WHERE id = $1 FOR UPDATE`，严格校验 `drive_used_bytes + drive_reserved_bytes + size_bytes <= drive_quota_bytes`；通过后增加 `drive_reserved_bytes` 并创建 `status = 'pending'` 上传会话。
+3. **仅服务端流式写私有桶（零暴露桶地址与密钥）**：
+   - 客户端在现有抗量子 TLS 1.3 信道（`:443` / `:8443`）上按 4–8 MB 分片流式上传至 FastAPI（受并发信号量与真实字节计数器约束，边收边经**广州同地域免费内网**写入私有 COS 桶，内存中仅保留 64 KB 缓冲块）；
+   - 上传过程中一旦实际接收字节超过预占 `size_bytes` 立即中断拒绝并返回 `400 STORAGE_SIZE_MISMATCH`；全部完成并校验 `SHA-256` / 真实字节后转正扣减 `drive_used_bytes`。
+   - **下载同样仅由服务端代理**：`GET /v1/files/{id}/content` 与 `GET /v1/chat/attachments/{id}/content` 在校验成员/所有权、未撤回、未过期后，由服务端内网流式读取私有桶并附带 `Content-Disposition: attachment` 返回给客户端（支持 `Range` 断点续下）。
+   - *注：如未来公网带宽成为瓶颈，`StorageGateway` 抽象层预留 `YUSUO_STORAGE_ACCESS_MODE=presigned_direct` 平滑切换能力，默认保持最严格的 `server_proxy` 模式。*
 4. **回收站与彻底删除**：用户删除默认进入回收站（`status = 'trashed'`，保留 14 天方便误删找回，期间仍计入已用配额）；用户点击「彻底删除」或 14 天到期后，仅当该用户已无其他文件引用同一 `object_key` 时物理删除 COS 对象并立即释放 `drive_used_bytes`。
 
 ---
@@ -83,8 +88,8 @@ CREATE INDEX idx_drive_trash_exp ON drive_files(trashed_at) WHERE status = 'tras
 2. 仅用户明确勾选“发送原图”时上传原图 `payload`；接收方先渲染内联 ThumbHash → 拉取并本地缓存 `thumb.webp` → 点击“查看原图”才拉取原图。
 
 ### 2. 大文件分片断点续传、防越权下载与零流量转存
-- **分片断点续传**：聊天单文件默认上限 **100 MB**（云盘与群工作区单文件可达 **2 GB**），超过 8 MB 走 COS 分片上传；客户端 SQLite 记录 `upload_id` 与已完成分片 `ETag`，切网/进地铁中断后从断点续传。
-- **防越权下载**：对象存储桶全程保持**私有读**；下载前调用 `GET /v1/chat/attachments/{id}/download-url` 或 `GET /v1/files/{id}/download-url`，服务端校验成员资格/所有权、未撤回、未过期后签发 **15 分钟短效签名 URL**，强制 `Content-Disposition: attachment` 防止恶意 HTML/SVG 在浏览器上下文执行。
+- **分片断点续传**：聊天单文件默认上限 **100 MB**（云盘与群工作区单文件可达 **2 GB**），超过 8 MB 走分片上传（默认 `server_proxy` 模式下客户端将 4–8 MB 分片发送至 FastAPI，服务端经广州内网流式转存到私有桶分片接口）；客户端 SQLite 记录 `upload_session_id` 与已完成分片序号，切网/进地铁中断后从断点续传。
+- **防越权下载（私有桶零直连暴露）**：对象存储桶全程保持**私有读写**，且默认仅允许服务端经同地域免费内网调用对象存储（`YUSUO_STORAGE_ACCESS_MODE=server_proxy`）。下载时客户端直接调用 `GET /v1/chat/attachments/{id}/content` 或 `GET /v1/files/{id}/content`（走既有抗量子 TLS 网关），服务端校验成员资格/所有权、未撤回、未过期后，从内网流式拉取并返回（支持 `Range` 断点续下，强制附带 `Content-Disposition: attachment` 与 `X-Content-Type-Options: nosniff` 防止恶意 HTML/SVG 在浏览器上下文执行）。仅在显式开启 `presigned_direct` 模式时才签发 15 分钟短效签名 URL。
 - **零流量秒转发与一键转存**：
   - 转发已有聊天附件时传入 `source_attachment_id`，服务端校验权限后递增 `ref_count`，**0 上传流量**；
   - 「转存到个人 5 GB 云盘」或「转存到群 5 GB 沙箱工作区」全部经同地域免费内网 `CopyObject` 毫秒完成。
@@ -107,6 +112,7 @@ CREATE INDEX idx_drive_trash_exp ON drive_files(trashed_at) WHERE status = 'tras
 
 ## 六、测试验收标准
 
-1. **并发防超配压测**：对仅剩 200 MB 额度的账号并发发起 5 个 100 MB 的 `presign` 请求，仅允许 2 个成功预占，其余 3 个严格返回 `403 QUOTA_EXCEEDED`。
-2. **谎报大小拦截**：`presign` 申报 10 KB，实际篡改直传 50 MB，调用 `complete` 时服务端内网 `HEAD` 检测字节不符，直接删除该对象、释放预占并返回 `400 SIZE_MISMATCH`。
-3. **断点续传与碎片回收**：分片上传到 50% 后强制断网，重连后仅补传剩余 50% 并合并成功；超时放弃的上传在 1 小时任务后 `reserved_bytes` 归零。
+1. **并发防超配压测**：对仅剩 200 MB 额度的账号并发发起 5 个 100 MB 的上传预占（`init`）请求，仅允许 2 个成功预占，其余 3 个严格返回 `403 STORAGE_QUOTA_EXCEEDED`。
+2. **谎报大小与篡改拦截**：`init` 申报 10 KB，实际向流式上传端点灌入 50 KB，服务端边读边计数在超过预占字节瞬间即刻中断拒绝，清理临时/碎片对象、释放预占并返回 `400 STORAGE_SIZE_MISMATCH`；若申报 SHA-256 与实际内容不一致则拒绝转正并回滚预占。
+3. **私有桶零暴露与防越权下载**：任何上传/下载接口返回体中绝不包含真实桶域名、COS 密钥或公开直链；未授权用户或访问已删除/已过期的附件返回 `403`/`404`；合法用户支持 `Range` 分片下载并携带 `Content-Disposition: attachment`。
+4. **断点续传与碎片回收**：分片上传到 50% 后强制断网，重连后仅补传剩余 50% 并合并成功；超时放弃的 `pending` 上传在清理任务执行后 `reserved_bytes` 精确归零。

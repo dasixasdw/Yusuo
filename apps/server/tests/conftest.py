@@ -47,6 +47,7 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     """在测试临时库上建好全量表结构后返回配置对象。"""
     # 确保全部模型元数据已注册到 Base.metadata
     from yusuo_server.modules.admin.models import SystemSetting
+    from yusuo_server.modules.ai.models import AiUsageDaily
     from yusuo_server.modules.auth.models import (
         AuthChallenge,
         DeviceSession,
@@ -57,6 +58,7 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     from yusuo_server.modules.users.models import User
 
     assert SystemSetting.__tablename__ == "system_settings"
+    assert AiUsageDaily.__tablename__ == "ai_usage_daily"
     assert User.__tablename__ == "users"
     assert UserDevice.__tablename__ == "user_devices"
     assert DeviceSession.__tablename__ == "device_sessions"

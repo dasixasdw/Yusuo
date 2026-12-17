@@ -10,6 +10,7 @@ from __future__ import annotations
 from collections.abc import AsyncGenerator
 from contextlib import asynccontextmanager
 
+import httpx
 from fastapi import FastAPI, Request, status
 from fastapi.responses import JSONResponse
 from pydantic import BaseModel, Field
@@ -19,6 +20,13 @@ from yusuo_server.core.db import build_async_engine, build_session_factory, chec
 from yusuo_server.core.logging import configure_logging, get_logger
 from yusuo_server.core.middleware import register_middleware_and_handlers
 from yusuo_server.modules.admin.bootstrap import ensure_bootstrap_super_admin
+from yusuo_server.modules.admin.router import router as admin_router
+from yusuo_server.modules.ai.router import router as ai_router
+from yusuo_server.modules.ai.service import (
+    AiRuntimeConfigCache,
+    ContentModerator,
+    DefaultAllowModerator,
+)
 from yusuo_server.modules.auth.router import router as auth_router
 from yusuo_server.modules.auth.verifier import HybridSignatureVerifier
 
@@ -45,6 +53,8 @@ def create_app(
     *,
     run_bootstrap: bool = True,
     signature_verifier: HybridSignatureVerifier | None = None,
+    http_transport: httpx.AsyncBaseTransport | None = None,
+    content_moderator: ContentModerator | None = None,
 ) -> FastAPI:
     """创建并装配 Yusuo 云端 FastAPI 应用实例。
 
@@ -52,23 +62,33 @@ def create_app(
         settings: 可选显式注入配置（便于测试隔离）；默认读取环境变量单例。
         run_bootstrap: 启动 lifespan 时是否执行默认超级管理员幂等引导。
         signature_verifier: 可选注入 Ed25519 + ML-DSA-65 混合验签器（便于测试与 Stage 9 切换 openHiTLS）。
+        http_transport: 可选注入自定义 httpx 异步传输层（便于单元测试模拟上游 OpenAI 接口）。
+        content_moderator: 可选注入内容安全审核器（生产接入腾讯云 TMS）。
 
     Returns:
         已完成中间件、异常处理与路由装配的 ``FastAPI`` 实例。
     """
     resolved_settings = settings or get_settings()
     resolved_verifier = signature_verifier or HybridSignatureVerifier()
+    resolved_moderator: ContentModerator = content_moderator or DefaultAllowModerator()
     configure_logging(resolved_settings.log_level)
 
     @asynccontextmanager
     async def lifespan(app_instance: FastAPI) -> AsyncGenerator[None, None]:
-        """管理异步数据库引擎与启动期初始化生命周期。"""
+        """管理异步数据库引擎、共享 httpx 连接池与启动期初始化生命周期。"""
         engine = build_async_engine(resolved_settings)
         session_factory = build_session_factory(engine)
+        http_client = httpx.AsyncClient(
+            transport=http_transport,
+            timeout=httpx.Timeout(60.0, connect=10.0),
+        )
         app_instance.state.settings = resolved_settings
         app_instance.state.engine = engine
         app_instance.state.session_factory = session_factory
         app_instance.state.signature_verifier = resolved_verifier
+        app_instance.state.ai_config_cache = AiRuntimeConfigCache()
+        app_instance.state.http_client = http_client
+        app_instance.state.content_moderator = resolved_moderator
 
         _LOGGER.info(
             "server_starting",
@@ -83,6 +103,7 @@ def create_app(
         try:
             yield
         finally:
+            await http_client.aclose()
             await engine.dispose()
             _LOGGER.info("server_stopped", version=resolved_settings.app_version)
 
@@ -99,6 +120,8 @@ def create_app(
 
     register_middleware_and_handlers(application, resolved_settings)
     application.include_router(auth_router)
+    application.include_router(ai_router)
+    application.include_router(admin_router)
 
     @application.get("/healthz", response_model=HealthzResponse, tags=["ops"])
     async def healthz() -> HealthzResponse:

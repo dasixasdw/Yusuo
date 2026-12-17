@@ -79,14 +79,14 @@ flowchart LR
 
 ### Stage 4 · 100 GB 对象存储接入、5 GB 个人云盘与 `APScheduler` 双层清理（预估：3 天）
 - **前置依赖**：Stage 3 通过。
-- **锁定技术栈**：`cos-python-sdk-v5`（封装为 `StorageGateway` 异步接口）、`APScheduler`。
+- **锁定技术栈**：`cos-python-sdk-v5`（封装为 `StorageGateway` 异步接口，默认 `YUSUO_STORAGE_ACCESS_MODE=server_proxy` 私有桶仅服务端内网流式访问，预留 `presigned_direct` 可选切换）、`APScheduler`。
 - **关键目录**：`modules/storage/{models.py, schemas.py, cos_client.py, drive_service.py, attachment_service.py, cleanup_jobs.py, router.py}`。
 - **需落地数据表与接口**：
   - 表：`drive_files`、`chat_attachments`。
-  - 接口：`/v1/files/presign`、`/v1/files/{id}/parts/presign`、`/v1/files/{id}/complete`、`GET /v1/files`、`GET /v1/files/{id}/download-url`、`DELETE /v1/files/{id}`（回收站/彻底删除）；`/v1/chat/attachments/*`（含零流量内网 `CopyObject` 转存云盘）。
+  - 接口：`/v1/files/uploads/init`、`/v1/files/{id}/parts/{part_number}`（流式代理分片写私有桶）、`/v1/files/{id}/complete`、`GET /v1/files`、`GET /v1/files/{id}/content`（服务端内网流式代理下载，支持 `Range`）、`DELETE /v1/files/{id}`（回收站/彻底删除）、`POST /v1/files/{id}/restore`；`/v1/chat/attachments/*`（含流式上传/下载、零流量 `ref_count` 转发与同地域内网 `CopyObject` 转存云盘）。
   - 定时任务：`host_cache_lru_clean`（30m）、`orphan_upload_abort`（1h）、`postgres_backup`（每日 03:00）、`chat_media_and_events_purge`（每日 03:05）、`trash_and_quota_reconcile`（每日 03:15）。
-- **注释与运维检查**：`drive_service.py` 必须标注 `# INVARIANT:`（`SELECT ... FOR UPDATE` 锁顺序与真实 `HEAD` 字节数回填）与 `# OPS:`（70%/75%/85%/95% 四级水位处置说明）。
-- **出口验收（Exit Gate）**：5 并发超配压测严守 5 GB 上限；篡改直传大小被 `HEAD` 验真拦截并回收；分片断点续传与 1h 碎片中止测试全过。
+- **注释与运维检查**：`drive_service.py` 必须标注 `# INVARIANT:`（`SELECT ... FOR UPDATE` 锁顺序与流式真实字节/SHA-256 校验回填）与 `# OPS:`（70%/75%/85%/95% 四级水位处置说明）；`cos_client.py` 标注 `# SECURITY:`（私有桶仅服务端凭据经广州内网访问，绝不向客户端泄露桶域名/密钥）。
+- **出口验收（Exit Gate）**：5 并发超配压测严守 5 GB 上限；谎报上传大小在流式接收超过预占字节瞬间被截断并回滚；私有桶零暴露与防越权下载验证通过；分片断点续传与 1h 碎片中止测试全过。
 
 ---
 

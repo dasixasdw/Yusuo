@@ -17,6 +17,7 @@
 | `YUSUO_COS_SECRET_ID` / `KEY` | 是 | 腾讯云子账号最小权限密钥 | **是** | 仅授予目标 100 GB 桶读写删权限 |
 | `YUSUO_COS_BUCKET` / `REGION` | 是 | `yusuo-prod-125xxx` / `ap-guangzhou` | 否 | 必须与轻量服务器同地域以享受免费内网 |
 | `YUSUO_COS_USE_INTERNAL` | 否 | `true` | 否 | 强制服务端走同地域内网端点（0 流量费） |
+| `YUSUO_STORAGE_ACCESS_MODE` | 否 | `server_proxy` | 否 | 默认仅服务端持密钥读写私有桶（客户端不直连 COS）；可选扩容模式 `presigned_direct` |
 | `YUSUO_COS_BUCKET_CAPACITY_GB` | 否 | `100` | 否 | 用于 70% / 75% / 85% / 95% 水位计算 |
 | `YUSUO_SANDBOX_MAX_ACTIVE` | 否 | `3` | 否 | 2C4G 宿主机同时活跃群组沙箱上限（超管可热调） |
 | `YUSUO_SANDBOX_IDLE_MINUTES` | 否 | `15` | 否 | 沙箱无交互自动休眠回传时间 |
