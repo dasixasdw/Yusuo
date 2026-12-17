@@ -30,7 +30,9 @@ jobs:
           java-version: "17"
       - uses: android-actions/setup-android@v3
       - name: Install Android SDK components + NDK 27
-        run: sdkmanager "platforms;android-35" "build-tools;35.0.0" "platform-tools" "ndk;27.0.12077973"
+        run: |
+          yes | sdkmanager --licenses > /dev/null || true
+          sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"
       - name: Install Rust Android targets
         run: rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android
       - uses: pnpm/action-setup@v4
@@ -49,7 +51,7 @@ jobs:
       - name: Initialize Android project and build debug APK (arm64)
         run: |
           export NDK_HOME="$ANDROID_HOME/ndk/27.0.12077973"
-          pnpm tauri android init --ci
+          if [ ! -d src-tauri/gen/android ]; then pnpm tauri android init --ci; fi
           pnpm tauri android build --debug --target aarch64
       - uses: actions/upload-artifact@v4
         with:

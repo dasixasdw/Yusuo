@@ -41,16 +41,18 @@ pnpm run tauri:ios:dev
 
 | 平台 | 要求 |
 | :--- | :--- |
-| Android | JDK 17、Android SDK Platform 35、Build-Tools 35、NDK `27.0.12077973`，并设置 `ANDROID_HOME` / `NDK_HOME`；执行 `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android` |
+| Android | JDK 17、Android SDK Platform `37.0`、Build-Tools `36.0.0` + `37.0.0`、NDK `27.0.12077973`，并设置 `ANDROID_HOME` / `NDK_HOME`；执行 `rustup target add aarch64-linux-android armv7-linux-androideabi i686-linux-android x86_64-linux-android` |
 | iOS | macOS + Xcode；执行 `rustup target add aarch64-apple-ios aarch64-apple-ios-sim` |
 
 ```powershell
-# Android（在 apps/client 目录）
-pnpm tauri android init --ci
+# Android（在 apps/client 目录，gen/android 已提交，无需重复 init）
 pnpm tauri android build --debug --target aarch64
+# 产物：src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk
 # iOS（在 macOS 上）
 pnpm tauri ios init --ci
 pnpm tauri ios build --debug
 ```
 
-> 需外部凭据/原生工程支持、尚未在本仓库闭环的部分：腾讯云 TPNS / APNs 真实下发（需服务端推送模块与厂商凭据）、Android `ACTION_SEND` / iOS Share Extension 原生分享扩展、应用签名与商店上架。
+> 已在本机完成 Android arm64 debug APK 构建验证（`aapt2 dump badging`：包名 `online.yusuo.client`、minSdk 24、targetSdk 37、launchable-activity `MainActivity`、`lib/arm64-v8a/libyusuo_client_lib.so`）。
+>
+> 需外部凭据/原生工程支持、尚未在本仓库闭环的部分：腾讯云 TPNS / APNs 真实下发（需服务端推送模块与厂商凭据）、Android `ACTION_SEND` / iOS Share Extension 原生分享扩展、Android Intent / iOS URL Scheme 到 `receive_deep_link` 的原生转发胶水（JNI/插件）、应用签名与商店上架。
