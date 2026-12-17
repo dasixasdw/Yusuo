@@ -70,13 +70,11 @@ flowchart TB
 | **桌面本地服务** | `axum` + `tower`（仅桌面编译 feature `desktop-api`） | 提供 `127.0.0.1` HTTP API、SSE 与内置 MCP Server |
 | **系统安全存储** | `keyring`（DPAPI / Keychain）+ iOS/Android 平台桥接 | 保护设备私钥与能力令牌签发私钥 |
 
-### 2. 客户端 UI 框架对比（P1 编码前二选一）
-| 对比项 | 方案 A：**Tauri v2（Rust + TS/React 或 Vue）** | 方案 B：**Flutter + `flutter_rust_bridge`** |
-| :--- | :--- | :--- |
-| **共享核心集成** | 与 `crates/yusuo-core` 原生同进程零胶水成本 | 通过 `flutter_rust_bridge` 自动生成 Dart ↔ Rust 强类型异步绑定 |
-| **桌面端表现** | 安装包极小（~10 MB）、Web 生态丰富（Markdown/代码块/终端卡片开发极快） | 自绘一致、高帧率，但包体略大 |
-| **移动端表现** | 依赖系统 WebView，复杂聊天长列表滚动/语音录制需细致调优 | **iOS / Android 原生级 120Hz 顺滑体验**、系统权限插件极成熟 |
-| **推荐倾向** | 偏桌面重度开发者工具与快速 MVP 首选 | 偏移动端高频日常聊天体验首选 |
+### 2. 客户端 UI 框架正式选型（已锁定：**Tauri v2 统一桌面端 + 移动端**）
+- **最终决策**：采用 **Tauri v2（Rust + TypeScript + Vite）** 一体化架构同时支撑桌面端（Windows / macOS / Linux）与移动端（Android / iOS）。
+- **双平台差异化编译护栏**：
+  - **桌面目标**（`cfg(not(any(target_os = "android", target_os = "ios")))`）：启用 `yusuo-core` 的 `desktop-api` feature，自动拉起 `127.0.0.1:<随机端口>` 本地 HTTP API / SSE / MCP Server 并写入受限 `server.json`，本地媒体 LRU 上限默认 **5 GB**；
+  - **移动目标**（`cfg(any(target_os = "android", target_os = "ios"))`）：通过 `#[cfg_attr(mobile, tauri::mobile_entry_point)]` 与 `crate-type = ["staticlib", "cdylib", "rlib"]` 静态链接**不含 `desktop-api`** 的 `yusuo-core`（零子进程、零本地监听端口），本地媒体 LRU 上限默认 **1 GB**，适配 `viewport-fit=cover`、`env(safe-area-inset-*)` 与 44×44 触控目标。
 
 ---
 

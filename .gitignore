@@ -14,6 +14,11 @@ dist/
 
 # Rust / Mobile
 target/
+apps/client/src-tauri/gen/schemas/
+
+# Local storage & cache dev dirs
+.local_storage/
+.yusuo_cache/
 
 # Secrets & local runtime state
 .env

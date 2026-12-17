@@ -1,0 +1,75 @@
+name: Client & Rust Core CI (Stage 6 Quality Gate)
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/yusuo-core/**"
+      - "apps/cli/**"
+      - "apps/client/**"
+      - ".github/workflows/client-ci.yml"
+  pull_request:
+    paths:
+      - "Cargo.toml"
+      - "Cargo.lock"
+      - "crates/yusuo-core/**"
+      - "apps/cli/**"
+      - "apps/client/**"
+      - ".github/workflows/client-ci.yml"
+  workflow_dispatch:
+
+concurrency:
+  group: client-ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  frontend-build:
+    name: Tauri v2 Frontend (TypeScript + Vite)
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: apps/client
+    steps:
+      - uses: actions/checkout@v4
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run build
+
+  rust-core-and-cli:
+    name: Rust fmt · clippy -D warnings · Mobile Check · 100k FTS5 & Security Tests
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
+      - name: Install Linux WebKitGTK deps for Tauri workspace check
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf
+      - uses: pnpm/action-setup@v4
+        with:
+          version: 10
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 22
+      - name: Build frontend dist for Tauri embed check
+        working-directory: apps/client
+        run: pnpm install --frozen-lockfile && pnpm run build
+      - name: Verify Rust formatting
+        run: cargo fmt --all -- --check
+      - name: Verify Mobile profile (yusuo-core without desktop-api)
+        run: cargo check -p yusuo-core --no-default-features
+      - name: Verify Clippy strict (-D warnings)
+        run: cargo clippy --workspace --all-targets -- -D warnings
+      - name: Run Rust Core, CLI & Tauri Mobile deep-link tests
+        run: cargo test --workspace

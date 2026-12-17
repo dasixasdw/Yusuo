@@ -1,0 +1,33 @@
+[package]
+name = "yusuo-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+description = "语梭 Yusuo Tauri v2 统一桌面端 (Windows/macOS/Linux) 与移动端 (Android/iOS) 宿主"
+
+[lib]
+# WHY: Tauri v2 要求 staticlib + cdylib + rlib 同时支持桌面可执行文件、Android .so 与 iOS XCFramework 静态链接
+name = "yusuo_client_lib"
+crate-type = ["staticlib", "cdylib", "rlib"]
+
+[build-dependencies]
+tauri-build = { version = "2", features = [] }
+
+[dependencies]
+chrono = { version = "0.4", features = ["serde"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "2", features = [] }
+tokio = { version = "1", features = ["rt-multi-thread", "sync"] }
+uuid = { version = "1", features = ["v7"] }
+yusuo-core = { path = "../../../crates/yusuo-core" }
+
+# SECURITY: 仅桌面端编译 desktop-api（127.0.0.1 本地 HTTP / SSE / MCP）；移动端零本地监听端口与零子进程
+[target.'cfg(not(any(target_os = "android", target_os = "ios")))'.dependencies]
+yusuo-core = { path = "../../../crates/yusuo-core", features = ["desktop-api"] }
+
+[lints.clippy]
+all = { level = "warn", priority = -1 }
+unwrap_used = "deny"
+expect_used = "deny"

@@ -105,9 +105,9 @@ flowchart LR
 
 ---
 
-### Stage 6 · 共享 Rust Core、桌面本地 API / CLI 与桌面 MVP（预估：7–10 天）
-- **前置依赖**：Stage 5 通过，且**正式二选一锁定 UI 框架（Tauri v2 或 Flutter）**。
-- **锁定技术栈**：`crates/yusuo-core`（`tokio`、`rusqlite` WAL+FTS5、`reqwest`/`rustls`、`tokio-tungstenite`、`axum`、`keyring`）、`apps/cli`、`apps/client`。
+### Stage 6 · 共享 Rust Core、桌面本地 API / CLI 与 Tauri v2 桌面+移动一体化骨架（预估：7–10 天）
+- **前置依赖**：Stage 5 通过，UI 框架**已正式锁定为 Tauri v2（同时覆盖桌面端 Windows/macOS/Linux 与移动端 Android/iOS）**。
+- **锁定技术栈**：`crates/yusuo-core`（`tokio`、`rusqlite` WAL+FTS5、`reqwest`/`rustls`、`axum`）、`apps/cli`、`apps/client`（Tauri v2 + TypeScript + Vite，移动端静态链接零监听端口）。
 - **核心落地内容**：
   1. `crates/yusuo-core`：SQLite 镜像表 + `local_messages_fts`（`trigram` 中文全文检索）+ 本地草稿 + 5 GB 桌面媒体 LRU 缓存 + 客户端 `sending/sent/failed` 状态机 + `local_sync_cursor` 增量追平。
   2. 桌面 `127.0.0.1:<随机端口>` HTTP API & SSE + `server.json`（仅当前用户可读）+ CSRF/Host/Origin 防护 + 首次弹窗 Scope 授权 + `yusuo serve --headless`。

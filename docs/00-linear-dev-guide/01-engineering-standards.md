@@ -18,7 +18,7 @@
 | **云端加密与存储** | `cryptography`（AES-256-GCM）+ `argon2-cffi` + `cos-python-sdk-v5` + `openHiTLS` 绑定 | — | 同步 COS SDK、Docker SDK 与重签名校验必须包在 `asyncio.to_thread(...)` 中 |
 | **云端边缘网关** | Caddy（Go 1.24+）+ `openHiTLS + PQCP` | Caddy `>= 2.9` | `:443` 由 Caddy 终结 `X25519MLKEM768`；`:8443` 只读共享 Caddy 证书提供 `X25519 + Polar-LAC` |
 | **客户端共享核心** | Rust (`crates/yusuo-core`) + `tokio` + `rusqlite`（捆绑 SQLite + FTS5）+ `reqwest` (`rustls`/`aws-lc-rs`) + `quinn` + `axum` | Rust `>= 1.83` (Edition 2021/2024) | 四端静态链接同一份 Core；桌面本地服务通过 Cargo feature `desktop-api` 条件编译 |
-| **客户端 UI 框架** | Tauri v2（TS）**或** Flutter（`flutter_rust_bridge`） | P1 启动前二选一锁定 | UI 层严禁直连 SQLite 或自写加密/同步逻辑，所有业务必须经 `yusuo-core` |
+| **客户端 UI 框架** | **Tauri v2（Rust + TypeScript / Vite）统一桌面端与移动端** | Tauri `>= 2.2` / Node `>= 22` | 已正式锁定；桌面启用 `yusuo-core/desktop-api`，iOS/Android 通过 `mobile_entry_point` 静态链接无监听端口核心；UI 层严禁直连 SQLite 或自写加密/同步逻辑 |
 | **静态官网** | 原生 HTML5 + CSS3 + ES Modules（`apps/site/`） | 零打包 / 零外部 CDN | 禁止引入重型前端框架或外部第三方 CDN 资源 |
 | **质量门禁** | Python: `Ruff` + `basedpyright` + `pytest`；Rust: `cargo fmt` + `cargo clippy -D warnings`；全局: `SonarQube` | CI 强拦截 | 任何 Warning 升级为错误（Rust `-D warnings` / Python strict） |
 

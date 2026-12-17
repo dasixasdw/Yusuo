@@ -1,0 +1,299 @@
+//! 模块职责: 语梭 Yusuo 跨桌面与移动端共享 Rust 核心库统一导出入口。
+//! 关键依赖: rusqlite (WAL + FTS5), reqwest (rustls), tokio, 可选 desktop-api (axum)。
+//! 安全不变量: 移动端默认不启用 desktop-api 特征，编译产物零本地监听端口与零子进程。
+//! 运维关联: 对应线性开发手册 Stage 6 Exit Gate（10 万条本地 FTS5 检索 < 50ms、本地 API 防 CSRF/Origin 403）。
+
+pub mod core;
+#[cfg(feature = "desktop-api")]
+pub mod desktop_api;
+pub mod error;
+pub mod models;
+pub mod storage;
+pub mod sync;
+
+pub use crate::core::{CoreConfig, YusuoCore};
+pub use crate::error::{CoreError, CoreResult};
+pub use crate::models::{
+    ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation, LocalMessage,
+    LocalSendStatus, LruCacheStats, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
+    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MOBILE_LRU_CAP_BYTES,
+};
+
+#[cfg(test)]
+mod tests {
+    use std::sync::Arc;
+    use std::time::Instant;
+
+    use chrono::Utc;
+    use tempfile::tempdir;
+
+    use crate::{
+        CoreConfig, LocalConversation, LocalMessage, PlatformKind, SearchQuery, TlsProfile,
+        YusuoCore,
+    };
+
+    #[test]
+    fn test_offline_fts5_100k_messages_chinese_and_code_search_under_50ms(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+
+        let now = Utc::now().timestamp_millis();
+        let mut batch = Vec::with_capacity(100_000);
+        for i in 0..100_000_i64 {
+            let content = if i == 54_321 {
+                "昨晚更新了部署脚本与 X25519MLKEM768 网关配置，请运维核对".to_string()
+            } else if i == 88_888 {
+                "使用 cargo clippy --all-targets 检查本地核心代码".to_string()
+            } else {
+                format!("日常群聊记录编号 {i} 用于压力验证本地索引吞吐表现")
+            };
+            batch.push(LocalMessage {
+                id: format!("msg_{i:06}"),
+                conversation_id: "conv_bench".to_string(),
+                seq: Some(i + 1),
+                client_msg_id: format!("cmsg_{i:06}"),
+                sender_id: "user_bench".to_string(),
+                sender_name: "Bench".to_string(),
+                msg_type: "text".to_string(),
+                delivery_origin: "server".to_string(),
+                hlc_ts: format!("{now}:{i}"),
+                local_status: "sent".to_string(),
+                content_plain: Some(content),
+                mentions_json: None,
+                reactions_json: None,
+                recalled_at_ms: None,
+                created_at_ms: now + i,
+            });
+        }
+
+        let inserted = core.store().upsert_messages_batch(&batch)?;
+        assert_eq!(inserted, 100_000);
+
+        // 1) 中文词组检索（10 万条记录中 < 50ms 精准命中）
+        let t0 = Instant::now();
+        let cn_hits = core.search_messages(&SearchQuery {
+            q: "部署脚本".to_string(),
+            ..SearchQuery::default()
+        })?;
+        let elapsed_cn = t0.elapsed();
+        assert_eq!(cn_hits.len(), 1);
+        assert_eq!(cn_hits[0].message.id, "msg_054321");
+        assert!(
+            elapsed_cn.as_millis() < 50,
+            "10 万条中文 FTS5 搜索耗时超标: {}ms",
+            elapsed_cn.as_millis()
+        );
+
+        // 2) 英文/代码标识符检索
+        let t1 = Instant::now();
+        let code_hits = core.search_messages(&SearchQuery {
+            q: "X25519MLKEM768".to_string(),
+            ..SearchQuery::default()
+        })?;
+        let elapsed_code = t1.elapsed();
+        assert_eq!(code_hits.len(), 1);
+        assert!(elapsed_code.as_millis() < 50);
+
+        // 3) 撤回后自动从 FTS5 索引抹除，绝不残留明文可搜索
+        assert!(core
+            .store()
+            .apply_message_recall("msg_054321", now + 200_000)?);
+        let after_recall = core.search_messages(&SearchQuery {
+            q: "部署脚本".to_string(),
+            ..SearchQuery::default()
+        })?;
+        assert!(after_recall.is_empty());
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_media_lru_cache_evicts_oldest_and_tls_switch_preserves_sqlite(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let mut cfg = CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Mobile,
+        );
+        // 设定 1 MiB 缓存上限测试精确 LRU 淘汰
+        cfg.lru_cap_bytes = Some(1024 * 1024);
+        let core = YusuoCore::init(cfg)?;
+
+        let p1 = core
+            .media_cache()
+            .put_bytes("blob_1", &vec![1u8; 600 * 1024])?;
+        assert!(p1.is_file());
+        std::thread::sleep(std::time::Duration::from_millis(5));
+        let p2 = core
+            .media_cache()
+            .put_bytes("blob_2", &vec![2u8; 600 * 1024])?;
+        assert!(p2.is_file());
+        // blob_1 超出 1 MiB 上限被自动淘汰
+        assert!(!p1.exists());
+        assert!(core.media_cache().get_path("blob_1")?.is_none());
+        assert!(core.media_cache().get_path("blob_2")?.is_some());
+
+        // 切换抗量子 TLS 传输栈：清除活动会话但 100% 保留 SQLite 数据
+        core.store().upsert_conversation(&LocalConversation {
+            id: "conv_keep".to_string(),
+            conv_type: "self".to_string(),
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            muted_until_ms: None,
+            marked_unread: false,
+            unread_count: 0,
+            has_mention: false,
+            last_seq: 1,
+            last_read_seq: 1,
+            last_message_preview: Some("重要备忘".to_string()),
+            last_message_at_ms: Some(1_700_000_000_000),
+            e2ee_enabled: false,
+        })?;
+        core.set_active_session(
+            "TEST_ONLY_SESSION".to_string(),
+            "u1".to_string(),
+            "alice".to_string(),
+            "user".to_string(),
+        );
+        let sw = core.switch_tls_profile(TlsProfile::ExperimentalPolarLac)?;
+        assert!(sw.relogin_required);
+        assert!(sw.local_data_preserved);
+        assert!(!core.system_status()?.logged_in);
+        assert_eq!(
+            core.system_status()?.tls_profile,
+            TlsProfile::ExperimentalPolarLac
+        );
+        assert_eq!(core.list_conversations()?.len(), 1);
+        Ok(())
+    }
+
+    #[cfg(feature = "desktop-api")]
+    #[tokio::test]
+    async fn test_desktop_local_api_security_origin_host_token_discovery_and_mcp(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use axum::body::Body;
+        use axum::http::{Request, StatusCode};
+        use tower::ServiceExt;
+
+        use crate::desktop_api::discovery::read_discovery_file;
+        use crate::desktop_api::server::{build_local_api_router, start_local_api_server};
+
+        let dir = tempdir()?;
+        let core = Arc::new(YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?);
+        core.store().upsert_conversation(&LocalConversation {
+            id: "conv_mcp".to_string(),
+            conv_type: "self".to_string(),
+            title: "文件传输助手".to_string(),
+            is_pinned: true,
+            muted_until_ms: None,
+            marked_unread: false,
+            unread_count: 0,
+            has_mention: false,
+            last_seq: 0,
+            last_read_seq: 0,
+            last_message_preview: None,
+            last_message_at_ms: None,
+            e2ee_enabled: false,
+        })?;
+
+        // 1) 中间件安全验证：伪造浏览器 Origin 必返 403，非法 Host 必返 403，错 Token 必返 401
+        let router = build_local_api_router(core.clone(), "TEST_ONLY_LOCAL_TOK", 0);
+
+        let evil_origin_req = Request::builder()
+            .uri("/v1/system/status")
+            .header("host", "127.0.0.1")
+            .header("origin", "https://evil-site.example")
+            .header("x-yusuo-token", "TEST_ONLY_LOCAL_TOK")
+            .body(Body::empty())?;
+        let resp_origin = router.clone().oneshot(evil_origin_req).await?;
+        assert_eq!(resp_origin.status(), StatusCode::FORBIDDEN);
+
+        let evil_host_req = Request::builder()
+            .uri("/v1/system/status")
+            .header("host", "rebind.attacker.example")
+            .header("x-yusuo-token", "TEST_ONLY_LOCAL_TOK")
+            .body(Body::empty())?;
+        let resp_host = router.clone().oneshot(evil_host_req).await?;
+        assert_eq!(resp_host.status(), StatusCode::FORBIDDEN);
+
+        let bad_tok_req = Request::builder()
+            .uri("/v1/system/status")
+            .header("host", "127.0.0.1")
+            .header("x-yusuo-token", "WRONG_TOKEN")
+            .body(Body::empty())?;
+        let resp_tok = router.oneshot(bad_tok_req).await?;
+        assert_eq!(resp_tok.status(), StatusCode::UNAUTHORIZED);
+
+        // 2) 真实 127.0.0.1 随机端口监听 + server.json 写入 + REST & MCP 联调
+        let disc_path = dir.path().join("runtime").join("server.json");
+        let server = start_local_api_server(core.clone(), Some(disc_path.clone())).await?;
+        let read_back = read_discovery_file(&disc_path)?;
+        assert_eq!(read_back.host, "127.0.0.1");
+        assert!(read_back.port > 0);
+
+        let http = reqwest::Client::builder().no_proxy().build()?;
+        let status_resp = http
+            .get(format!("{}/v1/system/status", read_back.base_url()))
+            .header("X-Yusuo-Token", &read_back.token)
+            .send()
+            .await?;
+        assert_eq!(status_resp.status().as_u16(), 200);
+        let status_json: serde_json::Value = status_resp.json().await?;
+        assert_eq!(status_json["platform"], "desktop");
+
+        // 通过内置 MCP Server 发消息并调用本地 FTS5 检索
+        let mcp_send = http
+            .post(&read_back.mcp_endpoint)
+            .header("X-Yusuo-Token", &read_back.token)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 1,
+                "method": "tools/call",
+                "params": {
+                    "name": "yusuo_send_message",
+                    "arguments": {
+                        "conversation_id": "conv_mcp",
+                        "content": "Antigravity 通过 MCP 写入测试部署脚本"
+                    }
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(mcp_send.status().as_u16(), 200);
+
+        let mcp_search = http
+            .post(&read_back.mcp_endpoint)
+            .header("X-Yusuo-Token", &read_back.token)
+            .json(&serde_json::json!({
+                "jsonrpc": "2.0",
+                "id": 2,
+                "method": "tools/call",
+                "params": {
+                    "name": "yusuo_search_messages",
+                    "arguments": { "q": "部署脚本" }
+                }
+            }))
+            .send()
+            .await?;
+        assert_eq!(mcp_search.status().as_u16(), 200);
+        let search_body: serde_json::Value = mcp_search.json().await?;
+        let hits = search_body["result"]["structuredContent"]["items"]
+            .as_array()
+            .ok_or("missing items array")?;
+        assert_eq!(hits.len(), 1);
+
+        server.shutdown();
+        assert!(!disc_path.exists());
+        Ok(())
+    }
+}

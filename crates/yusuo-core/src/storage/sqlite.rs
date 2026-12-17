@@ -1,0 +1,838 @@
+//! 模块职责: 管理本地 SQLite 镜像库（WAL 模式、FTS5 trigram 中英文全文检索、草稿、发送状态机与本地 API 审计表）。
+//! 关键依赖: rusqlite (bundled SQLite + FTS5)。
+//! 安全不变量:
+//!   1. 消息撤回时立即清空 content_plain，并由 SQLite AFTER UPDATE 触发器从 local_messages_fts 同步抹除原文。
+//!   2. 所有 SQL 查询严格使用参数绑定，彻底杜绝 SQL 注入与 FTS5 语法注入。
+//!
+//! 运维关联: 支撑断网离线浏览、10 万条本地消息 < 50ms 检索与多端草稿留存。
+
+use std::path::Path;
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use rusqlite::{params, Connection, OptionalExtension};
+
+use crate::error::{CoreError, CoreResult};
+use crate::models::{
+    ConversationDraft, LocalAuditEntry, LocalConversation, LocalMessage, LocalSendStatus,
+    SearchHit, SearchQuery, TlsProfile,
+};
+
+/// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
+#[derive(Clone)]
+pub struct LocalStore {
+    conn: Arc<Mutex<Connection>>,
+}
+
+impl LocalStore {
+    /// 打开或初始化指定路径的本地 SQLite 数据库并建全量表与 FTS5 触发器。
+    pub fn open(db_path: &Path) -> CoreResult<Self> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent)?;
+        }
+        let conn = Connection::open(db_path)?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    /// 打开内存 SQLite 数据库（专供高速单元测试使用）。
+    pub fn open_in_memory() -> CoreResult<Self> {
+        let conn = Connection::open_in_memory()?;
+        let store = Self {
+            conn: Arc::new(Mutex::new(conn)),
+        };
+        store.init_schema()?;
+        Ok(store)
+    }
+
+    fn lock(&self) -> CoreResult<std::sync::MutexGuard<'_, Connection>> {
+        self.conn
+            .lock()
+            .map_err(|_| CoreError::Validation("本地数据库锁状态异常".to_string()))
+    }
+
+    fn init_schema(&self) -> CoreResult<()> {
+        let conn = self.lock()?;
+        // WHY: 启用 WAL 日志模式避免前台 UI 渲染与后台同步线程互相阻塞；
+        // synchronous=NORMAL 在 WAL 下兼顾崩溃安全与高吞吐批量入库。
+        conn.execute_batch(
+            "
+            PRAGMA journal_mode = WAL;
+            PRAGMA synchronous = NORMAL;
+            PRAGMA foreign_keys = ON;
+            PRAGMA temp_store = MEMORY;
+
+            CREATE TABLE IF NOT EXISTS app_config (
+                key   TEXT PRIMARY KEY,
+                value TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_conversations (
+                id                   TEXT PRIMARY KEY,
+                conv_type            TEXT NOT NULL,
+                title                TEXT NOT NULL,
+                is_pinned            INTEGER NOT NULL DEFAULT 0,
+                muted_until_ms       INTEGER,
+                marked_unread        INTEGER NOT NULL DEFAULT 0,
+                unread_count         INTEGER NOT NULL DEFAULT 0,
+                has_mention          INTEGER NOT NULL DEFAULT 0,
+                last_seq             INTEGER NOT NULL DEFAULT 0,
+                last_read_seq        INTEGER NOT NULL DEFAULT 0,
+                last_message_preview TEXT,
+                last_message_at_ms   INTEGER,
+                e2ee_enabled         INTEGER NOT NULL DEFAULT 0
+            );
+
+            CREATE TABLE IF NOT EXISTS local_messages (
+                id              TEXT PRIMARY KEY,
+                conversation_id TEXT NOT NULL,
+                seq             INTEGER,
+                client_msg_id   TEXT NOT NULL,
+                sender_id       TEXT NOT NULL,
+                sender_name     TEXT NOT NULL DEFAULT '',
+                msg_type        TEXT NOT NULL,
+                delivery_origin TEXT NOT NULL DEFAULT 'server',
+                hlc_ts          TEXT NOT NULL DEFAULT '',
+                local_status    TEXT NOT NULL DEFAULT 'sent',
+                content_plain   TEXT,
+                mentions_json   TEXT,
+                reactions_json  TEXT,
+                recalled_at_ms  INTEGER,
+                created_at_ms   INTEGER NOT NULL
+            );
+
+            CREATE UNIQUE INDEX IF NOT EXISTS uq_local_messages_client_id
+                ON local_messages(conversation_id, client_msg_id);
+            CREATE INDEX IF NOT EXISTS idx_local_messages_conv_seq
+                ON local_messages(conversation_id, seq, created_at_ms);
+
+            -- WHY: 使用 FTS5 trigram 分词器原生支持中文任意子串、英文代码符号与离线零服务端压力检索，
+            -- 通过外部内容表 (content='local_messages') + 三个触发器保证索引与主表事务原子一致且不存双份正文。
+            CREATE VIRTUAL TABLE IF NOT EXISTS local_messages_fts USING fts5(
+                content_plain,
+                content='local_messages',
+                content_rowid='rowid',
+                tokenize='trigram'
+            );
+
+            CREATE TRIGGER IF NOT EXISTS trg_local_messages_ai
+            AFTER INSERT ON local_messages BEGIN
+                INSERT INTO local_messages_fts(rowid, content_plain)
+                VALUES (new.rowid, COALESCE(new.content_plain, ''));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_local_messages_ad
+            AFTER DELETE ON local_messages BEGIN
+                INSERT INTO local_messages_fts(local_messages_fts, rowid, content_plain)
+                VALUES ('delete', old.rowid, COALESCE(old.content_plain, ''));
+            END;
+
+            CREATE TRIGGER IF NOT EXISTS trg_local_messages_au
+            AFTER UPDATE OF content_plain ON local_messages BEGIN
+                INSERT INTO local_messages_fts(local_messages_fts, rowid, content_plain)
+                VALUES ('delete', old.rowid, COALESCE(old.content_plain, ''));
+                INSERT INTO local_messages_fts(rowid, content_plain)
+                VALUES (new.rowid, COALESCE(new.content_plain, ''));
+            END;
+
+            CREATE TABLE IF NOT EXISTS conversation_drafts (
+                conversation_id TEXT PRIMARY KEY,
+                draft_text      TEXT NOT NULL,
+                updated_at_ms   INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS local_api_scopes (
+                client_id     TEXT NOT NULL,
+                scope         TEXT NOT NULL,
+                granted_at_ms INTEGER NOT NULL,
+                PRIMARY KEY (client_id, scope)
+            );
+
+            CREATE TABLE IF NOT EXISTS local_api_audit_logs (
+                id            INTEGER PRIMARY KEY AUTOINCREMENT,
+                caller        TEXT NOT NULL,
+                action        TEXT NOT NULL,
+                target_id     TEXT NOT NULL,
+                allowed       INTEGER NOT NULL,
+                created_at_ms INTEGER NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS media_cache_entries (
+                object_id        TEXT PRIMARY KEY,
+                local_path       TEXT NOT NULL,
+                size_bytes       INTEGER NOT NULL,
+                last_accessed_ms INTEGER NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_media_cache_lru
+                ON media_cache_entries(last_accessed_ms ASC);
+            ",
+        )?;
+        Ok(())
+    }
+
+    // -------------------- app_config 配置项 --------------------
+
+    /// 读取持久化键值配置。
+    pub fn get_config(&self, key: &str) -> CoreResult<Option<String>> {
+        let conn = self.lock()?;
+        let val = conn
+            .query_row(
+                "SELECT value FROM app_config WHERE key = ?1",
+                params![key],
+                |row| row.get::<_, String>(0),
+            )
+            .optional()?;
+        Ok(val)
+    }
+
+    /// 写入或更新持久化键值配置。
+    pub fn set_config(&self, key: &str, value: &str) -> CoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO app_config(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    /// 删除指定键值配置（如退出登录时移除内存外残留态）。
+    pub fn delete_config(&self, key: &str) -> CoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute("DELETE FROM app_config WHERE key = ?1", params![key])?;
+        Ok(())
+    }
+
+    /// 读取当前持久化抗量子 TLS 配置档（默认 X25519MLKEM768）。
+    pub fn get_tls_profile(&self) -> CoreResult<TlsProfile> {
+        Ok(self
+            .get_config("tls_profile")?
+            .and_then(|v| TlsProfile::parse_str(&v))
+            .unwrap_or(TlsProfile::StandardMlKem))
+    }
+
+    /// 写入用户选择的抗量子 TLS 配置档。
+    pub fn set_tls_profile(&self, profile: TlsProfile) -> CoreResult<()> {
+        self.set_config("tls_profile", profile.as_str())
+    }
+
+    /// 读取本地统一增量同步游标 `local_sync_cursor`。
+    pub fn get_sync_cursor(&self) -> CoreResult<i64> {
+        Ok(self
+            .get_config("local_sync_cursor")?
+            .and_then(|v| v.parse::<i64>().ok())
+            .unwrap_or(0))
+    }
+
+    /// 推进本地统一增量同步游标（单调递增）。
+    pub fn set_sync_cursor(&self, cursor: i64) -> CoreResult<()> {
+        let prev = self.get_sync_cursor()?;
+        if cursor > prev {
+            self.set_config("local_sync_cursor", &cursor.to_string())?;
+        }
+        Ok(())
+    }
+
+    // -------------------- 会话与草稿 --------------------
+
+    /// 幂等写入或更新本地会话摘要。
+    pub fn upsert_conversation(&self, conv: &LocalConversation) -> CoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO local_conversations (
+                id, conv_type, title, is_pinned, muted_until_ms, marked_unread,
+                unread_count, has_mention, last_seq, last_read_seq,
+                last_message_preview, last_message_at_ms, e2ee_enabled
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13)
+             ON CONFLICT(id) DO UPDATE SET
+                conv_type = excluded.conv_type,
+                title = excluded.title,
+                is_pinned = excluded.is_pinned,
+                muted_until_ms = excluded.muted_until_ms,
+                marked_unread = excluded.marked_unread,
+                unread_count = excluded.unread_count,
+                has_mention = excluded.has_mention,
+                last_seq = MAX(local_conversations.last_seq, excluded.last_seq),
+                last_read_seq = MAX(local_conversations.last_read_seq, excluded.last_read_seq),
+                last_message_preview = COALESCE(excluded.last_message_preview, local_conversations.last_message_preview),
+                last_message_at_ms = COALESCE(excluded.last_message_at_ms, local_conversations.last_message_at_ms),
+                e2ee_enabled = excluded.e2ee_enabled",
+            params![
+                conv.id,
+                conv.conv_type,
+                conv.title,
+                i64::from(conv.is_pinned),
+                conv.muted_until_ms,
+                i64::from(conv.marked_unread),
+                conv.unread_count,
+                i64::from(conv.has_mention),
+                conv.last_seq,
+                conv.last_read_seq,
+                conv.last_message_preview,
+                conv.last_message_at_ms,
+                i64::from(conv.e2ee_enabled),
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 列出本地所有会话（置顶优先，其次按最新消息时间倒序）。
+    pub fn list_conversations(&self) -> CoreResult<Vec<LocalConversation>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT id, conv_type, title, is_pinned, muted_until_ms, marked_unread,
+                    unread_count, has_mention, last_seq, last_read_seq,
+                    last_message_preview, last_message_at_ms, e2ee_enabled
+             FROM local_conversations
+             ORDER BY is_pinned DESC, COALESCE(last_message_at_ms, 0) DESC, id ASC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(LocalConversation {
+                id: r.get(0)?,
+                conv_type: r.get(1)?,
+                title: r.get(2)?,
+                is_pinned: r.get::<_, i64>(3)? != 0,
+                muted_until_ms: r.get(4)?,
+                marked_unread: r.get::<_, i64>(5)? != 0,
+                unread_count: r.get(6)?,
+                has_mention: r.get::<_, i64>(7)? != 0,
+                last_seq: r.get(8)?,
+                last_read_seq: r.get(9)?,
+                last_message_preview: r.get(10)?,
+                last_message_at_ms: r.get(11)?,
+                e2ee_enabled: r.get::<_, i64>(12)? != 0,
+            })
+        })?;
+
+        let mut list = Vec::new();
+        for item in rows {
+            list.push(item?);
+        }
+        Ok(list)
+    }
+
+    /// 更新会话个人偏好（置顶 / 免打扰 / 标为未读）。
+    pub fn update_conversation_prefs(
+        &self,
+        conversation_id: &str,
+        is_pinned: Option<bool>,
+        muted_until_ms: Option<Option<i64>>,
+        marked_unread: Option<bool>,
+    ) -> CoreResult<()> {
+        let conn = self.lock()?;
+        if let Some(pinned) = is_pinned {
+            conn.execute(
+                "UPDATE local_conversations SET is_pinned = ?1 WHERE id = ?2",
+                params![i64::from(pinned), conversation_id],
+            )?;
+        }
+        if let Some(muted) = muted_until_ms {
+            conn.execute(
+                "UPDATE local_conversations SET muted_until_ms = ?1 WHERE id = ?2",
+                params![muted, conversation_id],
+            )?;
+        }
+        if let Some(unread) = marked_unread {
+            conn.execute(
+                "UPDATE local_conversations SET marked_unread = ?1 WHERE id = ?2",
+                params![i64::from(unread), conversation_id],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 保存或清空指定会话的本地未发送草稿。
+    pub fn set_draft(&self, conversation_id: &str, draft_text: &str) -> CoreResult<()> {
+        let conn = self.lock()?;
+        if draft_text.is_empty() {
+            conn.execute(
+                "DELETE FROM conversation_drafts WHERE conversation_id = ?1",
+                params![conversation_id],
+            )?;
+        } else {
+            let now_ms = Utc::now().timestamp_millis();
+            conn.execute(
+                "INSERT INTO conversation_drafts(conversation_id, draft_text, updated_at_ms)
+                 VALUES (?1, ?2, ?3)
+                 ON CONFLICT(conversation_id) DO UPDATE SET
+                    draft_text = excluded.draft_text,
+                    updated_at_ms = excluded.updated_at_ms",
+                params![conversation_id, draft_text, now_ms],
+            )?;
+        }
+        Ok(())
+    }
+
+    /// 获取指定会话草稿。
+    pub fn get_draft(&self, conversation_id: &str) -> CoreResult<Option<ConversationDraft>> {
+        let conn = self.lock()?;
+        let draft = conn
+            .query_row(
+                "SELECT conversation_id, draft_text, updated_at_ms
+                 FROM conversation_drafts WHERE conversation_id = ?1",
+                params![conversation_id],
+                |r| {
+                    Ok(ConversationDraft {
+                        conversation_id: r.get(0)?,
+                        draft_text: r.get(1)?,
+                        updated_at_ms: r.get(2)?,
+                    })
+                },
+            )
+            .optional()?;
+        Ok(draft)
+    }
+
+    /// 列出全部非空本地会话草稿（用于会话列表直接标红「[草稿]」）。
+    pub fn list_drafts(&self) -> CoreResult<Vec<ConversationDraft>> {
+        let conn = self.lock()?;
+        let mut stmt = conn.prepare(
+            "SELECT conversation_id, draft_text, updated_at_ms
+             FROM conversation_drafts ORDER BY updated_at_ms DESC",
+        )?;
+        let rows = stmt.query_map([], |r| {
+            Ok(ConversationDraft {
+                conversation_id: r.get(0)?,
+                draft_text: r.get(1)?,
+                updated_at_ms: r.get(2)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    // -------------------- 消息存储、发送状态机与批量入库 --------------------
+
+    /// 事务批量写入或更新本地消息（FTS5 触发器同步建索引，适合增量追平与 10 万级灌入）。
+    pub fn upsert_messages_batch(&self, messages: &[LocalMessage]) -> CoreResult<usize> {
+        if messages.is_empty() {
+            return Ok(0);
+        }
+        let mut conn = self.lock()?;
+        // WHY: 单事务包裹批量插入可将 10 万条 SQLite + FTS5 写入从数分钟压缩到亚秒/秒级
+        let tx = conn.transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO local_messages (
+                    id, conversation_id, seq, client_msg_id, sender_id, sender_name,
+                    msg_type, delivery_origin, hlc_ts, local_status, content_plain,
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                 ON CONFLICT(conversation_id, client_msg_id) DO UPDATE SET
+                    id = excluded.id,
+                    seq = COALESCE(excluded.seq, local_messages.seq),
+                    local_status = excluded.local_status,
+                    content_plain = excluded.content_plain,
+                    mentions_json = COALESCE(excluded.mentions_json, local_messages.mentions_json),
+                    reactions_json = COALESCE(excluded.reactions_json, local_messages.reactions_json),
+                    recalled_at_ms = COALESCE(excluded.recalled_at_ms, local_messages.recalled_at_ms)",
+            )?;
+            for msg in messages {
+                stmt.execute(params![
+                    msg.id,
+                    msg.conversation_id,
+                    msg.seq,
+                    msg.client_msg_id,
+                    msg.sender_id,
+                    msg.sender_name,
+                    msg.msg_type,
+                    msg.delivery_origin,
+                    msg.hlc_ts,
+                    msg.local_status,
+                    msg.content_plain,
+                    msg.mentions_json,
+                    msg.reactions_json,
+                    msg.recalled_at_ms,
+                    msg.created_at_ms,
+                ])?;
+            }
+        }
+        tx.commit()?;
+        Ok(messages.len())
+    }
+
+    /// 将本地 sending 消息流转为 sent（回填权威 id 与 seq）或 failed。
+    pub fn transition_local_message_status(
+        &self,
+        conversation_id: &str,
+        client_msg_id: &str,
+        new_status: LocalSendStatus,
+        authoritative_id: Option<&str>,
+        authoritative_seq: Option<i64>,
+    ) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_messages
+             SET local_status = ?1,
+                 id = COALESCE(?2, id),
+                 seq = COALESCE(?3, seq)
+             WHERE conversation_id = ?4 AND client_msg_id = ?5",
+            params![
+                new_status.as_str(),
+                authoritative_id,
+                authoritative_seq,
+                conversation_id,
+                client_msg_id,
+            ],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 收到撤回事件时立即抹除本地正文（自动触发 FTS5 索引删除，杜绝已撤回内容仍能被搜索命中）。
+    pub fn apply_message_recall(&self, message_id: &str, recalled_at_ms: i64) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_messages
+             SET content_plain = NULL,
+                 recalled_at_ms = ?1
+             WHERE id = ?2",
+            params![recalled_at_ms, message_id],
+        )?;
+        Ok(affected > 0)
+    }
+
+    /// 拉取指定会话的本地镜像消息（按时间轴升序返回）。
+    pub fn list_messages(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<LocalMessage>> {
+        let conn = self.lock()?;
+        let capped = limit.clamp(1, 500) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
+                    msg_type, delivery_origin, hlc_ts, local_status, content_plain,
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms
+             FROM (
+                SELECT * FROM local_messages
+                WHERE conversation_id = ?1
+                ORDER BY COALESCE(seq, 9223372036854775807) DESC, created_at_ms DESC
+                LIMIT ?2
+             )
+             ORDER BY COALESCE(seq, 9223372036854775807) ASC, created_at_ms ASC",
+        )?;
+        let rows = stmt.query_map(params![conversation_id, capped], Self::map_message_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(row?);
+        }
+        Ok(out)
+    }
+
+    /// 本地离线全文检索（3 字符及以上直走 SQLite FTS5 trigram 索引；1–2 字符自动降级安全子串匹配）。
+    pub fn search_messages(&self, query: &SearchQuery) -> CoreResult<Vec<SearchHit>> {
+        let trimmed = query.q.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        let limit = query.limit.unwrap_or(50).clamp(1, 200) as i64;
+        let conn = self.lock()?;
+
+        // WHY: SQLite FTS5 trigram 分词最小单元为 3 字符；>=3 字符时直走倒排索引（10万行 < 15ms），
+        // 1–2 字符中文短词回退 INSTR 子串扫描确保不漏召回。
+        if trimmed.chars().count() >= 3 {
+            let escaped = format!("\"{}\"", trimmed.replace('"', "\"\""));
+            let mut stmt = conn.prepare(
+                "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
+                        m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
+                        m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms,
+                        snippet(local_messages_fts, 0, '[', ']', '...', 16) AS snip
+                 FROM local_messages_fts
+                 JOIN local_messages m ON m.rowid = local_messages_fts.rowid
+                 WHERE local_messages_fts MATCH ?1
+                   AND m.recalled_at_ms IS NULL
+                   AND (?2 IS NULL OR m.conversation_id = ?2)
+                   AND (?3 IS NULL OR m.sender_id = ?3)
+                   AND (?4 IS NULL OR m.msg_type = ?4)
+                   AND (?5 IS NULL OR m.created_at_ms >= ?5)
+                   AND (?6 IS NULL OR m.created_at_ms <= ?6)
+                 ORDER BY m.created_at_ms DESC
+                 LIMIT ?7",
+            )?;
+            let rows = stmt.query_map(
+                params![
+                    escaped,
+                    query.conversation_id,
+                    query.sender_id,
+                    query.msg_type,
+                    query.since_ms,
+                    query.until_ms,
+                    limit,
+                ],
+                |r| {
+                    let message = Self::map_message_row(r)?;
+                    let snippet: String = r.get(15)?;
+                    Ok(SearchHit { message, snippet })
+                },
+            )?;
+            let mut hits = Vec::new();
+            for item in rows {
+                hits.push(item?);
+            }
+            return Ok(hits);
+        }
+
+        let needle_lower = trimmed.to_lowercase();
+        let mut stmt = conn.prepare(
+            "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
+                    m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
+                    m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms
+             FROM local_messages m
+             WHERE m.recalled_at_ms IS NULL
+               AND m.content_plain IS NOT NULL
+               AND INSTR(LOWER(m.content_plain), ?1) > 0
+               AND (?2 IS NULL OR m.conversation_id = ?2)
+               AND (?3 IS NULL OR m.sender_id = ?3)
+               AND (?4 IS NULL OR m.msg_type = ?4)
+               AND (?5 IS NULL OR m.created_at_ms >= ?5)
+               AND (?6 IS NULL OR m.created_at_ms <= ?6)
+             ORDER BY m.created_at_ms DESC
+             LIMIT ?7",
+        )?;
+        let rows = stmt.query_map(
+            params![
+                needle_lower,
+                query.conversation_id,
+                query.sender_id,
+                query.msg_type,
+                query.since_ms,
+                query.until_ms,
+                limit,
+            ],
+            |r| {
+                let message = Self::map_message_row(r)?;
+                let snippet = message
+                    .content_plain
+                    .clone()
+                    .unwrap_or_default()
+                    .chars()
+                    .take(80)
+                    .collect();
+                Ok(SearchHit { message, snippet })
+            },
+        )?;
+        let mut hits = Vec::new();
+        for item in rows {
+            hits.push(item?);
+        }
+        Ok(hits)
+    }
+
+    fn map_message_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalMessage> {
+        Ok(LocalMessage {
+            id: r.get(0)?,
+            conversation_id: r.get(1)?,
+            seq: r.get(2)?,
+            client_msg_id: r.get(3)?,
+            sender_id: r.get(4)?,
+            sender_name: r.get(5)?,
+            msg_type: r.get(6)?,
+            delivery_origin: r.get(7)?,
+            hlc_ts: r.get(8)?,
+            local_status: r.get(9)?,
+            content_plain: r.get(10)?,
+            mentions_json: r.get(11)?,
+            reactions_json: r.get(12)?,
+            recalled_at_ms: r.get(13)?,
+            created_at_ms: r.get(14)?,
+        })
+    }
+
+    // -------------------- 本地 API Scope 授权与审计日志 --------------------
+
+    /// 授予指定本地脚本/Agent 最小权限 Scope。
+    pub fn grant_scope(&self, client_id: &str, scope: &str) -> CoreResult<()> {
+        let conn = self.lock()?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO local_api_scopes(client_id, scope, granted_at_ms)
+             VALUES (?1, ?2, ?3)
+             ON CONFLICT(client_id, scope) DO UPDATE SET granted_at_ms = excluded.granted_at_ms",
+            params![client_id, scope, now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// 校验指定客户端是否已被授权给定 Scope。
+    pub fn has_scope(&self, client_id: &str, scope: &str) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM local_api_scopes WHERE client_id = ?1 AND (scope = ?2 OR scope = '*')",
+            params![client_id, scope],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 写入本地 API / MCP 审计日志。
+    pub fn append_audit_log(
+        &self,
+        caller: &str,
+        action: &str,
+        target_id: &str,
+        allowed: bool,
+    ) -> CoreResult<()> {
+        let conn = self.lock()?;
+        let now_ms = Utc::now().timestamp_millis();
+        conn.execute(
+            "INSERT INTO local_api_audit_logs(caller, action, target_id, allowed, created_at_ms)
+             VALUES (?1, ?2, ?3, ?4, ?5)",
+            params![caller, action, target_id, i64::from(allowed), now_ms],
+        )?;
+        Ok(())
+    }
+
+    /// 查询最近本地 API / MCP 审计日志。
+    pub fn list_audit_logs(&self, limit: usize) -> CoreResult<Vec<LocalAuditEntry>> {
+        let conn = self.lock()?;
+        let capped = limit.clamp(1, 200) as i64;
+        let mut stmt = conn.prepare(
+            "SELECT id, caller, action, target_id, allowed, created_at_ms
+             FROM local_api_audit_logs
+             ORDER BY id DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![capped], |r| {
+            Ok(LocalAuditEntry {
+                id: r.get(0)?,
+                caller: r.get(1)?,
+                action: r.get(2)?,
+                target_id: r.get(3)?,
+                allowed: r.get::<_, i64>(4)? != 0,
+                created_at_ms: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for item in rows {
+            out.push(item?);
+        }
+        Ok(out)
+    }
+
+    // -------------------- 媒体 LRU 缓存元数据操作 --------------------
+
+    /// 写入或刷新媒体缓存索引，并返回超出 cap_bytes 需淘汰的旧文件列表。
+    pub fn record_cache_entry_and_evict(
+        &self,
+        object_id: &str,
+        local_path: &str,
+        size_bytes: u64,
+        cap_bytes: u64,
+    ) -> CoreResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let now_ms = Utc::now().timestamp_millis();
+        let tx = conn.transaction()?;
+        tx.execute(
+            "INSERT INTO media_cache_entries(object_id, local_path, size_bytes, last_accessed_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(object_id) DO UPDATE SET
+                local_path = excluded.local_path,
+                size_bytes = excluded.size_bytes,
+                last_accessed_ms = excluded.last_accessed_ms",
+            params![object_id, local_path, size_bytes as i64, now_ms],
+        )?;
+
+        let mut total: u64 = tx.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0) FROM media_cache_entries",
+            [],
+            |r| Ok(r.get::<_, i64>(0)?.max(0) as u64),
+        )?;
+
+        let mut evicted_paths = Vec::new();
+        if total > cap_bytes {
+            let candidates: Vec<(String, String, u64)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT object_id, local_path, size_bytes
+                     FROM media_cache_entries
+                     WHERE object_id <> ?1
+                     ORDER BY last_accessed_ms ASC",
+                )?;
+                let rows = stmt.query_map(params![object_id], |r| {
+                    Ok((
+                        r.get::<_, String>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?.max(0) as u64,
+                    ))
+                })?;
+                let mut items = Vec::new();
+                for row in rows {
+                    items.push(row?);
+                }
+                items
+            };
+
+            for (oid, path, sz) in candidates {
+                if total <= cap_bytes {
+                    break;
+                }
+                tx.execute(
+                    "DELETE FROM media_cache_entries WHERE object_id = ?1",
+                    params![oid],
+                )?;
+                evicted_paths.push(path);
+                total = total.saturating_sub(sz);
+            }
+        }
+        tx.commit()?;
+        Ok(evicted_paths)
+    }
+
+    /// 刷新某媒体对象的最近访问时间并返回本地路径。
+    pub fn touch_cache_entry(&self, object_id: &str) -> CoreResult<Option<String>> {
+        let conn = self.lock()?;
+        let path = conn
+            .query_row(
+                "SELECT local_path FROM media_cache_entries WHERE object_id = ?1",
+                params![object_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if path.is_some() {
+            let now_ms = Utc::now().timestamp_millis();
+            conn.execute(
+                "UPDATE media_cache_entries SET last_accessed_ms = ?1 WHERE object_id = ?2",
+                params![now_ms, object_id],
+            )?;
+        }
+        Ok(path)
+    }
+
+    /// 统计当前本地媒体缓存占用字节数与条目数。
+    pub fn media_cache_usage(&self) -> CoreResult<(u64, usize)> {
+        let conn = self.lock()?;
+        let (used, count) = conn.query_row(
+            "SELECT COALESCE(SUM(size_bytes), 0), COUNT(1) FROM media_cache_entries",
+            [],
+            |r| {
+                Ok((
+                    r.get::<_, i64>(0)?.max(0) as u64,
+                    r.get::<_, i64>(1)?.max(0) as usize,
+                ))
+            },
+        )?;
+        Ok((used, count))
+    }
+
+    /// 清空全部媒体缓存索引并返回需删除的物理路径列表。
+    pub fn clear_media_cache_entries(&self) -> CoreResult<Vec<String>> {
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let paths: Vec<String> = {
+            let mut stmt = tx.prepare("SELECT local_path FROM media_cache_entries")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            let mut items = Vec::new();
+            for row in rows {
+                items.push(row?);
+            }
+            items
+        };
+        tx.execute("DELETE FROM media_cache_entries", [])?;
+        tx.commit()?;
+        Ok(paths)
+    }
+}

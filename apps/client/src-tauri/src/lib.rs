@@ -1,0 +1,323 @@
+//! 模块职责: 语梭 Yusuo Tauri v2 桌面端与移动端统一宿主库，将共享 yusuo-core 暴露为强类型 Tauri IPC Commands。
+//! 关键依赖: tauri v2, yusuo-core, tokio。
+//! 安全不变量:
+//!   1. 桌面端自动在 127.0.0.1:<随机端口> 拉起本地 API/MCP 并写仅当前用户可读 server.json；
+//!   2. 移动端通过条件编译彻底剔除本地 TCP 监听与外部子进程，严格遵循 iOS/Android 商店审核规范。
+//!
+//! 运维关联: 支持 `cargo tauri dev` (桌面)、`cargo tauri android dev` 与 `cargo tauri ios dev` 一套代码四端构建。
+
+pub mod mobile;
+
+use std::sync::{Arc, Mutex};
+
+use chrono::Utc;
+use serde::Deserialize;
+use tauri::{Emitter, Manager, State};
+use yusuo_core::{
+    ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation, LocalMessage, PlatformKind,
+    SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, YusuoCore,
+};
+
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use yusuo_core::desktop_api::discovery::default_discovery_path;
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
+use yusuo_core::desktop_api::server::{start_local_api_server, RunningLocalApiServer};
+
+use crate::mobile::{parse_yusuo_deep_link, DeepLinkAction};
+
+/// 托管在 Tauri App 状态中的共享核心与桌面本地 API 句柄。
+struct ClientAppState {
+    core: Arc<YusuoCore>,
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    _local_server: Mutex<Option<RunningLocalApiServer>>,
+}
+
+#[derive(Debug, Deserialize)]
+struct UpdatePrefsInput {
+    conversation_id: String,
+    is_pinned: Option<bool>,
+    muted_until_ms: Option<Option<i64>>,
+    marked_unread: Option<bool>,
+}
+
+fn map_err(err: yusuo_core::CoreError) -> String {
+    format!("[{}] {}", err.error_code(), err)
+}
+
+#[tauri::command]
+fn get_system_status(state: State<'_, ClientAppState>) -> Result<SystemStatus, String> {
+    state.core.system_status().map_err(map_err)
+}
+
+#[tauri::command]
+fn list_conversations(state: State<'_, ClientAppState>) -> Result<Vec<LocalConversation>, String> {
+    state.core.list_conversations().map_err(map_err)
+}
+
+#[tauri::command]
+fn list_messages(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    limit: Option<usize>,
+) -> Result<Vec<LocalMessage>, String> {
+    state
+        .core
+        .list_messages(&conversation_id, limit.unwrap_or(100))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn send_message(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    content: String,
+    client_msg_id: Option<String>,
+) -> Result<LocalMessage, String> {
+    state
+        .core
+        .send_text_message(&conversation_id, &content, client_msg_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn recall_message(
+    state: State<'_, ClientAppState>,
+    message_id: String,
+) -> Result<bool, String> {
+    state
+        .core
+        .recall_message(&message_id)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn search_messages(
+    state: State<'_, ClientAppState>,
+    query: SearchQuery,
+) -> Result<Vec<SearchHit>, String> {
+    state.core.search_messages(&query).map_err(map_err)
+}
+
+#[tauri::command]
+fn set_draft(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    draft_text: String,
+) -> Result<(), String> {
+    state
+        .core
+        .set_draft(&conversation_id, &draft_text)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn list_drafts(state: State<'_, ClientAppState>) -> Result<Vec<ConversationDraft>, String> {
+    state.core.list_drafts().map_err(map_err)
+}
+
+#[tauri::command]
+fn update_conversation_prefs(
+    state: State<'_, ClientAppState>,
+    input: UpdatePrefsInput,
+) -> Result<(), String> {
+    state
+        .core
+        .store()
+        .update_conversation_prefs(
+            &input.conversation_id,
+            input.is_pinned,
+            input.muted_until_ms,
+            input.marked_unread,
+        )
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn switch_tls_profile(
+    state: State<'_, ClientAppState>,
+    target: TlsProfile,
+) -> Result<TlsSwitchResult, String> {
+    state.core.switch_tls_profile(target).map_err(map_err)
+}
+
+#[tauri::command]
+fn clear_media_cache(state: State<'_, ClientAppState>) -> Result<usize, String> {
+    state.core.media_cache().clear_all().map_err(map_err)
+}
+
+#[tauri::command]
+fn list_local_audit_logs(
+    state: State<'_, ClientAppState>,
+    limit: Option<usize>,
+) -> Result<Vec<LocalAuditEntry>, String> {
+    state
+        .core
+        .list_local_audit_logs(limit.unwrap_or(50))
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
+    parse_yusuo_deep_link(&raw_url)
+}
+
+/// 当本地 SQLite 尚为空库时注入个人备忘（文件传输助手）与演示研发群，方便首开体验 FTS5 检索与 Markdown。
+fn seed_initial_local_workspace(core: &YusuoCore) {
+    let existing = core.list_conversations().unwrap_or_default();
+    if !existing.is_empty() {
+        return;
+    }
+    let now = Utc::now().timestamp_millis();
+    let _ = core.store().upsert_conversation(&LocalConversation {
+        id: "self-memo".to_string(),
+        conv_type: "self".to_string(),
+        title: "文件传输助手".to_string(),
+        is_pinned: true,
+        muted_until_ms: None,
+        marked_unread: false,
+        unread_count: 0,
+        has_mention: false,
+        last_seq: 1,
+        last_read_seq: 1,
+        last_message_preview: Some("跨桌面端与移动端同步备忘、截图与 5 GB 云盘文件".to_string()),
+        last_message_at_ms: Some(now),
+        e2ee_enabled: false,
+    });
+    let _ = core.store().upsert_conversation(&LocalConversation {
+        id: "grp-yusuo-core".to_string(),
+        conv_type: "group".to_string(),
+        title: "语梭抗量子架构群".to_string(),
+        is_pinned: false,
+        muted_until_ms: None,
+        marked_unread: false,
+        unread_count: 1,
+        has_mention: true,
+        last_seq: 2,
+        last_read_seq: 1,
+        last_message_preview: Some(
+            "@你 已切换私有读写 COS server_proxy 模式与 FTS5 检索".to_string(),
+        ),
+        last_message_at_ms: Some(now - 30_000),
+        e2ee_enabled: false,
+    });
+
+    let _ = core.store().upsert_messages_batch(&[
+        LocalMessage {
+            id: "seed-msg-01".to_string(),
+            conversation_id: "self-memo".to_string(),
+            seq: Some(1),
+            client_msg_id: "seed-client-01".to_string(),
+            sender_id: "local-self".to_string(),
+            sender_name: "我".to_string(),
+            msg_type: "text".to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{now}:1"),
+            local_status: "sent".to_string(),
+            content_plain: Some(
+                "欢迎使用 **语梭 Yusuo**（Tauri v2 桌面+移动统一客户端）。\n\n支持离线 SQLite **FTS5** 中文与代码检索：\n```powershell\nyusuo status --json\nyusuo search \"部署脚本\" --json\n```"
+                    .to_string(),
+            ),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: now - 60_000,
+        },
+        LocalMessage {
+            id: "seed-msg-02".to_string(),
+            conversation_id: "grp-yusuo-core".to_string(),
+            seq: Some(1),
+            client_msg_id: "seed-client-02".to_string(),
+            sender_id: "peer-arch".to_string(),
+            sender_name: "架构守护".to_string(),
+            msg_type: "text".to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{now}:2"),
+            local_status: "sent".to_string(),
+            content_plain: Some(
+                "服务端 Stage 0–5 已就绪：默认 `:443` 使用 `X25519MLKEM768`，私有对象存储仅由服务端经广州免费内网流式代理。".to_string(),
+            ),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: now - 45_000,
+        },
+    ]);
+}
+
+/// Tauri v2 桌面端与移动端统一启动入口。
+#[cfg_attr(mobile, tauri::mobile_entry_point)]
+pub fn run() {
+    let builder = tauri::Builder::default()
+        .setup(|app| {
+            let app_data_dir = app
+                .path()
+                .app_local_data_dir()
+                .unwrap_or_else(|_| std::env::temp_dir().join("yusuo_client"));
+
+            #[cfg(any(target_os = "android", target_os = "ios"))]
+            let platform = PlatformKind::Mobile;
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let platform = PlatformKind::Desktop;
+
+            let server_url = std::env::var("YUSUO_SERVER_URL")
+                .unwrap_or_else(|_| "https://yusuo.online".to_string());
+            let core = Arc::new(
+                YusuoCore::init(CoreConfig::new(app_data_dir, server_url, platform))
+                    .map_err(|e| std::io::Error::other(e.to_string()))?,
+            );
+            seed_initial_local_workspace(&core);
+
+            // 将 Core 内部广播事件转发给前端 WebView
+            let handle_for_events = app.handle().clone();
+            let mut rx = core.subscribe_events();
+            tauri::async_runtime::spawn(async move {
+                while let Ok(ev) = rx.recv().await {
+                    let _ = handle_for_events.emit("yusuo://event", ev);
+                }
+            });
+
+            // SECURITY: 仅桌面端启动 127.0.0.1:<随机端口> 本地 API + MCP Server；移动端完全剔除此路径
+            #[cfg(not(any(target_os = "android", target_os = "ios")))]
+            let local_server_slot = {
+                let slot: Mutex<Option<RunningLocalApiServer>> = Mutex::new(None);
+                let core_clone = core.clone();
+                let disc_path = default_discovery_path().ok();
+                if let Ok(running) =
+                    tauri::async_runtime::block_on(start_local_api_server(core_clone, disc_path))
+                {
+                    if let Ok(mut guard) = slot.lock() {
+                        *guard = Some(running);
+                    }
+                }
+                slot
+            };
+
+            app.manage(ClientAppState {
+                core,
+                #[cfg(not(any(target_os = "android", target_os = "ios")))]
+                _local_server: local_server_slot,
+            });
+            Ok(())
+        })
+        .invoke_handler(tauri::generate_handler![
+            get_system_status,
+            list_conversations,
+            list_messages,
+            send_message,
+            recall_message,
+            search_messages,
+            set_draft,
+            list_drafts,
+            update_conversation_prefs,
+            switch_tls_profile,
+            clear_media_cache,
+            list_local_audit_logs,
+            parse_deep_link,
+        ]);
+
+    if let Err(err) = builder.run(tauri::generate_context!()) {
+        eprintln!("Yusuo Tauri runtime exited with error: {err}");
+    }
+}

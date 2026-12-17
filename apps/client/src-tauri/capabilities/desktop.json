@@ -1,0 +1,10 @@
+{
+  "identifier": "desktop-extra",
+  "description": "语梭桌面端（Windows / macOS / Linux）专属窗口与系统能力集",
+  "platforms": ["windows", "macOS", "linux"],
+  "windows": ["main"],
+  "permissions": [
+    "core:window:allow-set-title",
+    "core:event:default"
+  ]
+}

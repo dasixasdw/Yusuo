@@ -1,0 +1,496 @@
+//! 模块职责: 提供跨桌面与移动端 100% 共享的核心业务门面 YusuoCore。
+//! 关键依赖: LocalStore, MediaLruCache, CloudApiClient, tokio::sync::broadcast。
+//! 安全不变量:
+//!   1. 切换抗量子 TLS 传输栈时立即清除活动会话令牌强制退回登录页重登，但 100% 保留本地 SQLite 数据。
+//!   2. 移动端实例化时绝不启动任何本地监听端口，且默认强制 1 GiB 媒体 LRU 上限。
+//!
+//! 运维关联: Tauri 桌面/移动 Commands、桌面本地 HTTP/MCP API 与 CLI 全部通过本门面访问核心能力。
+
+use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::RwLock;
+
+use chrono::Utc;
+use serde_json::{json, Value};
+use tokio::sync::broadcast;
+use uuid::Uuid;
+
+use crate::error::{CoreError, CoreResult};
+use crate::models::{
+    ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation, LocalMessage,
+    LocalSendStatus, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
+    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MOBILE_LRU_CAP_BYTES,
+};
+use crate::storage::lru_cache::MediaLruCache;
+use crate::storage::sqlite::LocalStore;
+use crate::sync::client::CloudApiClient;
+
+/// Core 初始化配置。
+#[derive(Debug, Clone)]
+pub struct CoreConfig {
+    /// 数据根目录（存放 SQLite 数据库与媒体 LRU 缓存）。
+    pub data_dir: PathBuf,
+    /// 云端 API 基础地址（默认 `https://yusuo.online` 或自定义测试地址）。
+    pub server_url: String,
+    /// 当前运行形态（桌面端或移动端）。
+    pub platform: PlatformKind,
+    /// 可选覆盖本地媒体 LRU 缓存上限（默认桌面 5 GiB / 移动 1 GiB）。
+    pub lru_cap_bytes: Option<u64>,
+}
+
+impl CoreConfig {
+    /// 构建带平台默认 LRU 上限的标准配置。
+    pub fn new(data_dir: PathBuf, server_url: impl Into<String>, platform: PlatformKind) -> Self {
+        Self {
+            data_dir,
+            server_url: server_url.into(),
+            platform,
+            lru_cap_bytes: None,
+        }
+    }
+
+    /// 计算最终生效的媒体 LRU 上限字节数。
+    pub fn effective_lru_cap_bytes(&self) -> u64 {
+        self.lru_cap_bytes.unwrap_or(match self.platform {
+            PlatformKind::Desktop => DESKTOP_LRU_CAP_BYTES,
+            PlatformKind::Mobile => MOBILE_LRU_CAP_BYTES,
+        })
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct SessionMemoryState {
+    access_token: Option<String>,
+    user_id: Option<String>,
+    username: Option<String>,
+    role: Option<String>,
+    local_api_address: Option<String>,
+}
+
+/// 语梭跨端共享本地核心实例。
+pub struct YusuoCore {
+    platform: PlatformKind,
+    store: LocalStore,
+    media_cache: MediaLruCache,
+    cloud: CloudApiClient,
+    session: RwLock<SessionMemoryState>,
+    events_tx: broadcast::Sender<CoreEvent>,
+    event_seq: AtomicU64,
+}
+
+impl YusuoCore {
+    /// 初始化共享 Rust Core（自动建库、初始化 FTS5 与媒体 LRU 缓存目录）。
+    pub fn init(config: CoreConfig) -> CoreResult<Self> {
+        std::fs::create_dir_all(&config.data_dir)?;
+        let db_path = config.data_dir.join("yusuo_local.db");
+        let cache_dir = config.data_dir.join("media_cache");
+        let store = LocalStore::open(&db_path)?;
+        let media_cache =
+            MediaLruCache::new(cache_dir, config.effective_lru_cap_bytes(), store.clone())?;
+        let cloud = CloudApiClient::new(config.server_url)?;
+        let (events_tx, _) = broadcast::channel(256);
+
+        Ok(Self {
+            platform: config.platform,
+            store,
+            media_cache,
+            cloud,
+            session: RwLock::new(SessionMemoryState::default()),
+            events_tx,
+            event_seq: AtomicU64::new(1),
+        })
+    }
+
+    /// 返回当前平台类型。
+    pub fn platform(&self) -> PlatformKind {
+        self.platform
+    }
+
+    /// 返回底层本地 SQLite 存储句柄（供高级测试与迁移使用）。
+    pub fn store(&self) -> &LocalStore {
+        &self.store
+    }
+
+    /// 返回本地磁盘媒体 LRU 缓存管理器。
+    pub fn media_cache(&self) -> &MediaLruCache {
+        &self.media_cache
+    }
+
+    /// 返回云端 HTTP 客户端句柄。
+    pub fn cloud(&self) -> &CloudApiClient {
+        &self.cloud
+    }
+
+    /// 订阅本地实时事件流（供桌面 SSE `/v1/events` 与 Tauri 前端监听）。
+    pub fn subscribe_events(&self) -> broadcast::Receiver<CoreEvent> {
+        self.events_tx.subscribe()
+    }
+
+    /// 向所有订阅方广播进程内实时事件。
+    pub fn emit_local_event(&self, event: &str, data: Value) {
+        let seq = self.event_seq.fetch_add(1, Ordering::Relaxed);
+        let _ = self.events_tx.send(CoreEvent {
+            seq,
+            event: event.to_string(),
+            data,
+        });
+    }
+
+    /// 记录桌面本地 API 实际监听地址（仅桌面端调用；移动端严禁设置）。
+    pub fn set_local_api_address(&self, addr: Option<String>) {
+        if self.platform == PlatformKind::Mobile {
+            return;
+        }
+        if let Ok(mut guard) = self.session.write() {
+            guard.local_api_address = addr;
+        }
+    }
+
+    /// 写入内存会话态（登录成功后调用；进程退出自动消失，不落明文数据库）。
+    pub fn set_active_session(
+        &self,
+        access_token: String,
+        user_id: String,
+        username: String,
+        role: String,
+    ) {
+        if let Ok(mut guard) = self.session.write() {
+            guard.access_token = Some(access_token);
+            guard.user_id = Some(user_id);
+            guard.username = Some(username);
+            guard.role = Some(role);
+        }
+    }
+
+    /// 清除内存会话态（退出登录或切换 TLS 配置档时调用，绝不删除本地 SQLite 数据）。
+    pub fn clear_active_session(&self) {
+        if let Ok(mut guard) = self.session.write() {
+            guard.access_token = None;
+            guard.user_id = None;
+            guard.username = None;
+            guard.role = None;
+        }
+    }
+
+    /// 返回完整系统实时状态快照（供 `GET /v1/system/status`、CLI 与 UI 顶栏使用）。
+    pub fn system_status(&self) -> CoreResult<SystemStatus> {
+        let session = self
+            .session
+            .read()
+            .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?
+            .clone();
+        let tls_profile = self.store.get_tls_profile()?;
+        let local_sync_cursor = self.store.get_sync_cursor()?;
+        let media_cache = self.media_cache.stats()?;
+
+        Ok(SystemStatus {
+            version: env!("CARGO_PKG_VERSION").to_string(),
+            platform: self.platform,
+            server_url: self.cloud.base_url(),
+            logged_in: session.access_token.is_some(),
+            current_username: session.username,
+            current_role: session.role,
+            local_sync_cursor,
+            tls_profile,
+            negotiated_tls_group: self.cloud.last_negotiated_tls_group(),
+            local_api_address: if self.platform == PlatformKind::Desktop {
+                session.local_api_address
+            } else {
+                None
+            },
+            media_cache,
+        })
+    }
+
+    /// 切换抗量子 TLS 传输栈配置档：优雅断开旧会话、100% 保留本地 SQLite 并通知 UI 自动退回登录页。
+    pub fn switch_tls_profile(&self, target: TlsProfile) -> CoreResult<TlsSwitchResult> {
+        self.store.set_tls_profile(target)?;
+        let was_logged_in = self
+            .session
+            .read()
+            .map(|g| g.access_token.is_some())
+            .unwrap_or(false);
+        self.clear_active_session();
+        self.emit_local_event(
+            "tls.profile_changed",
+            json!({
+                "tls_profile": target.as_str(),
+                "default_port": target.default_port(),
+                "relogin_required": was_logged_in,
+            }),
+        );
+        Ok(TlsSwitchResult {
+            tls_profile: target,
+            relogin_required: was_logged_in,
+            local_data_preserved: true,
+        })
+    }
+
+    /// 列出本地所有镜像会话（离线毫秒秒返）。
+    pub fn list_conversations(&self) -> CoreResult<Vec<LocalConversation>> {
+        self.store.list_conversations()
+    }
+
+    /// 拉取指定会话的本地消息列表。
+    pub fn list_messages(
+        &self,
+        conversation_id: &str,
+        limit: usize,
+    ) -> CoreResult<Vec<LocalMessage>> {
+        self.store.list_messages(conversation_id, limit)
+    }
+
+    /// 离线本地 FTS5 全文检索（支持中文词组、代码标识符、发送人与时间过滤）。
+    pub fn search_messages(&self, query: &SearchQuery) -> CoreResult<Vec<SearchHit>> {
+        self.store.search_messages(query)
+    }
+
+    /// 读写本地会话草稿。
+    pub fn set_draft(&self, conversation_id: &str, draft_text: &str) -> CoreResult<()> {
+        self.store.set_draft(conversation_id, draft_text)
+    }
+
+    /// 获取全部本地非空会话草稿。
+    pub fn list_drafts(&self) -> CoreResult<Vec<ConversationDraft>> {
+        self.store.list_drafts()
+    }
+
+    /// 客户端发送状态机：先原子落本地 SQLite (`sending`)，在线时上送云端转 `sent`，失败标记 `failed` 可一键重发。
+    pub async fn send_text_message(
+        &self,
+        conversation_id: &str,
+        content: &str,
+        existing_client_msg_id: Option<String>,
+    ) -> CoreResult<LocalMessage> {
+        let trimmed = content.trim();
+        if trimmed.is_empty() {
+            return Err(CoreError::Validation("消息内容不能为空".to_string()));
+        }
+
+        let now_ms = Utc::now().timestamp_millis();
+        let client_msg_id = existing_client_msg_id.unwrap_or_else(|| Uuid::now_v7().to_string());
+        let local_id = Uuid::now_v7().to_string();
+
+        let (token_opt, sender_id, sender_name) = {
+            let guard = self
+                .session
+                .read()
+                .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+            (
+                guard.access_token.clone(),
+                guard
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-self".to_string()),
+                guard
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "本机用户".to_string()),
+            )
+        };
+
+        // 1) 立即写入本地 SQLite (local_status = sending)，确保弱网/断网零丢字
+        let mut local_msg = LocalMessage {
+            id: local_id,
+            conversation_id: conversation_id.to_string(),
+            seq: None,
+            client_msg_id: client_msg_id.clone(),
+            sender_id,
+            sender_name,
+            msg_type: "text".to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{now_ms}:0"),
+            local_status: LocalSendStatus::Sending.as_str().to_string(),
+            content_plain: Some(trimmed.to_string()),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: now_ms,
+        };
+        self.store.upsert_messages_batch(&[local_msg.clone()])?;
+        // 清空该会话已发送草稿
+        let _ = self.store.set_draft(conversation_id, "");
+
+        // 2) 若持有有效云端令牌则上送云端；离线模式保留 sent(local) 或 failed 供稍后重发
+        if let Some(token) = token_opt {
+            match self
+                .cloud
+                .send_message(&token, conversation_id, &client_msg_id, trimmed)
+                .await
+            {
+                Ok(resp) => {
+                    let auth_id = resp
+                        .get("id")
+                        .and_then(Value::as_str)
+                        .map(ToString::to_string);
+                    let auth_seq = resp.get("seq").and_then(Value::as_i64);
+                    self.store.transition_local_message_status(
+                        conversation_id,
+                        &client_msg_id,
+                        LocalSendStatus::Sent,
+                        auth_id.as_deref(),
+                        auth_seq,
+                    )?;
+                    if let Some(id_val) = auth_id {
+                        local_msg.id = id_val;
+                    }
+                    local_msg.seq = auth_seq;
+                    local_msg.local_status = LocalSendStatus::Sent.as_str().to_string();
+                }
+                Err(err) => {
+                    self.store.transition_local_message_status(
+                        conversation_id,
+                        &client_msg_id,
+                        LocalSendStatus::Failed,
+                        None,
+                        None,
+                    )?;
+                    return Err(err);
+                }
+            }
+        } else {
+            // 本地离线/未登录演示模式：直接标记为 local sent 以便完整体验本地 FTS5 与撤回
+            let next_seq = self
+                .store
+                .list_messages(conversation_id, 500)?
+                .iter()
+                .filter_map(|m| m.seq)
+                .max()
+                .unwrap_or(0)
+                + 1;
+            self.store.transition_local_message_status(
+                conversation_id,
+                &client_msg_id,
+                LocalSendStatus::Sent,
+                None,
+                Some(next_seq),
+            )?;
+            local_msg.seq = Some(next_seq);
+            local_msg.local_status = LocalSendStatus::Sent.as_str().to_string();
+        }
+
+        // 更新本地会话预览摘要
+        if let Some(mut conv) = self
+            .store
+            .list_conversations()?
+            .into_iter()
+            .find(|c| c.id == conversation_id)
+        {
+            conv.last_seq = conv.last_seq.max(local_msg.seq.unwrap_or(conv.last_seq));
+            conv.last_message_preview = Some(trimmed.chars().take(64).collect());
+            conv.last_message_at_ms = Some(now_ms);
+            self.store.upsert_conversation(&conv)?;
+        }
+
+        self.emit_local_event("message.new", serde_json::to_value(&local_msg)?);
+        Ok(local_msg)
+    }
+
+    /// 60 秒内撤回消息：在线先通知云端，随后立即抹除本地 SQLite 原文与 FTS5 索引。
+    pub async fn recall_message(&self, message_id: &str) -> CoreResult<bool> {
+        let token_opt = self
+            .session
+            .read()
+            .ok()
+            .and_then(|g| g.access_token.clone());
+        if let Some(token) = token_opt {
+            self.cloud.recall_message(&token, message_id).await?;
+        }
+        let now_ms = Utc::now().timestamp_millis();
+        let updated = self.store.apply_message_recall(message_id, now_ms)?;
+        if updated {
+            self.emit_local_event(
+                "message.recalled",
+                json!({ "message_id": message_id, "recalled_at_ms": now_ms }),
+            );
+        }
+        Ok(updated)
+    }
+
+    /// 增量追平云端 `GET /v1/sync/delta?cursor={local_sync_cursor}` 并落本地 SQLite。
+    pub async fn sync_delta_once(&self) -> CoreResult<i64> {
+        let token = self
+            .session
+            .read()
+            .ok()
+            .and_then(|g| g.access_token.clone())
+            .ok_or_else(|| CoreError::Unauthorized("尚未登录云端账号".to_string()))?;
+
+        let cursor = self.store.get_sync_cursor()?;
+        let delta = self.cloud.get_sync_delta(&token, cursor, 200).await?;
+        let mut to_upsert = Vec::new();
+        for ev in &delta.items {
+            let ev_type = ev.get("event_type").and_then(Value::as_str).unwrap_or("");
+            let payload = ev.get("payload").unwrap_or(&Value::Null);
+            match ev_type {
+                "message.new" => {
+                    if let (Some(id), Some(conv_id), Some(client_id), Some(sender_id)) = (
+                        payload.get("id").and_then(Value::as_str),
+                        payload.get("conversation_id").and_then(Value::as_str),
+                        payload.get("client_msg_id").and_then(Value::as_str),
+                        payload.get("sender_id").and_then(Value::as_str),
+                    ) {
+                        to_upsert.push(LocalMessage {
+                            id: id.to_string(),
+                            conversation_id: conv_id.to_string(),
+                            seq: payload.get("seq").and_then(Value::as_i64),
+                            client_msg_id: client_id.to_string(),
+                            sender_id: sender_id.to_string(),
+                            sender_name: sender_id.chars().take(8).collect(),
+                            msg_type: payload
+                                .get("msg_type")
+                                .and_then(Value::as_str)
+                                .unwrap_or("text")
+                                .to_string(),
+                            delivery_origin: payload
+                                .get("delivery_origin")
+                                .and_then(Value::as_str)
+                                .unwrap_or("server")
+                                .to_string(),
+                            hlc_ts: payload
+                                .get("hlc_ts")
+                                .and_then(Value::as_str)
+                                .unwrap_or("")
+                                .to_string(),
+                            local_status: LocalSendStatus::Sent.as_str().to_string(),
+                            content_plain: payload
+                                .get("content")
+                                .and_then(Value::as_str)
+                                .map(ToString::to_string),
+                            mentions_json: payload.get("mentions").map(|v| v.to_string()),
+                            reactions_json: payload.get("reactions").map(|v| v.to_string()),
+                            recalled_at_ms: None,
+                            created_at_ms: Utc::now().timestamp_millis(),
+                        });
+                    }
+                }
+                "message.recalled" => {
+                    if let Some(mid) = payload.get("message_id").and_then(Value::as_str) {
+                        let _ = self
+                            .store
+                            .apply_message_recall(mid, Utc::now().timestamp_millis());
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !to_upsert.is_empty() {
+            self.store.upsert_messages_batch(&to_upsert)?;
+        }
+        self.store.set_sync_cursor(delta.next_cursor)?;
+        self.emit_local_event(
+            "sync.updated",
+            json!({
+                "next_cursor": delta.next_cursor,
+                "applied_events": delta.items.len(),
+                "full_resync_required": delta.full_resync_required,
+            }),
+        );
+        Ok(delta.next_cursor)
+    }
+
+    /// 读取最近本地 API / MCP 审计记录。
+    pub fn list_local_audit_logs(&self, limit: usize) -> CoreResult<Vec<LocalAuditEntry>> {
+        self.store.list_audit_logs(limit)
+    }
+}
