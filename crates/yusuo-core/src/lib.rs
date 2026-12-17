@@ -68,6 +68,7 @@ mod tests {
                 reactions_json: None,
                 recalled_at_ms: None,
                 created_at_ms: now + i,
+                attachment_json: None,
             });
         }
 
@@ -170,6 +171,74 @@ mod tests {
             TlsProfile::ExperimentalPolarLac
         );
         assert_eq!(core.list_conversations()?.len(), 1);
+        Ok(())
+    }
+
+    #[tokio::test]
+    async fn test_mark_read_clears_badge_and_attachment_roundtrip_with_recall_wipe(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+
+        core.store().upsert_conversation(&LocalConversation {
+            id: "conv_att".to_string(),
+            conv_type: "group".to_string(),
+            title: "媒体预览测试群".to_string(),
+            is_pinned: false,
+            muted_until_ms: None,
+            marked_unread: true,
+            unread_count: 3,
+            has_mention: true,
+            last_seq: 5,
+            last_read_seq: 2,
+            last_message_preview: Some("@你 查看截图".to_string()),
+            last_message_at_ms: Some(1_700_000_000_000),
+            e2ee_enabled: false,
+        })?;
+
+        // 1) 标记已读后立即消除未读数、@提及与手动未读标记
+        let read_seq = core.mark_conversation_read("conv_att")?;
+        assert_eq!(read_seq, Some(5));
+        let conv = core
+            .list_conversations()?
+            .into_iter()
+            .find(|c| c.id == "conv_att")
+            .ok_or("missing conv_att")?;
+        assert_eq!(conv.unread_count, 0);
+        assert!(!conv.has_mention);
+        assert!(!conv.marked_unread);
+        assert_eq!(conv.last_read_seq, 5);
+
+        // 2) 发送图片与视频附件：落盘本地 LRU 缓存并支持读回在线预览字节
+        let png_bytes = b"\x89PNG\r\n\x1a\nFAKE_PNG_DATA";
+        let img_msg =
+            core.send_attachment_message("conv_att", "demo.png", "image/png", png_bytes)?;
+        assert_eq!(img_msg.msg_type, "image");
+        let att_json = img_msg
+            .attachment_json
+            .as_deref()
+            .ok_or("missing attachment_json")?;
+        let att_val: serde_json::Value = serde_json::from_str(att_json)?;
+        assert_eq!(att_val["kind"], "image");
+        let oid = att_val["object_id"].as_str().ok_or("missing object_id")?;
+        assert_eq!(
+            core.read_cached_media(oid)?.as_deref(),
+            Some(png_bytes.as_slice())
+        );
+
+        // 3) 撤回附件消息时同步抹除本地磁盘媒体缓存与 attachment_json
+        assert!(core.recall_message(&img_msg.id).await?);
+        assert!(core.read_cached_media(oid)?.is_none());
+        let after = core
+            .store()
+            .get_message_by_id(&img_msg.id)?
+            .ok_or("missing msg")?;
+        assert!(after.attachment_json.is_none());
+        assert!(after.content_plain.is_none());
         Ok(())
     }
 

@@ -101,7 +101,8 @@ impl LocalStore {
                 mentions_json   TEXT,
                 reactions_json  TEXT,
                 recalled_at_ms  INTEGER,
-                created_at_ms   INTEGER NOT NULL
+                created_at_ms   INTEGER NOT NULL,
+                attachment_json TEXT
             );
 
             CREATE UNIQUE INDEX IF NOT EXISTS uq_local_messages_client_id
@@ -170,6 +171,22 @@ impl LocalStore {
                 ON media_cache_entries(last_accessed_ms ASC);
             ",
         )?;
+
+        // WHY: 旧版本本地库缺少 attachment_json 列，CREATE TABLE IF NOT EXISTS 不会补列，需幂等 ALTER 迁移
+        let has_attachment_col = {
+            let mut stmt = conn.prepare("PRAGMA table_info(local_messages)")?;
+            let names = stmt.query_map([], |r| r.get::<_, String>(1))?;
+            let mut found = false;
+            for name in names {
+                if name? == "attachment_json" {
+                    found = true;
+                }
+            }
+            found
+        };
+        if !has_attachment_col {
+            conn.execute_batch("ALTER TABLE local_messages ADD COLUMN attachment_json TEXT")?;
+        }
         Ok(())
     }
 
@@ -422,8 +439,8 @@ impl LocalStore {
                 "INSERT INTO local_messages (
                     id, conversation_id, seq, client_msg_id, sender_id, sender_name,
                     msg_type, delivery_origin, hlc_ts, local_status, content_plain,
-                    mentions_json, reactions_json, recalled_at_ms, created_at_ms
-                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
+                 ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16)
                  ON CONFLICT(conversation_id, client_msg_id) DO UPDATE SET
                     id = excluded.id,
                     seq = COALESCE(excluded.seq, local_messages.seq),
@@ -431,7 +448,8 @@ impl LocalStore {
                     content_plain = excluded.content_plain,
                     mentions_json = COALESCE(excluded.mentions_json, local_messages.mentions_json),
                     reactions_json = COALESCE(excluded.reactions_json, local_messages.reactions_json),
-                    recalled_at_ms = COALESCE(excluded.recalled_at_ms, local_messages.recalled_at_ms)",
+                    recalled_at_ms = COALESCE(excluded.recalled_at_ms, local_messages.recalled_at_ms),
+                    attachment_json = COALESCE(excluded.attachment_json, local_messages.attachment_json)",
             )?;
             for msg in messages {
                 stmt.execute(params![
@@ -450,6 +468,7 @@ impl LocalStore {
                     msg.reactions_json,
                     msg.recalled_at_ms,
                     msg.created_at_ms,
+                    msg.attachment_json,
                 ])?;
             }
         }
@@ -490,6 +509,7 @@ impl LocalStore {
         let affected = conn.execute(
             "UPDATE local_messages
              SET content_plain = NULL,
+                 attachment_json = NULL,
                  recalled_at_ms = ?1
              WHERE id = ?2",
             params![recalled_at_ms, message_id],
@@ -508,7 +528,7 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
                     msg_type, delivery_origin, hlc_ts, local_status, content_plain,
-                    mentions_json, reactions_json, recalled_at_ms, created_at_ms
+                    mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
              FROM (
                 SELECT * FROM local_messages
                 WHERE conversation_id = ?1
@@ -541,7 +561,7 @@ impl LocalStore {
             let mut stmt = conn.prepare(
                 "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
                         m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
-                        m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms,
+                        m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms, m.attachment_json,
                         snippet(local_messages_fts, 0, '[', ']', '...', 16) AS snip
                  FROM local_messages_fts
                  JOIN local_messages m ON m.rowid = local_messages_fts.rowid
@@ -567,7 +587,7 @@ impl LocalStore {
                 ],
                 |r| {
                     let message = Self::map_message_row(r)?;
-                    let snippet: String = r.get(15)?;
+                    let snippet: String = r.get(16)?;
                     Ok(SearchHit { message, snippet })
                 },
             )?;
@@ -582,7 +602,7 @@ impl LocalStore {
         let mut stmt = conn.prepare(
             "SELECT m.id, m.conversation_id, m.seq, m.client_msg_id, m.sender_id, m.sender_name,
                     m.msg_type, m.delivery_origin, m.hlc_ts, m.local_status, m.content_plain,
-                    m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms
+                    m.mentions_json, m.reactions_json, m.recalled_at_ms, m.created_at_ms, m.attachment_json
              FROM local_messages m
              WHERE m.recalled_at_ms IS NULL
                AND m.content_plain IS NOT NULL
@@ -641,7 +661,68 @@ impl LocalStore {
             reactions_json: r.get(12)?,
             recalled_at_ms: r.get(13)?,
             created_at_ms: r.get(14)?,
+            attachment_json: r.get(15)?,
         })
+    }
+
+    /// 按 ID 读取单条本地消息（撤回前定位附件缓存对象等场景使用）。
+    pub fn get_message_by_id(&self, message_id: &str) -> CoreResult<Option<LocalMessage>> {
+        let conn = self.lock()?;
+        let msg = conn
+            .query_row(
+                "SELECT id, conversation_id, seq, client_msg_id, sender_id, sender_name,
+                        msg_type, delivery_origin, hlc_ts, local_status, content_plain,
+                        mentions_json, reactions_json, recalled_at_ms, created_at_ms, attachment_json
+                 FROM local_messages WHERE id = ?1",
+                params![message_id],
+                Self::map_message_row,
+            )
+            .optional()?;
+        Ok(msg)
+    }
+
+    /// 将会话标记为已读：清零未读数、@提及与手动未读标记，并把 last_read_seq 推进到 last_seq。
+    ///
+    /// 返回推进后的 last_read_seq；会话不存在时返回 None。
+    pub fn mark_conversation_read(&self, conversation_id: &str) -> CoreResult<Option<i64>> {
+        let conn = self.lock()?;
+        let affected = conn.execute(
+            "UPDATE local_conversations
+             SET unread_count = 0,
+                 has_mention = 0,
+                 marked_unread = 0,
+                 last_read_seq = MAX(last_read_seq, last_seq)
+             WHERE id = ?1",
+            params![conversation_id],
+        )?;
+        if affected == 0 {
+            return Ok(None);
+        }
+        let seq: i64 = conn.query_row(
+            "SELECT last_read_seq FROM local_conversations WHERE id = ?1",
+            params![conversation_id],
+            |r| r.get(0),
+        )?;
+        Ok(Some(seq))
+    }
+
+    /// 删除单个媒体缓存索引并返回其物理路径（供撤回附件时清理磁盘文件）。
+    pub fn remove_cache_entry(&self, object_id: &str) -> CoreResult<Option<String>> {
+        let conn = self.lock()?;
+        let path = conn
+            .query_row(
+                "SELECT local_path FROM media_cache_entries WHERE object_id = ?1",
+                params![object_id],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()?;
+        if path.is_some() {
+            conn.execute(
+                "DELETE FROM media_cache_entries WHERE object_id = ?1",
+                params![object_id],
+            )?;
+        }
+        Ok(path)
     }
 
     // -------------------- 本地 API Scope 授权与审计日志 --------------------

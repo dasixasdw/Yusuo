@@ -10,6 +10,8 @@ use serde_json::Value;
 pub const DESKTOP_LRU_CAP_BYTES: u64 = 5 * 1024 * 1024 * 1024;
 /// 移动端默认本地媒体 LRU 磁盘缓存上限（1 GiB）。
 pub const MOBILE_LRU_CAP_BYTES: u64 = 1024 * 1024 * 1024;
+/// 聊天单个附件上限（与云端 ChatAttachmentInitRequest 的 100 MiB 约束保持一致）。
+pub const MAX_CHAT_ATTACHMENT_BYTES: u64 = 100 * 1024 * 1024;
 
 /// 运行平台形态（决定本地 API 启停与 LRU 上限）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -147,6 +149,9 @@ pub struct LocalMessage {
     pub recalled_at_ms: Option<i64>,
     /// 创建时间（UTC 毫秒时间戳）。
     pub created_at_ms: i64,
+    /// 附件元数据 JSON（kind / file_name / mime_type / size_bytes / sha256 / object_id）；纯文本消息为 None。
+    #[serde(default)]
+    pub attachment_json: Option<String>,
 }
 
 /// FTS5 本地全文搜索查询条件。

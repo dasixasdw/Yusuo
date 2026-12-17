@@ -69,6 +69,25 @@ impl MediaLruCache {
         Ok(None)
     }
 
+    /// 读取缓存对象的完整字节（命中时刷新最近访问时间）；未命中或文件缺失返回 None。
+    pub fn read_bytes(&self, object_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        match self.get_path(object_id)? {
+            Some(path) => Ok(Some(std::fs::read(path)?)),
+            None => Ok(None),
+        }
+    }
+
+    /// 删除单个缓存对象（索引与磁盘文件），返回是否确实存在过。
+    pub fn remove(&self, object_id: &str) -> CoreResult<bool> {
+        match self.store.remove_cache_entry(object_id)? {
+            Some(path) => {
+                let _ = std::fs::remove_file(Path::new(&path));
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     /// 返回当前本地 LRU 缓存统计信息。
     pub fn stats(&self) -> CoreResult<LruCacheStats> {
         let (used_bytes, item_count) = self.store.media_cache_usage()?;

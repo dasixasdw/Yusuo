@@ -159,6 +159,39 @@ fn list_local_audit_logs(
 }
 
 #[tauri::command]
+fn mark_conversation_read(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+) -> Result<Option<i64>, String> {
+    state
+        .core
+        .mark_conversation_read(&conversation_id)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn send_attachment(
+    state: State<'_, ClientAppState>,
+    conversation_id: String,
+    file_name: String,
+    mime_type: String,
+    bytes: Vec<u8>,
+) -> Result<LocalMessage, String> {
+    state
+        .core
+        .send_attachment_message(&conversation_id, &file_name, &mime_type, &bytes)
+        .map_err(map_err)
+}
+
+#[tauri::command]
+fn read_cached_media(
+    state: State<'_, ClientAppState>,
+    object_id: String,
+) -> Result<Option<Vec<u8>>, String> {
+    state.core.read_cached_media(&object_id).map_err(map_err)
+}
+
+#[tauri::command]
 fn parse_deep_link(raw_url: String) -> Option<DeepLinkAction> {
     parse_yusuo_deep_link(&raw_url)
 }
@@ -223,6 +256,7 @@ fn seed_initial_local_workspace(core: &YusuoCore) {
             reactions_json: None,
             recalled_at_ms: None,
             created_at_ms: now - 60_000,
+            attachment_json: None,
         },
         LocalMessage {
             id: "seed-msg-02".to_string(),
@@ -242,6 +276,7 @@ fn seed_initial_local_workspace(core: &YusuoCore) {
             reactions_json: None,
             recalled_at_ms: None,
             created_at_ms: now - 45_000,
+            attachment_json: None,
         },
     ]);
 }
@@ -314,6 +349,9 @@ pub fn run() {
             switch_tls_profile,
             clear_media_cache,
             list_local_audit_logs,
+            mark_conversation_read,
+            send_attachment,
+            read_cached_media,
             parse_deep_link,
         ]);
 

@@ -12,6 +12,7 @@ use std::sync::RwLock;
 
 use chrono::Utc;
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
@@ -19,7 +20,7 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ConversationDraft, CoreEvent, LocalAuditEntry, LocalConversation, LocalMessage,
     LocalSendStatus, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile,
-    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MOBILE_LRU_CAP_BYTES,
+    TlsSwitchResult, DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
@@ -306,6 +307,7 @@ impl YusuoCore {
             reactions_json: None,
             recalled_at_ms: None,
             created_at_ms: now_ms,
+            attachment_json: None,
         };
         self.store.upsert_messages_batch(&[local_msg.clone()])?;
         // 清空该会话已发送草稿
@@ -386,7 +388,7 @@ impl YusuoCore {
         Ok(local_msg)
     }
 
-    /// 60 秒内撤回消息：在线先通知云端，随后立即抹除本地 SQLite 原文与 FTS5 索引。
+    /// 60 秒内撤回消息：在线先通知云端，随后立即抹除本地 SQLite 原文、FTS5 索引与本地媒体缓存。
     pub async fn recall_message(&self, message_id: &str) -> CoreResult<bool> {
         let token_opt = self
             .session
@@ -395,6 +397,16 @@ impl YusuoCore {
             .and_then(|g| g.access_token.clone());
         if let Some(token) = token_opt {
             self.cloud.recall_message(&token, message_id).await?;
+        }
+        // SECURITY: 若消息附带本地缓存的图片/视频/文件，撤回时一并从本地磁盘抹除防残留
+        if let Ok(Some(existing)) = self.store.get_message_by_id(message_id) {
+            if let Some(att_str) = existing.attachment_json {
+                if let Ok(att_val) = serde_json::from_str::<Value>(&att_str) {
+                    if let Some(oid) = att_val.get("object_id").and_then(Value::as_str) {
+                        let _ = self.media_cache.remove(oid);
+                    }
+                }
+            }
         }
         let now_ms = Utc::now().timestamp_millis();
         let updated = self.store.apply_message_recall(message_id, now_ms)?;
@@ -405,6 +417,134 @@ impl YusuoCore {
             );
         }
         Ok(updated)
+    }
+
+    /// 标记指定会话已读（立即消除未读数气泡、@提醒与手动未读标记）。
+    pub fn mark_conversation_read(&self, conversation_id: &str) -> CoreResult<Option<i64>> {
+        let seq_opt = self.store.mark_conversation_read(conversation_id)?;
+        if let Some(seq) = seq_opt {
+            self.emit_local_event(
+                "conversation.read",
+                json!({ "conversation_id": conversation_id, "last_read_seq": seq }),
+            );
+        }
+        Ok(seq_opt)
+    }
+
+    /// 发送图片、视频或通用文件附件（上限 100 MiB），写入本地 LRU 媒体缓存并落库 local_messages。
+    pub fn send_attachment_message(
+        &self,
+        conversation_id: &str,
+        file_name: &str,
+        mime_type: &str,
+        bytes: &[u8],
+    ) -> CoreResult<LocalMessage> {
+        let clean_name = file_name.trim();
+        if clean_name.is_empty() || clean_name.contains(['/', '\\', '\0']) {
+            return Err(CoreError::Validation("附件文件名不合法".to_string()));
+        }
+        if bytes.is_empty() {
+            return Err(CoreError::Validation("附件内容不能为空".to_string()));
+        }
+        if (bytes.len() as u64) > MAX_CHAT_ATTACHMENT_BYTES {
+            return Err(CoreError::Validation(
+                "单个聊天附件不能超过 100 MiB".to_string(),
+            ));
+        }
+
+        let mime_lower = mime_type.trim().to_ascii_lowercase();
+        let (msg_type, kind, preview_tag) = if mime_lower.starts_with("image/") {
+            ("image", "image", "[图片]")
+        } else if mime_lower.starts_with("video/") {
+            ("file", "video", "[视频]")
+        } else {
+            ("file", "file", "[文件]")
+        };
+
+        let sha256 = hex::encode(Sha256::digest(bytes));
+        let object_id = format!("att_{sha256}");
+        self.media_cache.put_bytes(&object_id, bytes)?;
+
+        let now_ms = Utc::now().timestamp_millis();
+        let local_id = Uuid::now_v7().to_string();
+        let client_msg_id = Uuid::now_v7().to_string();
+        let (sender_id, sender_name) = {
+            let guard = self
+                .session
+                .read()
+                .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+            (
+                guard
+                    .user_id
+                    .clone()
+                    .unwrap_or_else(|| "local-self".to_string()),
+                guard
+                    .username
+                    .clone()
+                    .unwrap_or_else(|| "本机用户".to_string()),
+            )
+        };
+
+        let next_seq = self
+            .store
+            .list_messages(conversation_id, 500)?
+            .iter()
+            .filter_map(|m| m.seq)
+            .max()
+            .unwrap_or(0)
+            + 1;
+
+        let attachment_meta = json!({
+            "kind": kind,
+            "file_name": clean_name,
+            "mime_type": if mime_lower.is_empty() { "application/octet-stream" } else { mime_lower.as_str() },
+            "size_bytes": bytes.len(),
+            "sha256": sha256,
+            "object_id": object_id,
+        });
+
+        let msg = LocalMessage {
+            id: local_id,
+            conversation_id: conversation_id.to_string(),
+            seq: Some(next_seq),
+            client_msg_id,
+            sender_id,
+            sender_name,
+            msg_type: msg_type.to_string(),
+            delivery_origin: "server".to_string(),
+            hlc_ts: format!("{now_ms}:0"),
+            local_status: LocalSendStatus::Sent.as_str().to_string(),
+            content_plain: Some(format!("{preview_tag} {clean_name}")),
+            mentions_json: None,
+            reactions_json: None,
+            recalled_at_ms: None,
+            created_at_ms: now_ms,
+            attachment_json: Some(attachment_meta.to_string()),
+        };
+
+        self.store
+            .upsert_messages_batch(std::slice::from_ref(&msg))?;
+        if let Some(mut conv) = self
+            .store
+            .list_conversations()?
+            .into_iter()
+            .find(|c| c.id == conversation_id)
+        {
+            conv.last_seq = conv.last_seq.max(next_seq);
+            conv.last_read_seq = conv.last_read_seq.max(next_seq);
+            conv.unread_count = 0;
+            conv.last_message_preview = Some(format!("{preview_tag} {clean_name}"));
+            conv.last_message_at_ms = Some(now_ms);
+            self.store.upsert_conversation(&conv)?;
+        }
+
+        self.emit_local_event("message.new", serde_json::to_value(&msg)?);
+        Ok(msg)
+    }
+
+    /// 读取本地媒体缓存字节（供前端在线预览图片、视频或下载文件）。
+    pub fn read_cached_media(&self, object_id: &str) -> CoreResult<Option<Vec<u8>>> {
+        self.media_cache.read_bytes(object_id)
     }
 
     /// 增量追平云端 `GET /v1/sync/delta?cursor={local_sync_cursor}` 并落本地 SQLite。
@@ -461,6 +601,7 @@ impl YusuoCore {
                             reactions_json: payload.get("reactions").map(|v| v.to_string()),
                             recalled_at_ms: None,
                             created_at_ms: Utc::now().timestamp_millis(),
+                            attachment_json: None,
                         });
                     }
                 }

@@ -46,6 +46,15 @@ export interface LocalConversation {
   e2ee_enabled: boolean;
 }
 
+export interface AttachmentMeta {
+  kind: "image" | "video" | "file" | string;
+  file_name: string;
+  mime_type: string;
+  size_bytes: number;
+  sha256: string;
+  object_id: string;
+}
+
 export interface LocalMessage {
   id: string;
   conversation_id: string;
@@ -62,6 +71,7 @@ export interface LocalMessage {
   reactions_json: string | null;
   recalled_at_ms: number | null;
   created_at_ms: number;
+  attachment_json?: string | null;
 }
 
 export interface SearchHit {
@@ -87,6 +97,9 @@ export interface CoreBridge {
   listConversations(): Promise<LocalConversation[]>;
   listMessages(conversationId: string, limit?: number): Promise<LocalMessage[]>;
   sendMessage(conversationId: string, content: string): Promise<LocalMessage>;
+  sendAttachment(conversationId: string, file: File): Promise<LocalMessage>;
+  getMediaObjectUrl(objectId: string, mimeType: string): Promise<string | null>;
+  markConversationRead(conversationId: string): Promise<void>;
   recallMessage(messageId: string): Promise<boolean>;
   searchMessages(q: string, conversationId?: string): Promise<SearchHit[]>;
   setDraft(conversationId: string, draftText: string): Promise<void>;
@@ -105,6 +118,7 @@ function detectTauriRuntime(): boolean {
 
 class TauriCoreBridge implements CoreBridge {
   public readonly isTauriRuntime = true;
+  private readonly mediaUrlCache = new Map<string, string>();
 
   public getSystemStatus(): Promise<SystemStatus> {
     return invoke<SystemStatus>("get_system_status");
@@ -126,6 +140,46 @@ class TauriCoreBridge implements CoreBridge {
       conversationId,
       content,
     });
+  }
+
+  public async sendAttachment(conversationId: string, file: File): Promise<LocalMessage> {
+    const buffer = await file.arrayBuffer();
+    const bytes = Array.from(new Uint8Array(buffer));
+    const mimeType = file.type || "application/octet-stream";
+    const msg = await invoke<LocalMessage>("send_attachment", {
+      conversationId,
+      fileName: file.name,
+      mimeType,
+      bytes,
+    });
+    if (msg.attachment_json) {
+      try {
+        const meta = JSON.parse(msg.attachment_json) as AttachmentMeta;
+        if (!this.mediaUrlCache.has(meta.object_id)) {
+          this.mediaUrlCache.set(meta.object_id, URL.createObjectURL(file));
+        }
+      } catch {
+        // 忽略解析异常，稍后按需从 Rust LRU 读取
+      }
+    }
+    return msg;
+  }
+
+  public async getMediaObjectUrl(objectId: string, mimeType: string): Promise<string | null> {
+    const cached = this.mediaUrlCache.get(objectId);
+    if (cached) return cached;
+    const raw = await invoke<number[] | null>("read_cached_media", { objectId });
+    if (!raw) return null;
+    const blob = new Blob([new Uint8Array(raw)], {
+      type: mimeType || "application/octet-stream",
+    });
+    const url = URL.createObjectURL(blob);
+    this.mediaUrlCache.set(objectId, url);
+    return url;
+  }
+
+  public async markConversationRead(conversationId: string): Promise<void> {
+    await invoke<number | null>("mark_conversation_read", { conversationId });
   }
 
   public recallMessage(messageId: string): Promise<boolean> {
@@ -176,9 +230,13 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public readonly isTauriRuntime = false;
   private tlsProfile: TlsProfile = "x25519mlkem768";
   private loggedIn = true;
+  private currentUsername = "alice";
+  // SECURITY: 默认以普通用户身份预览，仅 super_admin 角色才可见超级管理员控制面板
+  private currentRole: "user" | "super_admin" = "user";
   private cacheBytes = 148 * 1024 * 1024;
   private cacheItems = 34;
   private drafts = new Map<string, ConversationDraft>();
+  private mediaUrls = new Map<string, string>();
   private conversations: LocalConversation[];
   private messages: LocalMessage[];
 
@@ -315,8 +373,8 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
-      current_username: this.loggedIn ? "admin" : null,
-      current_role: this.loggedIn ? "super_admin" : null,
+      current_username: this.loggedIn ? this.currentUsername : null,
+      current_role: this.loggedIn ? this.currentRole : null,
       local_sync_cursor: 10482,
       tls_profile: this.tlsProfile,
       negotiated_tls_group: this.tlsProfile,
@@ -375,9 +433,92 @@ class BrowserPreviewCoreBridge implements CoreBridge {
     return msg;
   }
 
+  public async sendAttachment(conversationId: string, file: File): Promise<LocalMessage> {
+    const maxBytes = 100 * 1024 * 1024;
+    if (file.size > maxBytes) {
+      throw new Error("单个聊天附件不能超过 100 MiB");
+    }
+    const now = Date.now();
+    const conv = this.conversations.find((c) => c.id === conversationId);
+    const nextSeq = (conv?.last_seq ?? 0) + 1;
+    const mime = (file.type || "application/octet-stream").toLowerCase();
+    const kind = mime.startsWith("image/") ? "image" : mime.startsWith("video/") ? "video" : "file";
+    const previewTag = kind === "image" ? "[图片]" : kind === "video" ? "[视频]" : "[文件]";
+    const objectId = `att_preview_${now}_${Math.random().toString(36).slice(2, 8)}`;
+    const blobUrl = URL.createObjectURL(file);
+    this.mediaUrls.set(objectId, blobUrl);
+    this.cacheBytes += file.size;
+    this.cacheItems += 1;
+
+    const meta: AttachmentMeta = {
+      kind,
+      file_name: file.name,
+      mime_type: mime,
+      size_bytes: file.size,
+      sha256: objectId,
+      object_id: objectId,
+    };
+
+    const msg: LocalMessage = {
+      id: `local-att-${now}-${Math.random().toString(36).slice(2, 6)}`,
+      conversation_id: conversationId,
+      seq: nextSeq,
+      client_msg_id: `cm-att-${now}`,
+      sender_id: "self",
+      sender_name: "我",
+      msg_type: kind === "image" ? "image" : "file",
+      delivery_origin: "server",
+      hlc_ts: `${now}:0`,
+      local_status: "sent",
+      content_plain: `${previewTag} ${file.name}`,
+      mentions_json: null,
+      reactions_json: null,
+      recalled_at_ms: null,
+      created_at_ms: now,
+      attachment_json: JSON.stringify(meta),
+    };
+    this.messages.push(msg);
+    if (conv) {
+      conv.last_seq = nextSeq;
+      conv.last_read_seq = nextSeq;
+      conv.unread_count = 0;
+      conv.has_mention = false;
+      conv.marked_unread = false;
+      conv.last_message_preview = `${previewTag} ${file.name}`;
+      conv.last_message_at_ms = now;
+    }
+    return msg;
+  }
+
+  public async getMediaObjectUrl(objectId: string): Promise<string | null> {
+    return this.mediaUrls.get(objectId) ?? null;
+  }
+
+  public async markConversationRead(conversationId: string): Promise<void> {
+    const conv = this.conversations.find((c) => c.id === conversationId);
+    if (!conv) return;
+    conv.unread_count = 0;
+    conv.has_mention = false;
+    conv.marked_unread = false;
+    conv.last_read_seq = Math.max(conv.last_read_seq, conv.last_seq);
+  }
+
   public async recallMessage(messageId: string): Promise<boolean> {
     const target = this.messages.find((m) => m.id === messageId);
     if (!target) return false;
+    if (target.attachment_json) {
+      try {
+        const meta = JSON.parse(target.attachment_json) as AttachmentMeta;
+        const url = this.mediaUrls.get(meta.object_id);
+        if (url) {
+          URL.revokeObjectURL(url);
+          this.mediaUrls.delete(meta.object_id);
+        }
+      } catch {
+        // ignore
+      }
+      target.attachment_json = null;
+    }
     target.content_plain = null;
     target.recalled_at_ms = Date.now();
     return true;

@@ -289,6 +289,8 @@ textarea:focus-visible {
 }
 
 .conv-preview {
+  flex: 1;
+  min-inline-size: 0;
   font-size: 0.8rem;
   color: var(--text-secondary);
   display: -webkit-box;
@@ -297,13 +299,25 @@ textarea:focus-visible {
   overflow: hidden;
 }
 
+.conv-tags {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.25rem;
+  flex-shrink: 0;
+  white-space: nowrap;
+}
+
 .tag-pill {
   display: inline-flex;
   align-items: center;
-  padding: 0.08rem 0.42rem;
+  flex-shrink: 0;
+  white-space: nowrap;
+  writing-mode: horizontal-tb;
+  padding: 0.1rem 0.48rem;
   border-radius: 999px;
   font-size: 0.7rem;
   font-weight: 600;
+  line-height: 1.3;
 }
 
 .tag-mention {
@@ -337,11 +351,49 @@ textarea:focus-visible {
 /* ==================== 消息对话主面板 ==================== */
 
 .main-pane {
+  position: relative;
   display: flex;
   flex-direction: column;
   min-block-size: 0;
   min-inline-size: 0;
   background: var(--bg-canvas);
+}
+
+.drop-overlay {
+  display: none;
+  position: absolute;
+  inset: 0.65rem;
+  z-index: 30;
+  border: 2px dashed var(--accent-brand);
+  border-radius: var(--radius-lg);
+  background: color-mix(in srgb, var(--bg-surface) 88%, transparent);
+  backdrop-filter: blur(6px);
+  place-items: center;
+  text-align: center;
+  padding: 1.5rem;
+  pointer-events: none;
+}
+
+.main-pane.is-dragover .drop-overlay {
+  display: grid;
+}
+
+.drop-overlay-card {
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 0.45rem;
+  color: var(--text-primary);
+}
+
+.drop-overlay-title {
+  font-size: 1rem;
+  font-weight: 650;
+}
+
+.drop-overlay-sub {
+  font-size: 0.82rem;
+  color: var(--text-secondary);
 }
 
 .pane-header {
@@ -567,15 +619,222 @@ textarea:focus-visible {
   padding-inline-start: 1.2rem;
 }
 
-/* ==================== 输入区 ==================== */
+/* ==================== 媒体附件卡片与在线预览 ==================== */
+
+.att-media-card {
+  display: flex;
+  flex-direction: column;
+  gap: 0.45rem;
+}
+
+.att-image-btn {
+  padding: 0;
+  border: none;
+  background: transparent;
+  display: block;
+  border-radius: var(--radius-md);
+  overflow: hidden;
+}
+
+.att-image-thumb {
+  display: block;
+  max-inline-size: min(320px, 100%);
+  max-block-size: 260px;
+  inline-size: auto;
+  block-size: auto;
+  object-fit: cover;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+}
+
+.att-video-player {
+  display: block;
+  max-inline-size: min(360px, 100%);
+  max-block-size: 260px;
+  border-radius: var(--radius-md);
+  background: #000000;
+  border: 1px solid var(--border-hairline);
+}
+
+.att-caption-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.55rem;
+  font-size: 0.76rem;
+  color: var(--text-secondary);
+}
+
+.att-file-card {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.75rem;
+  min-inline-size: min(260px, 100%);
+  padding: 0.55rem 0.7rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+  border: 1px solid var(--border-hairline);
+}
+
+.att-file-info {
+  display: flex;
+  flex-direction: column;
+  gap: 0.12rem;
+  min-inline-size: 0;
+}
+
+.att-file-name {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: var(--text-primary);
+  overflow-wrap: anywhere;
+}
+
+.att-file-size {
+  font-size: 0.72rem;
+  font-family: var(--font-mono);
+  color: var(--text-muted);
+}
+
+/* ==================== 可自定义高度输入区、横版 @提及条与 + 附件菜单 ==================== */
+
+.composer-shell {
+  display: flex;
+  flex-direction: column;
+  background: var(--bg-surface);
+  border-block-start: 1px solid var(--border-hairline);
+  padding-bottom: max(0.65rem, env(safe-area-inset-bottom, 0px));
+}
+
+.composer-resizer {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  block-size: 12px;
+  cursor: ns-resize;
+  touch-action: none;
+  user-select: none;
+}
+
+.composer-resizer::before {
+  content: "";
+  inline-size: 40px;
+  block-size: 3px;
+  border-radius: 999px;
+  background: var(--border-strong);
+  opacity: 0.65;
+  transition: opacity 120ms ease, background-color 120ms ease;
+}
+
+.composer-resizer:hover::before,
+.composer-resizer.is-dragging::before {
+  opacity: 1;
+  background: var(--accent-brand);
+}
+
+.mention-strip {
+  display: flex;
+  flex-direction: row;
+  flex-wrap: nowrap;
+  align-items: center;
+  gap: 0.4rem;
+  overflow-x: auto;
+  padding: 0.25rem 1.15rem 0.4rem;
+  scrollbar-width: thin;
+}
+
+.mention-strip-label {
+  font-size: 0.74rem;
+  color: var(--text-muted);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.mention-chip {
+  display: inline-flex;
+  align-items: center;
+  flex-shrink: 0;
+  white-space: nowrap;
+  writing-mode: horizontal-tb;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  border-radius: 999px;
+  padding: 0.18rem 0.62rem;
+  font-size: 0.78rem;
+  min-block-size: 28px;
+}
+
+.mention-chip:hover {
+  border-color: var(--accent-brand);
+  color: var(--accent-brand);
+  background: var(--accent-brand-soft);
+}
+
+.composer-toolbar {
+  position: relative;
+  display: flex;
+  align-items: center;
+  gap: 0.4rem;
+  padding: 0 1.15rem 0.35rem;
+}
+
+.btn-attach-plus {
+  display: inline-grid;
+  place-items: center;
+  inline-size: 32px;
+  block-size: 32px;
+  padding: 0;
+  border-radius: var(--radius-md);
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+  color: var(--text-primary);
+  font-size: 1.15rem;
+  font-weight: 600;
+  line-height: 1;
+}
+
+.btn-attach-plus:hover {
+  border-color: var(--accent-brand);
+  color: var(--accent-brand);
+}
+
+.attach-menu {
+  position: absolute;
+  inset-inline-start: 1.15rem;
+  inset-block-end: calc(100% + 0.35rem);
+  z-index: 25;
+  display: flex;
+  flex-direction: column;
+  gap: 0.25rem;
+  min-inline-size: 185px;
+  padding: 0.4rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-surface);
+  border: 1px solid var(--border-strong);
+  box-shadow: 0 12px 28px rgba(0, 0, 0, 0.24);
+}
+
+.attach-menu-item {
+  display: flex;
+  align-items: center;
+  gap: 0.5rem;
+  text-align: start;
+  font-size: 0.84rem;
+  padding: 0.45rem 0.65rem;
+  border-radius: var(--radius-sm);
+}
+
+.attach-menu-item:hover {
+  background: var(--bg-subtle);
+}
 
 .composer-bar {
   display: flex;
   gap: 0.6rem;
   align-items: flex-end;
-  padding: 0.75rem 1.15rem max(0.75rem, env(safe-area-inset-bottom, 0px));
-  background: var(--bg-surface);
-  border-block-start: 1px solid var(--border-hairline);
+  padding: 0 1.15rem;
 }
 
 .composer-input {
@@ -587,8 +846,33 @@ textarea:focus-visible {
   padding: 0.55rem 0.78rem;
   font-size: 0.9rem;
   line-height: 1.45;
-  min-block-size: 42px;
-  max-block-size: 140px;
+  min-block-size: 48px;
+  max-block-size: 340px;
+  overflow-y: auto;
+}
+
+dialog#media-preview-dialog:modal {
+  inline-size: min(920px, calc(100% - 2rem));
+  max-block-size: calc(100dvh - 2rem);
+  padding: 1rem 1.15rem;
+}
+
+.media-lightbox-stage {
+  display: grid;
+  place-items: center;
+  margin-top: 0.75rem;
+  max-block-size: 72dvh;
+  overflow: auto;
+  background: light-dark(#0f172a, #050810);
+  border-radius: var(--radius-md);
+  padding: 0.5rem;
+}
+
+.media-lightbox-stage img,
+.media-lightbox-stage video {
+  max-inline-size: 100%;
+  max-block-size: 68dvh;
+  border-radius: var(--radius-sm);
 }
 
 /* ==================== 其他工作区视图（云盘 / AI / 超管 / 设置 / 登录） ==================== */

@@ -5,6 +5,7 @@
  */
 
 import type {
+  AttachmentMeta,
   ConversationDraft,
   CoreBridge,
   LocalConversation,
@@ -17,6 +18,45 @@ import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
 
 type ActiveTab = "chat" | "drive" | "ai" | "admin" | "settings";
 type ThemeChoice = "system" | "light" | "dark";
+
+const COMPOSER_HEIGHT_KEY = "yusuo-composer-height";
+const COMPOSER_MIN_HEIGHT = 48;
+const COMPOSER_MAX_HEIGHT = 340;
+const MENTION_CANDIDATES: ReadonlyArray<{ id: string; label: string; groupOnly?: boolean }> = [
+  { id: "all", label: "所有人", groupOnly: true },
+  { id: "peer-1", label: "安全审计" },
+  { id: "peer-2", label: "部署脚本助手" },
+  { id: "peer-ops", label: "运维值守节点" },
+];
+
+function readSavedComposerHeight(): number {
+  try {
+    const raw = Number(localStorage.getItem(COMPOSER_HEIGHT_KEY));
+    if (Number.isFinite(raw) && raw >= COMPOSER_MIN_HEIGHT && raw <= COMPOSER_MAX_HEIGHT) {
+      return Math.round(raw);
+    }
+  } catch {
+    // 忽略受限存储
+  }
+  return 64;
+}
+
+function saveComposerHeight(px: number): void {
+  try {
+    localStorage.setItem(COMPOSER_HEIGHT_KEY, String(Math.round(px)));
+  } catch {
+    // 忽略受限存储
+  }
+}
+
+function parseAttachmentMeta(raw: string | null | undefined): AttachmentMeta | null {
+  if (!raw) return null;
+  try {
+    return JSON.parse(raw) as AttachmentMeta;
+  } catch {
+    return null;
+  }
+}
 
 function formatBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`;
@@ -98,12 +138,22 @@ export class YusuoAppShell {
     },
   ];
   private pendingTlsTarget: TlsProfile | null = null;
+  private composerHeightPx = readSavedComposerHeight();
+  private showAttachMenu = false;
+  private showMentionStrip = false;
+  private mediaObjectUrls = new Map<string, string>();
+  private previewMedia: { kind: "image" | "video"; url: string; fileName: string } | null = null;
+  private dragDepth = 0;
   private toastTimer: number | null = null;
   private toastText = "";
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
     this.bridge = bridge;
+  }
+
+  private isSuperAdmin(): boolean {
+    return this.status?.current_role === "super_admin";
   }
 
   public async mount(): Promise<void> {
@@ -113,7 +163,7 @@ export class YusuoAppShell {
         this.render();
       }
     });
-    await this.refreshAll();
+    await this.refreshAll(true);
   }
 
   private showToast(text: string): void {
@@ -129,21 +179,49 @@ export class YusuoAppShell {
     this.render();
   }
 
-  private async refreshAll(): Promise<void> {
+  private async hydrateMessageMediaUrls(msgs: LocalMessage[]): Promise<void> {
+    const tasks: Promise<void>[] = [];
+    for (const m of msgs) {
+      if (m.recalled_at_ms !== null) continue;
+      const meta = parseAttachmentMeta(m.attachment_json);
+      if (!meta || this.mediaObjectUrls.has(meta.object_id)) continue;
+      tasks.push(
+        this.bridge.getMediaObjectUrl(meta.object_id, meta.mime_type).then((url) => {
+          if (url) {
+            this.mediaObjectUrls.set(meta.object_id, url);
+          }
+        }),
+      );
+    }
+    if (tasks.length > 0) {
+      await Promise.all(tasks);
+    }
+  }
+
+  private async refreshAll(markInitialActiveRead = false): Promise<void> {
     const [status, convs, draftsList] = await Promise.all([
       this.bridge.getSystemStatus(),
       this.bridge.listConversations(),
       this.bridge.listDrafts(),
     ]);
     this.status = status;
+    // SECURITY: 普通用户严禁停留在超管控制面板
+    if (!this.isSuperAdmin() && this.activeTab === "admin") {
+      this.activeTab = "chat";
+    }
     this.conversations = convs;
     this.drafts = new Map(draftsList.map((d) => [d.conversation_id, d]));
 
     if (!this.activeConvId && convs.length > 0) {
       this.activeConvId = convs[0].id;
     }
+    if (markInitialActiveRead && this.activeConvId && window.innerWidth > 860) {
+      await this.bridge.markConversationRead(this.activeConvId);
+      this.conversations = await this.bridge.listConversations();
+    }
     if (this.activeConvId) {
       this.messages = await this.bridge.listMessages(this.activeConvId, 100);
+      await this.hydrateMessageMediaUrls(this.messages);
     }
     this.render();
   }
@@ -151,9 +229,46 @@ export class YusuoAppShell {
   private async selectConversation(convId: string): Promise<void> {
     this.activeConvId = convId;
     this.mobileInThread = true;
-    this.messages = await this.bridge.listMessages(convId, 100);
+    this.showAttachMenu = false;
+    this.showMentionStrip = false;
+    // 已读即立刻消除未读气泡与 @我 提醒
+    await this.bridge.markConversationRead(convId);
+    const [convs, msgs] = await Promise.all([
+      this.bridge.listConversations(),
+      this.bridge.listMessages(convId, 100),
+    ]);
+    this.conversations = convs;
+    this.messages = msgs;
+    await this.hydrateMessageMediaUrls(this.messages);
     this.render();
     this.scrollLatestIntoViewFallback();
+  }
+
+  private async handleSendFiles(files: FileList | File[]): Promise<void> {
+    if (!this.activeConvId) return;
+    const list = Array.from(files);
+    if (list.length === 0) return;
+
+    let sentCount = 0;
+    for (const file of list) {
+      try {
+        await this.bridge.sendAttachment(this.activeConvId, file);
+        sentCount += 1;
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        this.showToast(`发送 ${file.name} 失败：${reason}`);
+      }
+    }
+    this.showAttachMenu = false;
+    if (sentCount > 0) {
+      await this.refreshAll();
+      this.scrollLatestIntoViewFallback();
+      this.showToast(
+        sentCount === 1
+          ? `已发送 ${list[0].name}`
+          : `已自动发送 ${sentCount} 个文件/媒体`,
+      );
+    }
   }
 
   private scrollLatestIntoViewFallback(): void {
@@ -262,7 +377,7 @@ export class YusuoAppShell {
                 </div>
                 <div class="conv-item-row">
                   <span class="conv-preview">${escapeHtml(previewText)}</span>
-                  <span>${tags.join(" ")}</span>
+                  <span class="conv-tags">${tags.join("")}</span>
                 </div>
               </button>
             `;
@@ -324,6 +439,73 @@ export class YusuoAppShell {
               ? "P2P 直连"
               : "抗量子云端";
 
+        const attMeta = recalled ? null : parseAttachmentMeta(m.attachment_json);
+        let bubbleInnerHtml = "";
+        if (recalled) {
+          bubbleInnerHtml = `<span class="msg-recalled">该消息已在 60 秒内撤回（本地 FTS5 索引与媒体缓存同步抹除）</span>`;
+        } else if (attMeta) {
+          const mediaUrl = this.mediaObjectUrls.get(attMeta.object_id) ?? "";
+          const sizeLabel = formatBytes(attMeta.size_bytes);
+          if (attMeta.kind === "image") {
+            bubbleInnerHtml = `
+              <div class="att-media-card">
+                ${
+                  mediaUrl
+                    ? `<button type="button" class="att-image-btn" data-preview-kind="image" data-preview-oid="${escapeHtml(attMeta.object_id)}" data-preview-name="${escapeHtml(attMeta.file_name)}" aria-label="点击在线放大预览图片 ${escapeHtml(attMeta.file_name)}">
+                         <img class="att-image-thumb" src="${mediaUrl}" alt="${escapeHtml(attMeta.file_name)}" loading="lazy" />
+                       </button>`
+                    : `<div class="att-file-card"><span class="att-file-name">🖼️ ${escapeHtml(attMeta.file_name)}</span><span class="att-file-size">${sizeLabel}</span></div>`
+                }
+                <div class="att-caption-row">
+                  <span>${escapeHtml(attMeta.file_name)} · ${sizeLabel}</span>
+                  ${
+                    mediaUrl
+                      ? `<a class="msg-action-link" href="${mediaUrl}" download="${escapeHtml(attMeta.file_name)}">下载</a>`
+                      : ""
+                  }
+                </div>
+              </div>
+            `;
+          } else if (attMeta.kind === "video") {
+            bubbleInnerHtml = `
+              <div class="att-media-card">
+                ${
+                  mediaUrl
+                    ? `<video class="att-video-player" src="${mediaUrl}" controls playsinline preload="metadata"></video>`
+                    : `<div class="att-file-card"><span class="att-file-name">🎬 ${escapeHtml(attMeta.file_name)}</span><span class="att-file-size">${sizeLabel}</span></div>`
+                }
+                <div class="att-caption-row">
+                  <span>${escapeHtml(attMeta.file_name)} · ${sizeLabel}</span>
+                  <span style="display:inline-flex;gap:0.4rem;">
+                    ${
+                      mediaUrl
+                        ? `<button type="button" class="msg-action-link" data-preview-kind="video" data-preview-oid="${escapeHtml(attMeta.object_id)}" data-preview-name="${escapeHtml(attMeta.file_name)}">全屏预览</button>
+                           <a class="msg-action-link" href="${mediaUrl}" download="${escapeHtml(attMeta.file_name)}">下载</a>`
+                        : ""
+                    }
+                  </span>
+                </div>
+              </div>
+            `;
+          } else {
+            bubbleInnerHtml = `
+              <div class="att-file-card">
+                <div class="att-file-info">
+                  <span class="att-file-name">📎 ${escapeHtml(attMeta.file_name)}</span>
+                  <span class="att-file-size">${sizeLabel} · ${escapeHtml(attMeta.mime_type)}</span>
+                </div>
+                ${
+                  mediaUrl
+                    ? `<a class="btn-secondary" href="${mediaUrl}" download="${escapeHtml(attMeta.file_name)}">下载</a>`
+                    : ""
+                }
+              </div>
+            `;
+          }
+        } else {
+          bubbleInnerHtml = renderSafeMarkdown(m.content_plain ?? "");
+        }
+
         return `
           <article class="msg-row ${isSelf ? "is-self" : ""} ${isLatest ? "is-latest" : ""}" ${isLatest ? 'tabindex="-1"' : ""}>
             <div class="msg-head">
@@ -332,11 +514,7 @@ export class YusuoAppShell {
               <span>${originLabel}</span>
             </div>
             <div class="msg-bubble">
-              ${
-                recalled
-                  ? `<span class="msg-recalled">该消息已在 60 秒内撤回（本地 FTS5 索引同步抹除）</span>`
-                  : renderSafeMarkdown(m.content_plain ?? "")
-              }
+              ${bubbleInnerHtml}
             </div>
             <div class="msg-foot">
               ${reactionsHtml}
@@ -351,8 +529,40 @@ export class YusuoAppShell {
       })
       .join("");
 
+    const mentionItems = MENTION_CANDIDATES.filter((c) => !c.groupOnly || conv.type === "group");
+    const mentionStripHtml = this.showMentionStrip
+      ? `
+        <div class="mention-strip" role="toolbar" aria-label="横版 @提及快捷栏">
+          <span class="mention-strip-label">@提及：</span>
+          ${mentionItems
+            .map(
+              (c) =>
+                `<button type="button" class="mention-chip" data-insert-mention="${escapeHtml(c.label)}">@${escapeHtml(c.label)}</button>`,
+            )
+            .join("")}
+        </div>
+      `
+      : "";
+
+    const attachMenuHtml = this.showAttachMenu
+      ? `
+        <div class="attach-menu" role="menu" aria-label="选择发送附件类型">
+          <button type="button" class="attach-menu-item" id="btn-pick-media" role="menuitem">🖼️ 发送图片 / 视频</button>
+          <button type="button" class="attach-menu-item" id="btn-pick-file" role="menuitem">📎 发送文件（≤100 MiB）</button>
+        </div>
+      `
+      : "";
+
     return `
-      <section class="main-pane" aria-label="对话详情">
+      <section class="main-pane" id="chat-drop-zone" aria-label="对话详情">
+        <div class="drop-overlay" aria-hidden="true">
+          <div class="drop-overlay-card">
+            <span style="font-size:1.8rem;">📥</span>
+            <span class="drop-overlay-title">松开鼠标自动发送图片、视频或文件</span>
+            <span class="drop-overlay-sub">图片与视频支持在线预览 · 单文件上限 100 MiB</span>
+          </div>
+        </div>
+
         <header class="pane-header">
           <div class="pane-header-left">
             <button type="button" class="mobile-back-btn" id="btn-mobile-back" aria-label="返回会话列表">← 返回</button>
@@ -375,16 +585,28 @@ export class YusuoAppShell {
           ${msgHtml}
         </div>
 
-        <form class="composer-bar" id="composer-form">
-          <textarea
-            id="composer-input"
-            class="composer-input"
-            rows="1"
-            placeholder="输入消息（支持 Markdown 与 \`\`\` 代码块，草稿自动落 SQLite）..."
-            aria-label="消息输入框"
-          >${escapeHtml(draftText)}</textarea>
-          <button type="submit" class="btn-primary">发送</button>
-        </form>
+        <div class="composer-shell">
+          <div class="composer-resizer" id="composer-resizer" role="separator" aria-orientation="horizontal" aria-label="上下拖拽调整消息输入栏高度" title="上下拖拽调整输入栏高度"></div>
+          ${mentionStripHtml}
+          <div class="composer-toolbar">
+            <button type="button" class="btn-attach-plus" id="btn-attach-plus" aria-label="添加图片、视频或文件" aria-expanded="${this.showAttachMenu}" title="发送图片、视频或文件">＋</button>
+            <button type="button" class="btn-secondary" id="btn-toggle-mention" aria-pressed="${this.showMentionStrip}" title="展开横版 @提及栏">@ 提及</button>
+            <span style="font-size:0.74rem;color:var(--text-muted);margin-inline-start:auto;">支持拖入图片 / 视频 / 文件自动发送</span>
+            ${attachMenuHtml}
+            <input type="file" id="input-pick-media" accept="image/*,video/*" multiple hidden />
+            <input type="file" id="input-pick-file" multiple hidden />
+          </div>
+          <form class="composer-bar" id="composer-form">
+            <textarea
+              id="composer-input"
+              class="composer-input"
+              style="block-size:${this.composerHeightPx}px;"
+              placeholder="输入消息（支持 Markdown、@提及，或拖入图片/视频/文件自动发送）..."
+              aria-label="消息输入框"
+            >${escapeHtml(draftText)}</textarea>
+            <button type="submit" class="btn-primary">发送</button>
+          </form>
+        </div>
       </section>
     `;
   }
@@ -557,7 +779,7 @@ export class YusuoAppShell {
       case "ai":
         return this.renderAiView();
       case "admin":
-        return this.renderAdminView();
+        return this.isSuperAdmin() ? this.renderAdminView() : this.renderChatMain();
       case "settings":
         return this.renderSettingsView();
     }
@@ -587,9 +809,13 @@ export class YusuoAppShell {
             <button type="button" class="nav-btn" data-nav="ai" aria-current="${this.activeTab === "ai" ? "page" : "false"}">
               <span aria-hidden="true">✨</span><span>AI</span>
             </button>
-            <button type="button" class="nav-btn" data-nav="admin" aria-current="${this.activeTab === "admin" ? "page" : "false"}">
-              <span aria-hidden="true">🛡️</span><span>超管</span>
-            </button>
+            ${
+              this.isSuperAdmin()
+                ? `<button type="button" class="nav-btn" data-nav="admin" aria-current="${this.activeTab === "admin" ? "page" : "false"}">
+                     <span aria-hidden="true">🛡️</span><span>超管</span>
+                   </button>`
+                : ""
+            }
             <button type="button" class="nav-btn" data-nav="settings" aria-current="${this.activeTab === "settings" ? "page" : "false"}">
               <span aria-hidden="true">⚙️</span><span>设置</span>
             </button>
@@ -612,6 +838,31 @@ export class YusuoAppShell {
           <button value="cancel" class="btn-secondary" autofocus>取消</button>
           <button value="confirm" class="btn-primary">确认切换并重登</button>
         </form>
+      </dialog>
+
+      <dialog id="media-preview-dialog" closedby="any" aria-labelledby="media-preview-title">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;">
+          <h1 id="media-preview-title" style="font-size:0.98rem;overflow-wrap:anywhere;">
+            ${escapeHtml(this.previewMedia?.fileName ?? "媒体在线预览")}
+          </h1>
+          <form method="dialog" style="display:inline-flex;gap:0.45rem;">
+            ${
+              this.previewMedia
+                ? `<a class="btn-secondary" href="${this.previewMedia.url}" download="${escapeHtml(this.previewMedia.fileName)}">下载原件</a>`
+                : ""
+            }
+            <button value="close" class="btn-secondary" autofocus>关闭</button>
+          </form>
+        </div>
+        <div class="media-lightbox-stage">
+          ${
+            this.previewMedia?.kind === "image"
+              ? `<img src="${this.previewMedia.url}" alt="${escapeHtml(this.previewMedia.fileName)}" />`
+              : this.previewMedia?.kind === "video"
+                ? `<video src="${this.previewMedia.url}" controls autoplay playsinline></video>`
+                : ""
+          }
+        </div>
       </dialog>
 
       ${this.toastText ? `<div class="toast-banner" role="status">${escapeHtml(this.toastText)}</div>` : ""}
@@ -740,14 +991,167 @@ export class YusuoAppShell {
       });
     });
 
-    // 草稿持久化 & 发送消息
+    // 草稿持久化、输入 @ 自动弹出横版提及栏 & 发送消息
     const composer = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
     if (composer && this.activeConvId) {
       const cid = this.activeConvId;
       composer.addEventListener("input", () => {
         void this.bridge.setDraft(cid, composer.value);
+        if (composer.value.endsWith("@") && !this.showMentionStrip) {
+          this.showMentionStrip = true;
+          const pos = composer.selectionStart;
+          this.render();
+          const refreshed = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+          if (refreshed) {
+            refreshed.focus();
+            refreshed.setSelectionRange(pos, pos);
+          }
+        }
       });
     }
+
+    // 拖拽调整发送消息栏高度（持久化到 localStorage）
+    const resizer = this.root.querySelector<HTMLElement>("#composer-resizer");
+    if (resizer && composer) {
+      let startY = 0;
+      let startHeight = this.composerHeightPx;
+      resizer.addEventListener("pointerdown", (e) => {
+        startY = e.clientY;
+        startHeight = composer.getBoundingClientRect().height;
+        resizer.classList.add("is-dragging");
+        resizer.setPointerCapture(e.pointerId);
+      });
+      resizer.addEventListener("pointermove", (e) => {
+        if (!resizer.hasPointerCapture(e.pointerId)) return;
+        const delta = startY - e.clientY;
+        const nextHeight = Math.min(
+          COMPOSER_MAX_HEIGHT,
+          Math.max(COMPOSER_MIN_HEIGHT, Math.round(startHeight + delta)),
+        );
+        this.composerHeightPx = nextHeight;
+        composer.style.blockSize = `${nextHeight}px`;
+      });
+      const finishDrag = (e: PointerEvent): void => {
+        if (resizer.hasPointerCapture(e.pointerId)) {
+          resizer.releasePointerCapture(e.pointerId);
+        }
+        resizer.classList.remove("is-dragging");
+        saveComposerHeight(this.composerHeightPx);
+      };
+      resizer.addEventListener("pointerup", finishDrag);
+      resizer.addEventListener("pointercancel", finishDrag);
+    }
+
+    // 横版 @提及 开关与点击插入
+    this.root.querySelector<HTMLButtonElement>("#btn-toggle-mention")?.addEventListener("click", () => {
+      this.showMentionStrip = !this.showMentionStrip;
+      this.showAttachMenu = false;
+      this.render();
+      this.root.querySelector<HTMLTextAreaElement>("#composer-input")?.focus();
+    });
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-insert-mention]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const label = btn.dataset.insertMention;
+        const input = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+        if (!label || !input || !this.activeConvId) return;
+        const base = input.value.endsWith("@") ? input.value.slice(0, -1) : input.value;
+        const next = `${base}@${label} `;
+        input.value = next;
+        void this.bridge.setDraft(this.activeConvId, next);
+        this.showMentionStrip = false;
+        this.render();
+        const refreshed = this.root.querySelector<HTMLTextAreaElement>("#composer-input");
+        if (refreshed) {
+          refreshed.focus();
+          refreshed.setSelectionRange(next.length, next.length);
+        }
+      });
+    });
+
+    // + 号附件菜单与文件/图片视频选择
+    this.root.querySelector<HTMLButtonElement>("#btn-attach-plus")?.addEventListener("click", () => {
+      this.showAttachMenu = !this.showAttachMenu;
+      this.render();
+    });
+
+    const mediaPicker = this.root.querySelector<HTMLInputElement>("#input-pick-media");
+    const filePicker = this.root.querySelector<HTMLInputElement>("#input-pick-file");
+    this.root.querySelector<HTMLButtonElement>("#btn-pick-media")?.addEventListener("click", () => {
+      mediaPicker?.click();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-pick-file")?.addEventListener("click", () => {
+      filePicker?.click();
+    });
+    mediaPicker?.addEventListener("change", () => {
+      if (mediaPicker.files && mediaPicker.files.length > 0) {
+        void this.handleSendFiles(mediaPicker.files);
+      }
+    });
+    filePicker?.addEventListener("change", () => {
+      if (filePicker.files && filePicker.files.length > 0) {
+        void this.handleSendFiles(filePicker.files);
+      }
+    });
+
+    // 拖入图片、视频、文件自动发送
+    const dropZone = this.root.querySelector<HTMLElement>("#chat-drop-zone");
+    if (dropZone) {
+      dropZone.addEventListener("dragenter", (e) => {
+        if (!e.dataTransfer?.types.includes("Files")) return;
+        e.preventDefault();
+        this.dragDepth += 1;
+        dropZone.classList.add("is-dragover");
+      });
+      dropZone.addEventListener("dragover", (e) => {
+        if (!e.dataTransfer?.types.includes("Files")) return;
+        e.preventDefault();
+        e.dataTransfer.dropEffect = "copy";
+      });
+      dropZone.addEventListener("dragleave", () => {
+        this.dragDepth = Math.max(0, this.dragDepth - 1);
+        if (this.dragDepth === 0) {
+          dropZone.classList.remove("is-dragover");
+        }
+      });
+      dropZone.addEventListener("drop", (e) => {
+        e.preventDefault();
+        this.dragDepth = 0;
+        dropZone.classList.remove("is-dragover");
+        const droppedFiles = e.dataTransfer?.files;
+        if (droppedFiles && droppedFiles.length > 0) {
+          void this.handleSendFiles(droppedFiles);
+        }
+      });
+    }
+
+    // 图片与视频在线放大预览弹窗（原生 <dialog>）
+    const mediaDialog = this.root.querySelector<HTMLDialogElement>("#media-preview-dialog");
+    if (mediaDialog) {
+      installDialogOutsideFallback(mediaDialog);
+      if (this.previewMedia && !mediaDialog.open) {
+        mediaDialog.showModal();
+      }
+      mediaDialog.addEventListener("close", () => {
+        mediaDialog.returnValue = "";
+        const video = mediaDialog.querySelector<HTMLVideoElement>("video");
+        video?.pause();
+        this.previewMedia = null;
+      });
+    }
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-preview-oid]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const oid = btn.dataset.previewOid;
+        const kind = btn.dataset.previewKind;
+        const fileName = btn.dataset.previewName ?? "预览";
+        if (!oid || (kind !== "image" && kind !== "video")) return;
+        const url = this.mediaObjectUrls.get(oid);
+        if (!url) return;
+        this.previewMedia = { kind, url, fileName };
+        this.render();
+      });
+    });
 
     this.root.querySelector<HTMLFormElement>("#composer-form")?.addEventListener("submit", async (e) => {
       e.preventDefault();
