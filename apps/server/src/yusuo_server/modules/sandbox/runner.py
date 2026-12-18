@@ -16,6 +16,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import codecs
+import json
 import os
 import posixpath
 import shlex
@@ -38,7 +39,9 @@ SANDBOX_HOST_WORKSPACE_ROOT = "/var/lib/yusuo/sandboxes"
 #: 沙箱网段必须被 DOCKER-USER / nftables 强制 DROP 的目标网段（允许公网出网）。
 BLOCKED_EGRESS_CIDRS: tuple[str, ...] = (
     "127.0.0.0/8",
-    "169.254.169.254/32",
+    # WHY: 169.254.0.0/16 覆盖整段链路本地地址；腾讯云实际元数据地址为
+    # 169.254.0.23（metadata.tencentyun.com），只封 169.254.169.254 会留下绕过路径。
+    "169.254.0.0/16",
     "10.0.0.0/8",
     "172.16.0.0/12",
     "192.168.0.0/16",
@@ -88,12 +91,26 @@ class SandboxRunner(Protocol):
         """返回容器运行时是否可用。"""
         ...
 
-    async def run(self, *, group_id: str, image_tag: str = SANDBOX_BASE_IMAGE) -> str:
-        """创建并启动一个隔离容器，返回 container_id。"""
+    async def run(
+        self,
+        *,
+        group_id: str,
+        image_tag: str = SANDBOX_BASE_IMAGE,
+        network: str = SANDBOX_NETWORK,
+    ) -> str:
+        """创建并启动一个隔离容器，返回 container_id。
+
+        Args:
+            network: 容器接入的 Docker 网络；超管禁止出网时传 ``none``。
+        """
         ...
 
     async def stop(self, container_id: str) -> None:
         """停止并删除指定容器。"""
+        ...
+
+    async def set_egress_blocked(self, container_id: str, *, blocked: bool) -> None:
+        """在运行中容器上即时切换出网：True 断开沙箱网络，False 重新接入。"""
         ...
 
     async def exec(
@@ -356,7 +373,13 @@ class DockerSandboxRunner:
             return False
         return code == 0
 
-    async def run(self, *, group_id: str, image_tag: str = SANDBOX_BASE_IMAGE) -> str:
+    async def run(
+        self,
+        *,
+        group_id: str,
+        image_tag: str = SANDBOX_BASE_IMAGE,
+        network: str = SANDBOX_NETWORK,
+    ) -> str:
         """创建并启动隔离容器，返回容器 ID（失败抛出 SandboxRunnerError）。"""
         await self._run_host_setup("prepare", group_id)
         # 清理异常退出后遗留的同名容器，避免 docker run 名称冲突导致沙箱无法恢复。
@@ -365,7 +388,7 @@ class DockerSandboxRunner:
         args = build_docker_run_args(
             group_id=group_id,
             image_tag=image_tag,
-            network=self._network,
+            network=network,
             workspace_path=workspace_host_path(group_id, self._workspace_root),
         )
         code, stdout, stderr = await self._invoke(args, timeout_seconds=45)
@@ -376,6 +399,47 @@ class DockerSandboxRunner:
         if not container_id:
             raise SandboxRunnerError("启动沙箱容器失败：未返回容器 ID")
         return container_id
+
+    async def set_egress_blocked(self, container_id: str, *, blocked: bool) -> None:
+        """即时断开/恢复沙箱的可路由网络，令超管出网止损真正作用于运行中容器。
+
+        SECURITY: 只操作显式挂载 ``yusuo-sandbox-net`` 的连接，不停止容器或
+        docker exec 通道，因此断网后仍可检查现场、导出快照，且不会影响宿主机网络。
+        """
+
+        async def _connected_networks() -> dict[str, object]:
+            code, stdout, _ = await self._invoke(
+                ["inspect", "-f", "{{json .NetworkSettings.Networks}}", container_id],
+                timeout_seconds=10,
+            )
+            if code != 0:
+                raise SandboxRunnerError("读取沙箱网络状态失败")
+            try:
+                parsed = json.loads(stdout.decode("utf-8", errors="replace").strip() or "{}")
+            except json.JSONDecodeError as exc:
+                raise SandboxRunnerError("读取沙箱网络状态失败：Docker 返回非法 JSON") from exc
+            if not isinstance(parsed, dict):
+                raise SandboxRunnerError("读取沙箱网络状态失败：返回格式异常")
+            return parsed
+
+        networks = await _connected_networks()
+        already_desired = (self._network in networks) != blocked
+        if not already_desired:
+            if blocked:
+                action = ["network", "disconnect", "--force", self._network, container_id]
+                failure = "断开沙箱公网失败"
+            else:
+                action = ["network", "connect", self._network, container_id]
+                failure = "恢复沙箱公网失败"
+            code, _, stderr = await self._invoke(action, timeout_seconds=20)
+            if code != 0:
+                reason = stderr[:300].decode("utf-8", errors="replace").strip()
+                raise SandboxRunnerError(f"{failure}：{reason or 'docker network 返回非零退出码'}")
+
+        # 不信命令返回码本身：切换后重新探测，防止数据库已标记 blocked 而容器仍在公网。
+        networks_after = await _connected_networks()
+        if (self._network in networks_after) == blocked:
+            raise SandboxRunnerError("切换沙箱出网策略后校验网络状态失败")
 
     async def stop(self, container_id: str) -> None:
         """强制停止并移除容器（不存在时静默忽略）。"""

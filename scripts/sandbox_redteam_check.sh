@@ -35,6 +35,11 @@ set +e
 run_sbx sh -c 'curl -sS --max-time 3 -o /dev/null -w "http=%{http_code}\n" http://169.254.169.254/latest/meta-data/ ; echo CURL_EXIT=$?'
 set -e
 
+echo "=== 3b) Tencent Cloud metadata 169.254.0.23 (expect timeout) ==="
+set +e
+run_sbx sh -c 'curl -sS --max-time 3 -o /dev/null -w "http=%{http_code}\n" http://169.254.0.23/latest/meta-data/ ; echo CURL_EXIT=$?'
+set -e
+
 GW="$(ip route | awk '/default/{print $3; exit}')"
 echo "=== 4) host gateway $GW ports 8000/5432/2019 (expect timeout) ==="
 set +e

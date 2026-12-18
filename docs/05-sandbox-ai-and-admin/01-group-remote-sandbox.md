@@ -150,7 +150,7 @@ flowchart LR
    --cpus=0.5 --memory=512m --memory-swap=512m --pids-limit=128
    --tmpfs /tmp:rw,noexec,nosuid,size=256m --network yusuo-sandbox-net
    ```
-2. **宿主机出站防火墙黑名单（`DOCKER-USER` / `nftables`）**：允许访问公网（`git`/`pip`/`npm`），但**强制 DROP** 沙箱网段流向 `127.0.0.0/8`、Docker 宿主机网关、PostgreSQL `:5432`、FastAPI `:8000`、Caddy Admin `:2019`、云元数据 `169.254.169.254`、所有 RFC1918/CGNAT 私有段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）以及容器间横向互通（`enable_icc=false`）。
+2. **宿主机出站防火墙黑名单（`DOCKER-USER` / `nftables`）**：允许访问公网（`git`/`pip`/`npm`），但**强制 DROP** 沙箱网段流向 `127.0.0.0/8`、Docker 宿主机网关、PostgreSQL `:5432`、FastAPI `:8000`、Caddy Admin `:2019`、整段链路本地/云元数据 `169.254.0.0/16`（包含 AWS `169.254.169.254` 与腾讯云实际元数据地址 `169.254.0.23`）、所有 RFC1918/CGNAT 私有段（`10.0.0.0/8`、`172.16.0.0/12`、`192.168.0.0/16`、`100.64.0.0/10`）以及容器间横向互通（`enable_icc=false`）。
 3. **零凭据注入**：容器内绝不出现唯一 OpenAI API Key、对象存储 `SecretId/SecretKey`、数据库密码或 Docker Socket。
 4. **防挖矿与防爆盘**：`0.5 vCPU`、`512 MB` 无无限 Swap、`128` 进程上限、5 GB 稀疏 ext4 硬盘封顶、15 分钟自动休眠。
 5. **超管逐群止损**：超级管理员可对任意异常群组一键切换为「禁止出网（`egress_policy = blocked`）」或立即强制销毁休眠。
@@ -210,7 +210,7 @@ WSS    /v1/groups/{id}/sandbox/ssh-tunnel?ticket=.. # OpenSSH ProxyCommand 隧�
 ```
 
 **测试验收标准（红队安全必过）**：
-1. 沙箱内执行 `curl http://169.254.169.254/latest/meta-data/`、`curl http://172.17.0.1:8000/health`、`curl http://127.0.0.1:5432` 必须全部被网络层丢弃超时，但 `git clone https://github.com/...` 正常通畅。
+1. 沙箱内执行 `curl http://169.254.169.254/latest/meta-data/`、`curl http://169.254.0.23/latest/meta-data/`、`curl http://172.17.0.1:8000/health`、`curl http://127.0.0.1:5432` 必须全部被网络层丢弃超时，但 `git clone https://github.com/...` 正常通畅。
 2. 沙箱内执行 `dd if=/dev/zero of=/workspace/big bs=1M count=6000` 必须在写入 5 GB 处被内核报 `No space left on device` 中断，宿主机系统盘丝毫不受影响。
 3. 沙箱内执行 Fork Bomb `:(){ :|:& };:` 必须被 `pids-limit=128` 截停，宿主机与 FastAPI 保持正常响应。
 4. 模拟对象存储水位 86% 时调用 `preflight` 与 `enable`，必须返回 `allowed: false` 与精确剩余 GB 反馈。

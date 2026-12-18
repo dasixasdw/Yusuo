@@ -61,6 +61,7 @@ from yusuo_server.modules.sandbox.preflight import (
 )
 from yusuo_server.modules.sandbox.runner import (
     SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+    SANDBOX_NETWORK,
     SANDBOX_WORKSPACE_ROOT,
     SandboxExecResult,
     SandboxRunner,
@@ -96,7 +97,7 @@ if TYPE_CHECKING:
 
 _LOGGER = get_logger(__name__)
 
-#: TODO(P2): 宿主可用内存探测在轻量 Linux 上接入 /proc/meminfo；无探测能力时按 4 GiB 保守放行。
+#: 无法读取宿主内存（如非 Linux 开发机）时的保守回退值。
 DEFAULT_AVAILABLE_MEMORY_MB = 4096.0
 #: 单次通过 REST 上传的工作区文件大小上限（8 MiB，超限建议使用分片预签名直传）。
 MAX_SANDBOX_FILE_BYTES = 8 * 1024 * 1024
@@ -179,6 +180,24 @@ def _utc_now() -> datetime:
     return datetime.now(UTC)
 
 
+def read_available_memory_mb_sync(meminfo_path: Path = Path("/proc/meminfo")) -> float:
+    """读取 Linux ``MemAvailable`` 作为真实可用内存，失败时回退固定值。"""
+    try:
+        raw = meminfo_path.read_text(encoding="ascii")
+    except (OSError, UnicodeDecodeError):
+        return DEFAULT_AVAILABLE_MEMORY_MB
+    for line in raw.splitlines():
+        if not line.startswith("MemAvailable:"):
+            continue
+        parts = line.split()
+        if len(parts) >= 2:
+            try:
+                return float(parts[1]) / 1024.0
+            except ValueError:
+                break
+    return DEFAULT_AVAILABLE_MEMORY_MB
+
+
 def _disk_free_gb_sync() -> float:
     """读取宿主机当前工作盘可用容量（GiB）。"""
     return round(shutil.disk_usage(".").free / 1024**3, 2)
@@ -235,6 +254,7 @@ class SandboxService:
         bucket_capacity = int(self._settings.cos_bucket_capacity_gb) * 1024**3
         snapshot = await self._storage.compute_bucket_usage(bucket_capacity)
         disk_free_gb = await asyncio.to_thread(_disk_free_gb_sync)
+        available_memory_mb = await asyncio.to_thread(read_available_memory_mb_sync)
         active = int(
             (
                 await self._session.execute(
@@ -256,7 +276,7 @@ class SandboxService:
             host_disk_free_gb=disk_free_gb,
             active_sandboxes=active,
             max_active_sandboxes=MAX_ACTIVE_SANDBOXES,
-            available_memory_mb=DEFAULT_AVAILABLE_MEMORY_MB,
+            available_memory_mb=available_memory_mb,
             group_quota_bytes=record.quota_bytes if record is not None else SANDBOX_QUOTA_BYTES,
         )
         return evaluate_sandbox_preflight(inputs)
@@ -1013,8 +1033,13 @@ class SandboxService:
                     image_tag=record.image_tag,
                     source_path=snapshot_path,
                 )
+            # SECURITY: blocked 策略必须在创建容器时就生效；仅靠宿主机默认防火墙
+            # 仍可访问公网，不能把数据库标记误当作已断网。
+            sandbox_network = "none" if record.egress_policy == "blocked" else SANDBOX_NETWORK
             container_id = await self._runner.run(
-                group_id=str(record.group_id), image_tag=record.image_tag
+                group_id=str(record.group_id),
+                image_tag=record.image_tag,
+                network=sandbox_network,
             )
         except SandboxRunnerError as exc:
             raise AppError(
@@ -2200,6 +2225,19 @@ class SandboxService:
             raise AppError(
                 code=ErrorCode.NOT_FOUND, message="目标群组尚未开启沙箱", status_code=404
             )
+        if record.container_id:
+            try:
+                await self._runner.set_egress_blocked(
+                    record.container_id, blocked=policy == "blocked"
+                )
+            except SandboxRunnerError as exc:
+                # SECURITY: 切换失败时不改写数据库状态，避免出现“界面已封禁、实际仍出网”
+                # 的假安全状态；原策略保持不变，失败操作按 fail-closed 处理。
+                raise AppError(
+                    code=ErrorCode.SERVICE_UNAVAILABLE,
+                    message=f"切换沙箱出网策略失败：{exc}",
+                    status_code=503,
+                ) from exc
         record.egress_policy = policy
         record.updated_at = _utc_now()
         await self._session.commit()

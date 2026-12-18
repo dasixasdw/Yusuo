@@ -39,6 +39,7 @@ from yusuo_server.modules.sandbox.runner import (
     SandboxRunnerError,
 )
 from yusuo_server.modules.sandbox.service import (
+    SandboxService,
     sandbox_snapshot_key,
     split_terminal_command,
 )
@@ -59,22 +60,36 @@ class FakeSandboxRunner:
         self.snapshot_calls: list[str] = []
         self.stop_calls: list[str] = []
         self.put_calls: list[tuple[str, str]] = []
+        self.network_history: list[str] = []
+        self.egress_calls: list[tuple[str, bool]] = []
         self.fail_snapshot = False
 
     async def is_available(self) -> bool:
         return self.available
 
-    async def run(self, *, group_id: str, image_tag: str = "yusuo-sandbox:base") -> str:
+    async def run(
+        self,
+        *,
+        group_id: str,
+        image_tag: str = "yusuo-sandbox:base",
+        network: str = "yusuo-sandbox-net",
+    ) -> str:
         _ = image_tag
         self.counter += 1
         cid = f"fake-{group_id[:8]}-{self.counter}"
         self.containers[cid] = group_id
+        self.network_history.append(network)
         self.files.setdefault(group_id, {})
         return cid
 
     async def stop(self, container_id: str) -> None:
         self.stop_calls.append(container_id)
         self.containers.pop(container_id, None)
+
+    async def set_egress_blocked(self, container_id: str, *, blocked: bool) -> None:
+        if container_id not in self.containers:
+            raise SandboxRunnerError("容器不存在")
+        self.egress_calls.append((container_id, blocked))
 
     async def exec_stream(
         self,
@@ -425,6 +440,73 @@ async def test_cos_snapshot_roundtrip_wakes_restores_and_hibernates(
             )
             assert failed.status_code == 503
             assert len(runner.containers) == 1
+
+
+async def test_admin_egress_block_isolates_running_and_next_cold_start(
+    initialized_db_settings: Settings,
+) -> None:
+    """超管封禁必须真实断开运行中容器的网络，且后续冷启不再接入公网。"""
+    app = create_app(initialized_db_settings, run_bootstrap=False)
+    runner = FakeSandboxRunner()
+    async with app.router.lifespan_context(app):
+        app.state.sandbox_runner = runner
+        async with AsyncClient(
+            transport=ASGITransport(app=app), base_url="http://testserver"
+        ) as client:
+            token, _, _, _ = await register_and_login_user(client, username="egress_owner")
+            group_id = await _create_group(client, token)
+            await _enable_sandbox(client, token, group_id)
+            boot = await client.post(
+                f"/v1/groups/{group_id}/sandbox/exec",
+                headers=_headers(token),
+                json={"command": "echo boot"},
+            )
+            assert boot.status_code == 200, boot.text
+            first_container = next(iter(runner.containers))
+
+            factory = app.state.session_factory
+            async with factory() as session:
+                service = SandboxService(
+                    session=session,
+                    settings=initialized_db_settings,
+                    storage_gateway=app.state.storage_gateway,
+                    runner=runner,
+                )
+                blocked = await service.admin_set_egress_policy(
+                    uuid.UUID(group_id), "blocked", "redteam-stop-loss"
+                )
+                assert blocked.egress_policy == "blocked"
+            assert runner.egress_calls == [(first_container, True)]
+            status = await client.get(
+                f"/v1/groups/{group_id}/sandbox/status", headers=_headers(token)
+            )
+            assert status.status_code == 200 and status.json()["egress_policy"] == "blocked"
+
+            stopped = await client.post(
+                f"/v1/groups/{group_id}/sandbox/stop", headers=_headers(token)
+            )
+            assert stopped.status_code == 200, stopped.text
+            assert stopped.json()["status"] == "sleeping"
+            wake = await client.post(
+                f"/v1/groups/{group_id}/sandbox/exec",
+                headers=_headers(token),
+                json={"command": "echo offline-ok"},
+            )
+            assert wake.status_code == 200, wake.text
+            assert runner.network_history == ["yusuo-sandbox-net", "none"]
+            second_container = next(iter(runner.containers))
+            async with factory() as session:
+                service = SandboxService(
+                    session=session,
+                    settings=initialized_db_settings,
+                    storage_gateway=app.state.storage_gateway,
+                    runner=runner,
+                )
+                restored = await service.admin_set_egress_policy(
+                    uuid.UUID(group_id), "public", "redteam-restore"
+                )
+                assert restored.egress_policy == "public"
+            assert runner.egress_calls[-1] == (second_container, False)
 
 
 async def test_presigned_multipart_download_url_and_attachment_transfer(

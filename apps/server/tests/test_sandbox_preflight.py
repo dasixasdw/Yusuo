@@ -7,6 +7,8 @@
 
 from __future__ import annotations
 
+from pathlib import Path
+
 import pytest
 
 from yusuo_server.modules.sandbox.preflight import (
@@ -19,6 +21,10 @@ from yusuo_server.modules.sandbox.runner import (
     build_docker_run_args,
     is_interactive_command,
     sanitize_workspace_path,
+)
+from yusuo_server.modules.sandbox.service import (
+    DEFAULT_AVAILABLE_MEMORY_MB,
+    read_available_memory_mb_sync,
 )
 
 GB = 1024**3
@@ -48,6 +54,17 @@ def test_healthy_capacity_is_allowed_ok() -> None:
     assert result.reason_code == "OK"
     assert result.metrics["bucket_usage_pct"] == 18.0
     assert result.metrics["max_active_sandboxes"] == 3
+
+
+def test_available_memory_reads_linux_memavailable(tmp_path: Path) -> None:
+    """真实 Linux 预检必须读取内核 MemAvailable，而不是固定返回 4 GiB 常量。"""
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(
+        "MemTotal:       3891200 kB\nMemFree:         100000 kB\nMemAvailable:    1572864 kB\n",
+        encoding="ascii",
+    )
+    assert read_available_memory_mb_sync(meminfo) == 1536.0
+    assert read_available_memory_mb_sync(tmp_path / "missing") == DEFAULT_AVAILABLE_MEMORY_MB
 
 
 def test_bucket_usage_86_percent_is_rejected_with_precise_feedback() -> None:
@@ -131,15 +148,17 @@ def test_docker_run_args_enforce_all_hard_isolation_redlines() -> None:
     assert "--privileged" not in args
     assert not any(arg.startswith("-p") or arg.startswith("--publish") for arg in args)
     assert build_container_name("0196a3f0-1234-7000-8000-abcdef") == "yusuo-sbx-0196a3f01234"
-    # 宿主机防火墙需要阻断的网段覆盖回环、云元数据与 RFC1918。
+    # 宿主机防火墙需要阻断回环、整段链路本地/云元数据与 RFC1918。
     for cidr in (
         "127.0.0.0/8",
-        "169.254.169.254/32",
+        "169.254.0.0/16",
         "10.0.0.0/8",
         "172.16.0.0/12",
         "192.168.0.0/16",
     ):
         assert cidr in BLOCKED_EGRESS_CIDRS
+    # 腾讯云真实元数据地址 169.254.0.23 必须同样落在拒绝网段内。
+    assert "169.254.169.254/32" not in BLOCKED_EGRESS_CIDRS
 
 
 def test_interactive_commands_are_detected() -> None:

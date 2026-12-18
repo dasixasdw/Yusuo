@@ -19,7 +19,9 @@ NETWORK="${YUSUO_SANDBOX_NETWORK:-yusuo-sandbox-net}"
 IMAGE="${YUSUO_SANDBOX_IMAGE:-yusuo-sandbox:base}"
 BASE_IMAGE="${YUSUO_SANDBOX_BASE_IMAGE:-debian:bookworm-slim}"
 QUOTA_BYTES=5368709120
-BLOCKED_CIDRS=("127.0.0.0/8" "169.254.169.254/32" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10")
+# 169.254.0.0/16 covers the whole link-local metadata range; Tencent Cloud CVM
+# exposes metadata at 169.254.0.23 (metadata.tencentyun.com), not only 169.254.169.254.
+BLOCKED_CIDRS=("127.0.0.0/8" "169.254.0.0/16" "10.0.0.0/8" "172.16.0.0/12" "192.168.0.0/16" "100.64.0.0/10")
 
 short_id() { printf '%s' "$1" | tr -d '-' | cut -c1-12; }
 
