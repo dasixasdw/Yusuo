@@ -358,7 +358,7 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 
 ### 2. 自动化与真实进程验证
 
-- Rust workspace 本机 Windows 全量：**44 passed**（core **34**、CLI **6**、client **3**、platform **1**；原 31 + 新增 13）；Linux CI 还会运行 1 个 `cfg(unix)` 权限回退测试（共 45）。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features --offline` 均通过；另用 Android NDK 27 对 `aarch64-linux-android` 执行 `cargo clippy -p yusuo-core --lib --tests -- -D warnings`，验证非 Windows/Unix 分支与测试可编译。
+- Rust workspace 本机 Windows 全量：**44 passed**（core **34**、CLI **6**、client **3**、platform **1**；原 31 + 新增 13）。Linux CI 的 workspace 全量测试同样通过，额外实际运行 1 个 `cfg(unix)` 权限回退测试；Windows 专属的 DPAPI 测试不在 Linux 运行。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features --offline` 均通过；另用 Android NDK 27 对 `aarch64-linux-android` 执行 `cargo clippy -p yusuo-core --lib --tests -- -D warnings`，验证非 Windows/Unix 分支与测试可编译。
 - 新增/扩展 `vault::tests`（Windows 10 个、Linux 11 个）与 CLI 测试覆盖：
   1. 公钥包严格解析、错误格式/算法/版本/长度/未知字段/内部指纹不一致拒绝；
   2. 私钥载荷往返与错误魔数/截断拒绝；
@@ -386,6 +386,18 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 - 因 cryptography 51 的 `private_bytes_raw()` 只返回 64B 种子，而 `aws-lc-rs` 从原始展开私钥（2400B）构造解封装密钥，脚本在生成固定向量时调用本机 OpenSSL 3.6 CLI 读取同一 ML-KEM 私钥的 `dk` 字段，并校验其中内嵌 `ek` 等于 cryptography 公钥，再交由 Rust 解封；Rust 在生成新密钥时另行断言内嵌 `ek` 与 AWS-LC 生成公钥一致。
 - **Python → Rust**：Rust 读取固定向量私钥解封 Python 信封、解密 Python 密文，`integrity_verified=true`，明文/摘要/`vault_id` 与向量一致；翻转该密文 1 bit 被拒绝且无输出。
 - **Rust → Python**：`cargo run -p yusuo-core --example stage9_vault_interop -- <fixture> target/stage9-vault-interop` 用 Rust 对 Python 收件人公钥真实加密；随后脚本 `verify-rust` 用 Python 独立解封/解密并输出 `"verified": true`（本次运行明文 368B、密文 454B、1 块）。详见 [Rust 互操作示例](../../crates/yusuo-core/examples/stage9_vault_interop.rs)。
+
+#### GitHub Actions 远端复核（提交 `14f6a17`）
+
+本机门禁通过后推送 `main`，同一提交三条工作流全部成功：
+
+| 工作流 | 结果 | 运行链接 |
+| :--- | :--- | :--- |
+| Server CI（Ruff / basedpyright / pytest；Dockerfile 构建） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50274382828> |
+| Client & Rust Core CI（Linux rustfmt / strict Clippy / no-default-features / 全量 Rust 测试 / 前端） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50274382678> |
+| Mobile CI（Android arm64 debug APK、iOS aarch64 静态编译检查） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50274382616> |
+
+这条远端证据补齐了本机 Windows 无法覆盖的 Linux/Android/iOS 编译路径：Linux 实际执行了 `cfg(unix)` 权限回退测试；Android arm64 APK 与 iOS 静态检查均通过，确认新增 `yusuo-platform`（Unix `geteuid`）与 `vault` 模块可在移动端非 Windows 分支编译。它不改变“#1 仅客户端密码核心与离线 CLI 部分完成、Stage 9 未通过出口验收”的结论。
 
 ### 3. 仍缺失的 #1 边界
 
