@@ -872,6 +872,7 @@ impl YusuoCore {
             platform: self.platform,
             server_url: self.cloud.base_url(),
             logged_in: session.access_token.is_some(),
+            current_user_id: session.user_id,
             current_username: session.username,
             current_role: session.role,
             display_name: session.display_name,

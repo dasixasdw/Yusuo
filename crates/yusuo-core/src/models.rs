@@ -382,6 +382,9 @@ pub struct SystemStatus {
     pub server_url: String,
     /// 是否已登录有效云端会话。
     pub logged_in: bool,
+    /// 当前登录用户 UUID（离线/未登录时为 None）。
+    #[serde(default)]
+    pub current_user_id: Option<String>,
     /// 当前登录用户名（离线/未登录时为 None）。
     pub current_username: Option<String>,
     /// 当前用户角色（`super_admin` / `admin` / `user`）。

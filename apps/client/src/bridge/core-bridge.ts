@@ -22,6 +22,7 @@ export interface SystemStatus {
   platform: PlatformKind;
   server_url: string;
   logged_in: boolean;
+  current_user_id?: string | null;
   current_username: string | null;
   current_role: string | null;
   local_sync_cursor: number;
@@ -1505,7 +1506,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public async getSystemStatus(): Promise<SystemStatus> {
     const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
     return {
-      version: "1.1.5",
+      version: "1.1.6",
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
