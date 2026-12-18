@@ -9,7 +9,7 @@ from __future__ import annotations
 
 import asyncio
 from collections.abc import AsyncGenerator
-from contextlib import asynccontextmanager
+from contextlib import asynccontextmanager, suppress
 
 import httpx
 from fastapi import FastAPI, Request, status
@@ -35,7 +35,10 @@ from yusuo_server.modules.chat.router import router as chat_router
 from yusuo_server.modules.chat.service import ConversationSeqLockRegistry
 from yusuo_server.modules.realtime.router import router as realtime_router
 from yusuo_server.modules.realtime.ws_manager import RealtimeHub, WsTicketStore
+from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore
 from yusuo_server.modules.sandbox.router import router as sandbox_router
+from yusuo_server.modules.sandbox.runner import DockerSandboxRunner
+from yusuo_server.modules.sandbox.service import hibernate_idle_sandboxes
 from yusuo_server.modules.storage.cleanup_jobs import StorageCleanupManager
 from yusuo_server.modules.storage.cos_client import StorageGateway, build_storage_gateway
 from yusuo_server.modules.storage.drive_service import (
@@ -129,6 +132,8 @@ def create_app(
         app_instance.state.cleanup_manager = cleanup_manager
         app_instance.state.ws_ticket_store = WsTicketStore()
         app_instance.state.realtime_hub = RealtimeHub()
+        app_instance.state.sandbox_runner = DockerSandboxRunner()
+        app_instance.state.sandbox_pty_store = SandboxPtyTicketStore()
         app_instance.state.conversation_seq_locks = ConversationSeqLockRegistry()
         app_instance.state.link_preview_fetcher = SafeLinkPreviewFetcher(
             http_client=http_client,
@@ -149,9 +154,32 @@ def create_app(
 
         cleanup_manager.start()
 
+        async def _sandbox_hibernation_loop() -> None:
+            """每 5 分钟休眠空闲超过 15 分钟的 running 沙箱（释放 512MB 内存与容器槽位）。"""
+            while True:
+                await asyncio.sleep(300)
+                try:
+                    hibernated = await hibernate_idle_sandboxes(
+                        session_factory, app_instance.state.sandbox_runner
+                    )
+                    if hibernated:
+                        _LOGGER.info("sandbox_hibernated", count=hibernated)
+                except asyncio.CancelledError:
+                    raise
+                except Exception:
+                    _LOGGER.warning("sandbox_hibernate_failed", exc_info=True)
+
+        sandbox_scheduler_task: asyncio.Task[None] | None = None
+        if resolved_settings.storage_enable_scheduler:
+            sandbox_scheduler_task = asyncio.create_task(_sandbox_hibernation_loop())
+
         try:
             yield
         finally:
+            if sandbox_scheduler_task is not None:
+                sandbox_scheduler_task.cancel()
+                with suppress(asyncio.CancelledError):
+                    await sandbox_scheduler_task
             cleanup_manager.stop()
             await http_client.aclose()
             await engine.dispose()
