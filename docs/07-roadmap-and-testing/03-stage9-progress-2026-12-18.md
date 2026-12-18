@@ -702,7 +702,7 @@ cargo run -p yusuo-cli --example stage9_p2p_cli_smoke --offline -- target\stage9
 | Client & Rust Core CI (Stage 6 Quality Gate) | **success** | [50291049606](https://github.com/dasixasdw/Yusuo/actions/runs/50291049606) |
 | Mobile CI (Stage 7 Android) | **success** | [50291049533](https://github.com/dasixasdw/Yusuo/actions/runs/50291049533) |
 
-三条 CI 覆盖：服务端 Ruff/basedpyright/pytest 51/Docker build；前端构建、Rust fmt/strict Clippy、no-default-features 检查、workspace 90 测试；Android arm64 core 检查 + debug APK 构建/工件上传（含新增 `YusuoKeystore.kt` 与通道绑定 P2P）。`e4890f7` 之前远端 `main` 自动生成了 `fc5c0eb`（仅 `latest-release.json` 的 `synced_at`），已 rebase 后推送。最终文档提交为 docs-only，不改变运行时代码；随后在发布说明提交上创建 `v1.0.0` 标签与未签名预览 Release（Windows 未签名 NSIS 安装包 + Android debug APK + `SHA256SUMS`），见发布说明。
+三条 CI 覆盖：服务端 Ruff/basedpyright/pytest 51/Docker build；前端构建、Rust fmt/strict Clippy、no-default-features 检查、workspace 90 测试；Android arm64 core 检查 + debug APK 构建/工件上传（含新增 `YusuoKeystore.kt` 与通道绑定 P2P）。`e4890f7` 之前远端 `main` 自动生成了 `fc5c0eb`（仅 `latest-release.json` 的 `synced_at`），已 rebase 后推送。最终文档提交为 docs-only，不改变运行时代码；随后在发布说明提交 `b3395dd` 上创建 `v1.0.0` 标签与未签名预览 Release（Windows 未签名 NSIS 安装包 + Android universal debug APK + `SHA256SUMS`）。`sync-site-release.yml` 已自动同步官网清单到 `main`（`latest-release.json` 的 `source=github_release`，windows/android 附件与 SHA-256 均正确；最新自动提交 `f8090e6`），见发布说明。
 
 ### 3. V1.0 明确暂缓/未完成项（按用户“其他暂时放弃”）
 
