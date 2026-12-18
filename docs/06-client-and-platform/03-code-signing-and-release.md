@@ -42,9 +42,29 @@ keytool -genkeypair -v `
 
 ## 二、配置 Windows Authenticode 正式代码签名
 
-`scripts/sign_windows.ps1` 支持两种模式，任选其一填入 GitHub Secrets 即可自动生效，并在签名后强制校验 `Get-AuthenticodeSignature == Valid`：
+本仓库 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 支持 **SignPath.io（开源免费推荐）**、**Azure Trusted Signing** 与 **自定义 `WINDOWS_SIGN_COMMAND`** 三种方式，任选其一配置即可自动生效，并在签名后强制校验 `Get-AuthenticodeSignature == Valid`。
 
-### 方案 A：Azure Trusted Signing（推荐）
+### 方案 A：SignPath.io（Apache-2.0 开源项目免费）
+
+1. 在 [SignPath.io](https://signpath.io/) 申请 **Open Source** 组织（关联 `dasixasdw/Yusuo` 仓库，许可证 Apache-2.0）。
+2. 在 SignPath 控制台创建：
+   - **Project**：记下 `project-slug`（如 `yusuo`）
+   - **Signing Policy**：如 `release-signing`（可选配置人工审批或自动审批）
+   - **Artifact Configuration**（可选）：匹配 `*-setup.exe` 的 PE 签名规则
+   - **CI User**：生成并保存 API Token（赋予该项目的 Submitter 权限）
+3. 在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中录入：
+
+| 类型 | 名称 | 说明 |
+| :--- | :--- | :--- |
+| **Secret** | `SIGNPATH_API_TOKEN` | SignPath CI User 的 API Token |
+| **Variable** | `SIGNPATH_ORGANIZATION_ID` | SignPath 组织 GUID |
+| **Variable** | `SIGNPATH_PROJECT_SLUG` | 项目 Slug（如 `yusuo`） |
+| **Variable** | `SIGNPATH_SIGNING_POLICY_SLUG` | 可选，默认 `release-signing` |
+| **Variable** | `SIGNPATH_ARTIFACT_CONFIG_SLUG` | 可选，Artifact Configuration Slug |
+
+配置完成后，推送 `v*` 标签时 `release.yml` 会自动上传未签名 NSIS 安装包、调用 `signpath/github-action-submit-signing-request@v3` 提交签名请求并等待回传，本地校验 `Authenticode == Valid` 后直接发布。
+
+### 方案 B：Azure Trusted Signing
 
 | Secret 名称 | 说明 |
 | :--- | :--- |
@@ -56,7 +76,7 @@ keytool -genkeypair -v `
 | `AZURE_SIGNING_PROFILE` | 证书配置文件名 |
 | `WINDOWS_TIMESTAMP_URL` | 可选，默认 `http://timestamp.acs.microsoft.com` |
 
-### 方案 B：自定义 `WINDOWS_SIGN_COMMAND`（云 HSM / DigiCert KeyLocker / SSL.com eSigner）
+### 方案 C：自定义 `WINDOWS_SIGN_COMMAND`（云 HSM / DigiCert KeyLocker / SSL.com eSigner）
 
 仅需在 GitHub Secrets 中配置：
 - `WINDOWS_SIGN_COMMAND`：完整签名命令行模板，使用 `%1` 作为待签名文件占位符（如 `signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 %1`）。

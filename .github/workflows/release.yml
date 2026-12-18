@@ -13,6 +13,7 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 concurrency:
   group: release-${{ github.ref }}
@@ -54,21 +55,27 @@ jobs:
         id: sign-mode
         shell: pwsh
         env:
+          SIGNPATH_API_TOKEN: ${{ secrets.SIGNPATH_API_TOKEN }}
+          SIGNPATH_ORGANIZATION_ID: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          SIGNPATH_PROJECT_SLUG: ${{ vars.SIGNPATH_PROJECT_SLUG }}
           AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
           AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
           AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
           WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
         run: |
+          $hasSignPath = [bool]($env:SIGNPATH_API_TOKEN -and $env:SIGNPATH_ORGANIZATION_ID -and $env:SIGNPATH_PROJECT_SLUG)
           $hasAzure = [bool]($env:AZURE_SIGNING_ENDPOINT -and $env:AZURE_SIGNING_ACCOUNT -and $env:AZURE_SIGNING_PROFILE)
           $hasCustom = [bool]($env:WINDOWS_SIGN_COMMAND)
-          if ($hasAzure -or $hasCustom) {
-            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "use_azure=$($hasAzure.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Host "Windows formal code signing ENABLED (azure=$hasAzure, custom=$hasCustom)"
+          $useInlineSign = $hasAzure -or $hasCustom
+          $anySigned = $hasSignPath -or $useInlineSign
+          "signed=$($anySigned.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "use_signpath=$($hasSignPath.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "use_inline_sign=$($useInlineSign.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "use_azure=$($hasAzure.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          if ($anySigned) {
+            Write-Host "Windows formal code signing ENABLED (signpath=$hasSignPath, azure=$hasAzure, custom=$hasCustom)"
           } else {
-            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            "use_azure=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
-            Write-Host "::warning::Windows signing secrets not configured; building UNSIGNED NSIS installer."
+            Write-Host "::warning::Windows signing secrets/vars not configured; building UNSIGNED NSIS installer."
           }
 
       - name: Install trusted-signing-cli (Azure Trusted Signing)
@@ -89,19 +96,42 @@ jobs:
           WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
           WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
         run: |
-          if ("${{ steps.sign-mode.outputs.signed }}" -eq "true") {
+          if ("${{ steps.sign-mode.outputs.use_inline_sign }}" -eq "true") {
             $signCfg = '{"bundle":{"windows":{"signCommand":"pwsh -NoProfile -File ../../../scripts/sign_windows.ps1 %1"}}}'
             pnpm exec tauri build --bundles nsis --ci --config $signCfg
           } else {
             pnpm exec tauri build --bundles nsis --ci
           }
 
+      - name: Upload unsigned Windows installer for SignPath.io
+        if: steps.sign-mode.outputs.use_signpath == 'true' && steps.sign-mode.outputs.use_inline_sign != 'true'
+        id: upload-unsigned-win
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows-unsigned
+          path: target/release/bundle/nsis/*-setup.exe
+          if-no-files-found: error
+
+      - name: Sign Windows installer via SignPath.io
+        if: steps.sign-mode.outputs.use_signpath == 'true' && steps.sign-mode.outputs.use_inline_sign != 'true'
+        uses: signpath/github-action-submit-signing-request@v3
+        with:
+          api-token: ${{ secrets.SIGNPATH_API_TOKEN }}
+          organization-id: ${{ vars.SIGNPATH_ORGANIZATION_ID }}
+          project-slug: ${{ vars.SIGNPATH_PROJECT_SLUG }}
+          signing-policy-slug: ${{ vars.SIGNPATH_SIGNING_POLICY_SLUG || 'release-signing' }}
+          artifact-configuration-slug: ${{ vars.SIGNPATH_ARTIFACT_CONFIG_SLUG || '' }}
+          github-artifact-id: ${{ steps.upload-unsigned-win.outputs.artifact-id }}
+          wait-for-completion: true
+          output-artifact-directory: release-assets-signed
+
       - name: Verify installer and compute SHA-256
         id: prepare
         shell: pwsh
         run: |
-          $exe = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
-          if (-not $exe) { throw "NSIS installer not found under target/release/bundle/nsis" }
+          $searchDir = if (Test-Path "release-assets-signed") { "release-assets-signed" } else { "target/release/bundle/nsis" }
+          $exe = Get-ChildItem -Path $searchDir -Filter "*-setup.exe" -Recurse | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer not found under $searchDir" }
           if ("${{ steps.sign-mode.outputs.signed }}" -eq "true") {
             $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
             if ($sig.Status -ne "Valid") {
