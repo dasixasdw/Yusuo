@@ -1,7 +1,7 @@
 {
   "repository": "dasixasdw/Yusuo",
   "source": "github_release",
-  "synced_at": "2026-12-19T00:26:50+08:00",
+  "synced_at": "2026-12-19T00:28:28+08:00",
   "has_release": true,
   "tag_name": "v1.1.0",
   "release_name": "Yusuo V1.1.0（未签名预览）",
@@ -10,7 +10,14 @@
   "html_url": "https://github.com/dasixasdw/Yusuo/releases/tag/v1.1.0",
   "tags_url": "https://github.com/dasixasdw/Yusuo/tags",
   "body": "# 语梭 Yusuo V1.1.0（未签名预览）\n\n> **这是未签名预览发布，不是正式签名发行版。** Windows 安装包未做代码签名；Android 附件是 **debug** APK，不是 release 签名 APK/AAB。\n\n## 下载\n\n| 平台 | 附件 | SHA-256 |\n| :--- | :--- | :--- |\n| Windows 10/11 x64 | `Yusuo_1.1.0_x64-setup.exe`（NSIS，5,025,148B，未签名） | `9f994f89c943dd3902472b0bd8431d43e34584be85da6bbd1fc3b13bfeabc20c` |\n| Android（debug 预览） | `Yusuo_1.1.0_android-universal-debug.apk`（190,876,048B） | `e94b440db4903eb7dd7f67dc6aca47b1446dd41edcf4f04e6701e082ae87c2ff` |\n\n`SHA256SUMS` 同时作为附件提供；校验后再安装。Android 包来自提交 `35dd19e` 的 Mobile CI run `50313888462`（attempt 2）工件。\n\n## V1.1.0 核心增量\n\n- **CI 门禁路径修复**：`client-ci.yml` 与 `mobile-ci.yml` 补齐 `crates/yusuo-platform/**` 路径过滤。\n- **Windows 硬件 TPM 2.0（CNG）机密保护**：基于 `MS_PLATFORM_CRYPTO_PROVIDER` 硬件不可导出 RSA-2048 KEK + BCrypt AES-256-GCM 保护本机设备身份种子、能力签发种子与 Vault KEM 私钥；无硬件 TPM 环境自动安全回退 DPAPI 并显式区分保护标签（`windows-tpm2-cng` / `windows-dpapi-current-user`）。\n- **双入口抗量子 TLS 1.3 切换与网关配置模板**：新增 `deploy/gateway/`（`:443` Caddy `X25519MLKEM768` 与 `:8443` `openHiTLS + PQCP` 模板）、3 秒冷连接探测（`TLS_PORT_BLOCKED`）与防静默降级强校验（`TLS_GROUP_MISMATCH`）。\n- **可选端到端加密 E2EE（单聊 + 私密小群 Sender Keys）**：服务端新增迁移 `0010_add_e2ee_sender_keys.py`、密文信封强校验、远程沙箱双向互斥、零链接预览与成员离群自动纪元轮换；Rust Core 新增 `e2ee.rs`（`X25519 + ML-KEM-768` + `AES-256-GCM`）。\n- **功能 #3 实时密码安全面板**：实时展示通路、协商组、硬件保护状态、设备混合指纹；内置对称「抗量子安全纹」粒子晶格 + 6×5 语音核验码，以及 `:443 vs :8443` 5 轮冷握手对比测速工具。\n\n## 自动化验证（提交 `35dd19e`）\n\n- Server CI `50313888379`（Ruff / basedpyright / pytest 51 / Docker build）：**success**\n- Client & Rust Core CI `50313888342`（前端构建 / rustfmt / clippy -D warnings / workspace 93 tests）：**success**\n- Mobile CI `50313888462`（Android core / debug APK 构建与上传）：**success**\n- 完整发布说明与已知边界见仓库 `docs/07-roadmap-and-testing/05-v1.1-release-notes.md`。",
-  "checksum_asset": null,
+  "checksum_asset": {
+    "name": "SHA256SUMS",
+    "size": 198,
+    "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/SHA256SUMS",
+    "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/SHA256SUMS",
+    "digest": "sha256:730e24de493686e1efdac63479ce513627911e6d0746e0ffe9700e0f45b46d1a",
+    "platform": null
+  },
   "recent_tags": [
     {
       "name": "v1.1.0",
@@ -32,9 +39,32 @@
       "digest": "sha256:9f994f89c943dd3902472b0bd8431d43e34584be85da6bbd1fc3b13bfeabc20c",
       "platform": "windows"
     },
-    "android": null
+    "android": {
+      "name": "Yusuo_1.1.0_android-universal-debug.apk",
+      "size": 190876048,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/Yusuo_1.1.0_android-universal-debug.apk",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/Yusuo_1.1.0_android-universal-debug.apk",
+      "digest": "sha256:e94b440db4903eb7dd7f67dc6aca47b1446dd41edcf4f04e6701e082ae87c2ff",
+      "platform": "android"
+    }
   },
   "assets": [
+    {
+      "name": "SHA256SUMS",
+      "size": 198,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/SHA256SUMS",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/SHA256SUMS",
+      "digest": "sha256:730e24de493686e1efdac63479ce513627911e6d0746e0ffe9700e0f45b46d1a",
+      "platform": null
+    },
+    {
+      "name": "Yusuo_1.1.0_android-universal-debug.apk",
+      "size": 190876048,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/Yusuo_1.1.0_android-universal-debug.apk",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.0/Yusuo_1.1.0_android-universal-debug.apk",
+      "digest": "sha256:e94b440db4903eb7dd7f67dc6aca47b1446dd41edcf4f04e6701e082ae87c2ff",
+      "platform": "android"
+    },
     {
       "name": "Yusuo_1.1.0_x64-setup.exe",
       "size": 5025148,
