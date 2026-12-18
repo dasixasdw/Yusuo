@@ -60,6 +60,7 @@
 | :--- | :--- |
 | [07-01 分阶段开发路线图、依赖拓扑与测试验收矩阵](./07-roadmap-and-testing/01-delivery-roadmap-and-qa.md) | P0–P4 模块依赖图与交付清单、单元/并发/沙箱红队/SSRF/抗量子抓包/弱网 P2P 全链路测试矩阵及上线前 Go-Live 核对清单 |
 | [Stage 8 远程真实环境验收记录（2026-12-18）](./07-roadmap-and-testing/02-stage8-real-environment-acceptance-2026-12-18.md) | 远程 Linux + 真实 PostgreSQL 17 + 真实 Docker 沙箱 32 项验收、发现并修复的 6 个真实环境缺陷，以及真实腾讯云 COS 桶的 14 项匿名 SDK 补验证据与私有桶边界 |
+| [Stage 9 进展记录：真实混合验签与 `.yusuo-proof` 离线验真基础（2026-12-18）](./07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) | 服务端结构占位替换为真实 FIPS 204 ML-DSA-65 验签、Rust Core 真实 Ed25519 + ML-DSA-65 原语、`yusuo proof verify` 离线联署验真与跨语言互操作证据；逐项列明 openHiTLS/Polar-LAC、安全区密钥、保险箱、E2EE、P2P 等未完成边界 |
 
 ---
 

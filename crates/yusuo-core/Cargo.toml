@@ -9,10 +9,12 @@ description = "语梭 Yusuo 跨四端共享 Rust 本地核心（SQLite WAL + FTS
 [features]
 # WHY: 默认零监听端口特征供移动端 (iOS/Android) 静态链接合规使用；仅桌面端与 CLI 启用 desktop-api
 default = []
-desktop-api = ["dep:axum", "dep:base64", "dep:dirs", "dep:rand", "dep:tokio-stream"]
+desktop-api = ["dep:axum", "dep:dirs", "dep:rand", "dep:tokio-stream"]
 
 [dependencies]
+aws-lc-rs = { version = "1.19", default-features = false, features = ["aws-lc-sys", "alloc", "prebuilt-nasm"] }
 chrono = { version = "0.4", features = ["serde"] }
+base64 = "0.22"
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 rusqlite = { version = "0.32", features = ["bundled", "modern_sqlite"] }
@@ -25,7 +27,6 @@ tracing = "0.1"
 uuid = { version = "1", features = ["v7", "serde"] }
 
 axum = { version = "0.7", optional = true }
-base64 = { version = "0.22", optional = true }
 dirs = { version = "5", optional = true }
 rand = { version = "0.8", optional = true }
 tokio-stream = { version = "0.1", features = ["sync"], optional = true }

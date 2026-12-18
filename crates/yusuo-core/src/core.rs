@@ -299,8 +299,8 @@ impl YusuoCore {
 
     /// 生成并持久化本机设备注册身份（设备 ID + 公钥注册载荷）。
     ///
-    /// TODO(P3): 当前阶段仅生成与服务端 Schema 长度一致的设备公钥占位；
-    /// 真实 Ed25519 密钥对生成与 ML-DSA-65 签名在 Stage 9 `openHiTLS` 能力令牌中替换。
+    /// TODO(Stage 9 remainder): 当前仍生成与服务端 Schema 长度一致的结构占位公钥；
+    /// 真实密码原语已在 `crypto.rs` 落地，但迁移本设备身份前必须先接入各平台安全区保存私钥，禁止明文落 SQLite。
     pub fn ensure_device_identity(&self) -> CoreResult<Value> {
         if let Some(raw) = self.store.get_config("device.identity")? {
             if let Ok(existing) = serde_json::from_str::<Value>(&raw) {

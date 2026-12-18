@@ -19,7 +19,6 @@ from typing import Any
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from tests.test_auth_and_audit import DeterministicTestMlDsaVerifier
 from tests.test_storage_and_cleanup import register_and_login_user
 from yusuo_server.core.config import Settings
 from yusuo_server.core.db import build_async_engine, build_session_factory
@@ -256,7 +255,7 @@ async def _enable_sandbox(client: AsyncClient, token: str, group_id: str) -> Non
 async def test_terminal_slash_message_streams_chunks_and_persists_log(
     initialized_db_settings: Settings,
 ) -> None:
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
     runner = FakeSandboxRunner()
     hub = CapturingRealtimeHub()

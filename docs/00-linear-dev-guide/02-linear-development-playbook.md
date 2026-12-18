@@ -143,6 +143,7 @@ flowchart LR
 
 ### Stage 9 · 双抗量子 TLS 网关、抗量子套件、Remote-SSH 与 P2P 直连（预估：8–12 天）
 - **前置依赖**：Stage 8 通过。
+- **当前进展（2026-12-18）**：已完成服务端真实 FIPS 204 混合验签和 Rust Core 混合签名原语 / `.yusuo-proof` v1 离线验真 CLI 增量；**Stage 9 整体仍未通过出口验收**，逐项边界见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
 - **锁定技术栈**：`openHiTLS + PQCP`（`build_pqcp.sh --enable polarlac`）、`openhitls-sys` Rust FFI、`quinn`（QUIC）、`mdns-sd`、STUN。
 - **核心落地内容**：
   1. **双抗量子 TLS 网关**：部署 `apps/pqc-gateway`（`:8443` 共享 Caddy 证书 + `inotify` 热重载 + 覆写 `X-Yusuo-TLS-Group: x25519-polarlac`）；客户端实现登录页与软件内双入口 TLS 切换状态机（优雅断开 + 保留 SQLite + 退回登录页一键重登 + 防降级核验）。

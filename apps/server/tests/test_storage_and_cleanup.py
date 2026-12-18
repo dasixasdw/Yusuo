@@ -26,7 +26,7 @@ from httpx import ASGITransport, AsyncClient
 from pydantic import SecretStr
 from sqlalchemy import select
 
-from tests.test_auth_and_audit import DeterministicTestMlDsaVerifier, VirtualDevice
+from tests.test_auth_and_audit import VirtualDevice
 from yusuo_server.core.config import Settings
 from yusuo_server.core.db import build_async_engine, build_session_factory
 from yusuo_server.core.logging import redact_sensitive_fields
@@ -168,7 +168,7 @@ async def test_concurrent_quota_oversubscription_prevented(
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 1: 剩余 200 KB 配额账号 5 并发申请 100 KB，严格仅 2 成功、3 返 403 QUOTA_EXCEEDED。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -220,7 +220,7 @@ async def test_spoofed_oversize_and_checksum_mismatch_rejected_and_released(
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 2: 谎报 1 KB 却流式灌入 10 KB 或篡改摘要时即刻截断、返 400 且释放预占配额。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -273,7 +273,7 @@ async def test_server_proxy_drive_upload_dedup_range_download_trash_and_zero_buc
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 3: 私有桶零暴露、流式代理读写与 Range 断点续下、同用户秒传、14 天回收站与引用计数删桶。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -402,7 +402,7 @@ async def test_resumable_multipart_upload_disconnect_and_complete(
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 4: 分片上传至 50% 断网重连查询断点、补传剩余 50% 并校验 SHA-256 合并成功。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -471,7 +471,7 @@ async def test_chat_attachment_stream_thumb_forward_and_zero_traffic_save_to_dri
     initialized_db_settings: Settings,
 ) -> None:
     """验证聊天附件不占 5 GB 配额、防越权下载、零流量转发 ref_count 与内网 CopyObject 一键转存云盘。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -569,7 +569,7 @@ async def test_cleanup_jobs_orphan_abort_expired_media_trash_reconcile_watermark
     initialized_db_settings: Settings,
 ) -> None:
     """验证 5 项双层定时清理任务、95% 水位保护红线与超管 /v1/admin/system/cleanup-now 二次签名闭环。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=True, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):

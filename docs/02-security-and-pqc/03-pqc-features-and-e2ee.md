@@ -1,5 +1,7 @@
 # 02-03 抗量子特色功能计划（#1/#3/#4/#6）与可选 E2EE
 
+> **实现进展（2026-12-18）**：仅 `.yusuo-proof` v1 的核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）；保险箱、安全面板、能力令牌和 E2EE 仍未实现或未验收。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+
 ## 一、定位与范围
 
 本文档定义 Yusuo 差异化的密码安全能力：

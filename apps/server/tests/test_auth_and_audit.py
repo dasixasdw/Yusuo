@@ -1,6 +1,6 @@
 """
 模块职责: 验证 Stage 2 全链路认证与高危审计契约（注册、强制改密、挑战签名、重放拦截、篡改拦截、扫码背书、设备吊销与审计落库）。
-关键依赖: cryptography (Ed25519), httpx.AsyncClient, SQLAlchemy 2.0。
+关键依赖: cryptography (Ed25519 + ML-DSA-65), httpx.AsyncClient, SQLAlchemy 2.0。
 安全不变量: 100% 覆盖 02-identity-auth-and-mldsa.md 全部 4 项验收标准。
 运维关联: 直接作为 Stage 2 Exit Gate 自动化回归测试。
 """
@@ -9,14 +9,13 @@ from __future__ import annotations
 
 import asyncio
 import base64
-import hashlib
-import hmac
 import time
 import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PrivateKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PrivateKey
 from cryptography.hazmat.primitives.serialization import Encoding, PublicFormat
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
@@ -30,53 +29,39 @@ from yusuo_server.modules.auth.verifier import (
     MLDSA65_PUB_BYTES,
     MLDSA65_SIG_BYTES,
     HybridSignatureVerifier,
+    MlDsa65Verifier,
     build_device_endorsement_message,
     build_device_login_message,
     build_high_risk_action_digest,
 )
 
 
-class DeterministicTestMlDsaVerifier:
-    """测试专用严格 ML-DSA-65 验签替身：用于验证任意 1 字节 ML-DSA 签名篡改必被拦截。"""
-
-    @staticmethod
-    def sign(public_key: bytes, message: bytes) -> bytes:
-        """构造固定 3309 字节且对 message/public_key 强绑定的确定性测试签名。"""
-        mac = hmac.new(public_key[:32], message, hashlib.sha256).digest()
-        padding = hashlib.shake_256(mac + public_key[:32]).digest(MLDSA65_SIG_BYTES - len(mac))
-        return mac + padding
-
-    def verify_sync(self, *, public_key: bytes, message: bytes, signature: bytes) -> bool:
-        """校验 1952B 公钥与 3309B 签名完全匹配（任意 1 字节翻转即失败）。"""
-        if len(public_key) != MLDSA65_PUB_BYTES or len(signature) != MLDSA65_SIG_BYTES:
-            return False
-        expected = self.sign(public_key, message)
-        return hmac.compare_digest(signature, expected)
-
-
 @dataclass
 class VirtualDevice:
-    """测试客户端虚拟设备（持有真实 Ed25519 私钥与 1952B ML-DSA-65 测试公钥）。"""
+    """测试客户端虚拟设备（同时持有真实 Ed25519 与 ML-DSA-65 私钥）。"""
 
     platform: str
     device_name: str
     ed25519_priv: Ed25519PrivateKey
     ed25519_pub: bytes
+    mldsa65_priv: MLDSA65PrivateKey
     mldsa65_pub: bytes
 
     @classmethod
     def generate(cls, *, platform: str, device_name: str, seed_byte: int) -> VirtualDevice:
-        """生成一对真实 Ed25519 密钥与合法 1952B 测试 ML-DSA-65 公钥。"""
+        """生成一对真实 Ed25519 密钥与一对真实 FIPS 204 ML-DSA-65 密钥。"""
+        # seed_byte 仅为兼容历史测试调用点保留；真实密钥必须来自操作系统 CSPRNG。
+        del seed_byte
         priv = Ed25519PrivateKey.generate()
         ed_pub = priv.public_key().public_bytes(Encoding.Raw, PublicFormat.Raw)
-        mldsa_pub = bytes([seed_byte]) * 32 + hashlib.shake_256(ed_pub).digest(
-            MLDSA65_PUB_BYTES - 32
-        )
+        mldsa_priv = MLDSA65PrivateKey.generate()
+        mldsa_pub = mldsa_priv.public_key().public_bytes_raw()
         return cls(
             platform=platform,
             device_name=device_name,
             ed25519_priv=priv,
             ed25519_pub=ed_pub,
+            mldsa65_priv=mldsa_priv,
             mldsa65_pub=mldsa_pub,
         )
 
@@ -93,7 +78,7 @@ class VirtualDevice:
     def sign_hybrid(self, message: bytes) -> tuple[str, str]:
         """返回 Base64 编码的 ``(ed25519_sig, mldsa65_sig)``。"""
         ed_sig = self.ed25519_priv.sign(message)
-        mldsa_sig = DeterministicTestMlDsaVerifier.sign(self.mldsa65_pub, message)
+        mldsa_sig = self.mldsa65_priv.sign(message)
         return (
             base64.b64encode(ed_sig).decode("ascii"),
             base64.b64encode(mldsa_sig).decode("ascii"),
@@ -107,11 +92,49 @@ def _flip_first_byte_b64(b64_str: str) -> str:
     return base64.b64encode(bytes(raw)).decode("ascii")
 
 
+def test_ml_dsa_65_verifier_requires_real_fips204_signature() -> None:
+    """回归 Stage 2 结构占位漏洞：任意非零 3309B 串不得通过，真实签名与消息须强绑定。"""
+    verifier = MlDsa65Verifier()
+    private_key = MLDSA65PrivateKey.generate()
+    public_key = private_key.public_key().public_bytes_raw()
+    message = b"YUSUO-AUTH-V1|real-fips-204-regression"
+    signature = private_key.sign(message)
+
+    assert len(public_key) == MLDSA65_PUB_BYTES
+    assert len(signature) == MLDSA65_SIG_BYTES
+    assert verifier.verify_sync(public_key=public_key, message=message, signature=signature)
+
+    # 旧实现会接受非零签名；真实 FIPS 204 必须拒绝填充字节。
+    assert not verifier.verify_sync(
+        public_key=public_key,
+        message=message,
+        signature=b"\x01" * MLDSA65_SIG_BYTES,
+    )
+    tampered_signature = bytearray(signature)
+    tampered_signature[0] ^= 0x01
+    assert not verifier.verify_sync(
+        public_key=public_key,
+        message=message,
+        signature=bytes(tampered_signature),
+    )
+    assert not verifier.verify_sync(
+        public_key=public_key,
+        message=message + b"|tampered",
+        signature=signature,
+    )
+    other_public_key = MLDSA65PrivateKey.generate().public_key().public_bytes_raw()
+    assert not verifier.verify_sync(
+        public_key=other_public_key,
+        message=message,
+        signature=signature,
+    )
+
+
 async def test_bootstrap_admin_forced_password_change_gate(
     initialized_db_settings: Settings,
 ) -> None:
     """验证默认超管首次登录未改密前访问业务接口必返 403 AUTH_PASSWORD_CHANGE_REQUIRED，改密后解锁。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=True, signature_verifier=verifier)
     device = VirtualDevice.generate(platform="windows", device_name="Admin-PC", seed_byte=11)
 
@@ -164,7 +187,7 @@ async def test_challenge_login_replay_tamper_and_logout(
     initialized_db_settings: Settings,
 ) -> None:
     """验证无密码挑战登录、重放拦截、Ed25519/ML-DSA 单字节篡改拦截与登出即时失效。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
     mobile = VirtualDevice.generate(platform="ios", device_name="Alice-iPhone", seed_byte=22)
 
@@ -326,7 +349,7 @@ async def test_qr_endorsement_and_high_risk_device_revocation_with_audit(
     initialized_db_settings: Settings,
 ) -> None:
     """验证移动端扫码跨设备背书、新桌面端无密码登录及高危二次签名吊销与审计落库。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
     mobile = VirtualDevice.generate(platform="android", device_name="Bob-Phone", seed_byte=33)
     desktop = VirtualDevice.generate(platform="windows", device_name="Bob-Desktop", seed_byte=44)

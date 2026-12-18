@@ -25,7 +25,7 @@ from sqlalchemy import select
 from starlette.testclient import TestClient
 from starlette.websockets import WebSocketDisconnect
 
-from tests.test_auth_and_audit import DeterministicTestMlDsaVerifier, VirtualDevice
+from tests.test_auth_and_audit import VirtualDevice
 from tests.test_storage_and_cleanup import build_action_proof, register_and_login_user
 from yusuo_server.core.config import Settings
 from yusuo_server.core.db import build_async_engine, build_session_factory
@@ -40,7 +40,7 @@ async def test_20_concurrent_group_messages_strict_seq_and_idempotency(
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 1: 20 并发协程同时向同群发消息，seq 严格 1..20 无重复；重复 client_msg_id 绝对幂等。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -105,7 +105,7 @@ async def test_60s_recall_boundary_cascade_unpin_attachment_block_and_61s_reject
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 2: 第 59s 撤回清空正文/附件并级联取消置顶；第 61s 返 403 CHAT_RECALL_WINDOW_EXPIRED。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -261,7 +261,7 @@ async def test_ssrf_link_preview_blocks_private_loopback_metadata_and_redirects(
             )
         return httpx.Response(404)
 
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(
         initialized_db_settings,
         run_bootstrap=False,
@@ -350,7 +350,7 @@ async def test_friends_blocks_clear_reactions_receipts_invites_favorites_and_hig
     initialized_db_settings: Settings,
 ) -> None:
     """验证好友/黑名单、单方删除/清空、表情上限、≤50人零写放大已读明细、邀请审批、禁言、收藏与群主高危二次签名。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):
@@ -598,7 +598,7 @@ async def test_sync_delta_o1_cursor_30d_full_resync_and_ws_30s_ticket(
     initialized_db_settings: Settings,
 ) -> None:
     """Exit Gate 4: 验证 O(1) sync/delta 增量拉取、超 30 天 full_resync_required 与 WS 30s 一次性票据。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=False, signature_verifier=verifier)
 
     async with app.router.lifespan_context(app):

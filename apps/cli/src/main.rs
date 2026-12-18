@@ -1,4 +1,4 @@
-//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / sandbox shell & proxy / serve / mcp stdio)。
+//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / proof verify / sandbox shell & proxy / serve / mcp stdio)。
 //! 关键依赖: clap, reqwest, tokio-tungstenite, crossterm, yusuo-core (desktop-api)。
 //! 安全不变量: 所有本地 HTTP 调用从仅当前用户可读的 server.json 读取令牌，绝不通过命令行参数明文传令牌。
 //! 运维关联: PowerShell 7 / Bash 均可通过 `--json` 与 `ConvertFrom-Json` / `jq` 管道无缝自动化。
@@ -18,6 +18,7 @@ use yusuo_core::desktop_api::discovery::{
 };
 use yusuo_core::desktop_api::mcp::{handle_mcp_request, McpJsonRpcRequest};
 use yusuo_core::desktop_api::server::start_local_api_server;
+use yusuo_core::proof::verify_proof_file;
 use yusuo_core::{CoreConfig, PlatformKind, YusuoCore};
 
 #[derive(Debug, Parser)]
@@ -61,6 +62,11 @@ enum Commands {
     },
     /// 列出云端 5 GB 个人云盘文件与配额（经本机桌面核心的私有存储代理）。
     Files,
+    /// 离线验真 `.yusuo-proof` 抗量子联署存证（不联网、不需要登录或本地守护进程）。
+    Proof {
+        #[command(subcommand)]
+        action: ProofAction,
+    },
     /// 远程办公沙箱：本地全双工 PTY 终端、tmux 结对/围观与 SSH 隧道入口。
     Sandbox {
         #[command(subcommand)]
@@ -99,6 +105,22 @@ enum ChatAction {
         conversation_id: String,
         /// 消息内容。
         content: String,
+    },
+}
+
+/// 抗量子联署存证的纯离线操作。
+#[derive(Debug, Subcommand)]
+enum ProofAction {
+    /// 重算摘要并验证 Ed25519 + ML-DSA-65 三方联署；可选复核原文和附件文件哈希。
+    Verify {
+        /// `.yusuo-proof` 文件路径。
+        proof: PathBuf,
+        /// 可选原始正文文件，必须与存证内 content_sha256 一致。
+        #[arg(long)]
+        content: Option<PathBuf>,
+        /// 可选原始附件文件，必须与存证内 attachment_sha256 一致。
+        #[arg(long)]
+        attachment: Option<PathBuf>,
     },
 }
 
@@ -421,6 +443,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .await?;
             print_output(&resp, cli.json)?;
         }
+        Commands::Proof { action } => match action {
+            ProofAction::Verify {
+                proof,
+                content,
+                attachment,
+            } => {
+                let report = verify_proof_file(&proof, content.as_deref(), attachment.as_deref())?;
+                print_output(&serde_json::to_value(report)?, cli.json)?;
+            }
+        },
         Commands::Sandbox { action } => {
             let disc = load_discovery(cli.discovery_file)?;
             let client = build_local_http_client()?;
@@ -557,7 +589,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_websocket_url, Cli, Commands, SandboxAction};
+    use super::{build_websocket_url, Cli, Commands, ProofAction, SandboxAction};
     use clap::Parser;
 
     #[test]
@@ -621,6 +653,39 @@ mod tests {
             url,
             "wss://yusuo.online/v1/groups/grp-demo/sandbox/pty?ticket=ticket%20with%20%2F%20special"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_offline_proof_verify_with_optional_originals(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let parsed = Cli::try_parse_from([
+            "yusuo",
+            "--json",
+            "proof",
+            "verify",
+            "signed.yusuo-proof",
+            "--content",
+            "contract.txt",
+            "--attachment",
+            "brief.pdf",
+        ])?;
+        assert!(parsed.json);
+        match parsed.command {
+            Commands::Proof {
+                action:
+                    ProofAction::Verify {
+                        proof,
+                        content,
+                        attachment,
+                    },
+            } => {
+                assert_eq!(proof, std::path::PathBuf::from("signed.yusuo-proof"));
+                assert_eq!(content, Some(std::path::PathBuf::from("contract.txt")));
+                assert_eq!(attachment, Some(std::path::PathBuf::from("brief.pdf")));
+            }
+            _ => return Err("expected offline proof verify".into()),
+        }
         Ok(())
     }
 }

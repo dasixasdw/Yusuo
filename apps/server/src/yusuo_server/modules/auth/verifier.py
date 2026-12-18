@@ -1,11 +1,12 @@
 """
 模块职责: 实现 Ed25519 + ML-DSA-65 混合签名规范化消息构造与可插拔验签引擎。
-关键依赖: cryptography (Ed25519), 标准库 hashlib/json/asyncio。
+关键依赖: cryptography (Ed25519 + FIPS 204 ML-DSA-65), 标准库 hashlib/json/asyncio。
 安全不变量:
   1. 严格校验 FIPS 204 字节长度（Ed25519: 32B 公钥 / 64B 签名；ML-DSA-65: 1952B 公钥 / 3309B 签名）。
   2. 所有签名明文带清晰域分离前缀（YUSUO-AUTH-V1 / YUSUO-ENDORSE-V1 / YUSUO-ACTION-V1）防跨场景签名复用。
   3. 密码学验签统一通过 asyncio.to_thread 卸载，严禁阻塞 FastAPI 事件循环。
-运维关联: Stage 2 真实校验 Ed25519 并锁定 ML-DSA-65 接口与字节格式；Stage 9 替换 MlDsaVerifier 为 openHiTLS FFI。
+运维关联: Stage 9 已用真实 FIPS 204 ML-DSA-65 验签替换 Stage 2 结构占位；当前实现由 cryptography/OpenSSL 提供，
+          不再接受任意非零 3309B 字节串作为合法签名。
 """
 
 from __future__ import annotations
@@ -18,6 +19,7 @@ from typing import Any, Protocol
 
 from cryptography.exceptions import InvalidSignature
 from cryptography.hazmat.primitives.asymmetric.ed25519 import Ed25519PublicKey
+from cryptography.hazmat.primitives.asymmetric.mldsa import MLDSA65PublicKey
 
 ED25519_PUB_BYTES = 32
 ED25519_SIG_BYTES = 64
@@ -27,28 +29,33 @@ NONCE_BYTES = 32
 
 
 class MlDsaVerifier(Protocol):
-    """ML-DSA-65 验签后端抽象协议（便于 Stage 9 无缝接入 openHiTLS C FFI）。"""
+    """ML-DSA-65 验签后端抽象协议（便于替换/测试真实 FIPS 204 实现）。"""
 
     def verify_sync(self, *, public_key: bytes, message: bytes, signature: bytes) -> bool:
         """同步校验 ML-DSA-65 签名。"""
         ...
 
 
-class StructuralMlDsaVerifier:
-    """Stage 2 结构与域绑定占位验签器。
+class MlDsa65Verifier:
+    """真实 FIPS 204 ML-DSA-65 验签器（cryptography 51+ / OpenSSL）。
 
-    WHY: 在 Stage 9 集成 openHiTLS C FFI 二进制之前，提前锁死 1952B 公钥与 3309B 签名协议格式，
-    并在开发测试期确保空字节或非合规长度会被立即拒绝。
-    # TODO(Stage 9): 接入 openHiTLS 原生 ML-DSA-65 验签 FFI 并通过 YUSUO_REQUIRE_STRICT_MLDSA 强制启用。
+    WHY: 结构占位会把任意非零的 3309B 字节串误判为有效后量子签名，不能提供任何真实性保证。
+    本实现使用 OpenSSL 的 FIPS 204 ML-DSA-65 验签；长度不合法的输入先被拒绝，其余输入必须通过真实数学验签。
+    # SECURITY: 生产路径不存在“仅检查长度”的降级开关；签名或消息任一比特被篡改都应验签失败。
     """
 
     def verify_sync(self, *, public_key: bytes, message: bytes, signature: bytes) -> bool:
-        """校验 ML-DSA-65 字节长度与非零基本有效性。"""
+        """校验 1952B 原始公钥上的 3309B FIPS 204 ML-DSA-65 签名。"""
         if len(public_key) != MLDSA65_PUB_BYTES or len(signature) != MLDSA65_SIG_BYTES:
             return False
         if not message:
             return False
-        return any(public_key) and any(signature)
+        try:
+            public_obj = MLDSA65PublicKey.from_public_bytes(public_key)
+            public_obj.verify(signature, message)
+        except (ValueError, InvalidSignature):
+            return False
+        return True
 
 
 def canonical_json_bytes(data: dict[str, Any]) -> bytes:
@@ -110,9 +117,9 @@ class HybridSignatureVerifier:
         """初始化混合验签器。
 
         Args:
-            mldsa_verifier: 可选注入的 ML-DSA-65 验签后端，默认使用 Stage 2 结构校验器。
+            mldsa_verifier: 可选注入的 ML-DSA-65 验签后端，默认使用真实 FIPS 204 验签器。
         """
-        self._mldsa_verifier: MlDsaVerifier = mldsa_verifier or StructuralMlDsaVerifier()
+        self._mldsa_verifier: MlDsaVerifier = mldsa_verifier or MlDsa65Verifier()
 
     def _verify_sync(
         self,

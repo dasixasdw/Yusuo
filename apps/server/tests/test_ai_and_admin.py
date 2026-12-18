@@ -1,6 +1,6 @@
 """
 模块职责: 验证 Stage 3 唯一云端 OpenAI 兼容网关与超级管理员后台全部 Exit Gate。
-关键依赖: httpx.MockTransport, SQLAlchemy 2.0, DeterministicTestMlDsaVerifier。
+关键依赖: httpx.MockTransport, SQLAlchemy 2.0, cryptography (真实 ML-DSA-65 测试设备)。
 安全不变量:
   1. 数据库密文列与审计表绝不出现明文 OpenAI API Key。
   2. 普通用户请求任意 /v1/admin/* 必返 403；热更新无需重启立刻切换上游提供商。
@@ -23,7 +23,7 @@ import httpx
 from httpx import ASGITransport, AsyncClient
 from sqlalchemy import select
 
-from tests.test_auth_and_audit import DeterministicTestMlDsaVerifier, VirtualDevice
+from tests.test_auth_and_audit import VirtualDevice
 from yusuo_server.core.config import Settings
 from yusuo_server.core.db import build_async_engine, build_session_factory
 from yusuo_server.main import create_app
@@ -145,7 +145,7 @@ async def test_single_openai_gateway_encryption_hot_reload_sse_and_quota(
             content=sse_payload.encode("utf-8"),
         )
 
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(
         initialized_db_settings,
         run_bootstrap=True,
@@ -338,7 +338,7 @@ async def test_super_admin_user_governance_and_last_super_admin_guard(
     initialized_db_settings: Settings,
 ) -> None:
     """验证超管创建/检索/冻结/改配额/吊销设备/重置密码及最后一个超管保护不变量。"""
-    verifier = HybridSignatureVerifier(DeterministicTestMlDsaVerifier())
+    verifier = HybridSignatureVerifier()
     app = create_app(initialized_db_settings, run_bootstrap=True, signature_verifier=verifier)
     admin_dev = VirtualDevice.generate(platform="windows", device_name="Admin-PC", seed_byte=61)
     staff_dev = VirtualDevice.generate(platform="android", device_name="Staff-Phone", seed_byte=62)

@@ -4,14 +4,20 @@
 //! 运维关联: 对应线性开发手册 Stage 6 Exit Gate（10 万条本地 FTS5 检索 < 50ms、本地 API 防 CSRF/Origin 403）。
 
 pub mod core;
+pub mod crypto;
 #[cfg(feature = "desktop-api")]
 pub mod desktop_api;
 pub mod error;
 pub mod models;
+pub mod proof;
 pub mod storage;
 pub mod sync;
 
 pub use crate::core::{CoreConfig, YusuoCore};
+pub use crate::crypto::{
+    HybridPublicKey, HybridSignature, HybridSigningKey, ED25519_PUBLIC_KEY_BYTES,
+    ED25519_SIGNATURE_BYTES, MLDSA65_PUBLIC_KEY_BYTES, MLDSA65_SIGNATURE_BYTES,
+};
 pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
