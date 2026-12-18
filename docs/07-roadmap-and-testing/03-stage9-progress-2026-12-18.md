@@ -694,9 +694,15 @@ cargo run -p yusuo-cli --example stage9_p2p_cli_smoke --offline -- target\stage9
 - Android：`cargo check/clippy -p yusuo-platform --target aarch64-linux-android`、`cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过；`pnpm tauri android build --debug --target aarch64` 本地成功产出 debug APK（universal，~200MB）并编译 androidTest Kotlin；Final APK 版本以最终 CI Mobile 运行为准。
 - Host：新增 Android 格式/魔数/平台标签测试、P2P 16 测试、CLI 解析/请求契约/口令脱敏测试、本地 API 认证路由测试；全部通过（见最终提交 CI）。
 
-#### 2.4 GitHub Actions 远端复核（提交 `<待推送>`）
+#### 2.4 GitHub Actions 远端复核（最终功能提交 `e4890f7`）
 
-待最终集成提交推送后补充 Server / Client & Rust Core / Mobile CI 链接与结果；在真实结果出来前不虚报通过。
+| 工作流 | 结果 | 运行链接 |
+| :--- | :--- | :--- |
+| Server CI (Stage 0 Quality Gate) | **success** | [50291049611](https://github.com/dasixasdw/Yusuo/actions/runs/50291049611) |
+| Client & Rust Core CI (Stage 6 Quality Gate) | **success** | [50291049606](https://github.com/dasixasdw/Yusuo/actions/runs/50291049606) |
+| Mobile CI (Stage 7 Android) | **success** | [50291049533](https://github.com/dasixasdw/Yusuo/actions/runs/50291049533) |
+
+三条 CI 覆盖：服务端 Ruff/basedpyright/pytest 51/Docker build；前端构建、Rust fmt/strict Clippy、no-default-features 检查、workspace 90 测试；Android arm64 core 检查 + debug APK 构建/工件上传（含新增 `YusuoKeystore.kt` 与通道绑定 P2P）。`e4890f7` 之前远端 `main` 自动生成了 `fc5c0eb`（仅 `latest-release.json` 的 `synced_at`），已 rebase 后推送。最终文档提交为 docs-only，不改变运行时代码；正式发布动作（tag/Release/安装包/签名）尚未执行，见发布说明。
 
 ### 3. V1.0 明确暂缓/未完成项（按用户“其他暂时放弃”）
 

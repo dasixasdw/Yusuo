@@ -2,7 +2,7 @@
 
 面向 **Windows 桌面端** 与 **Android 移动端** 的本地优先通信软件。iOS 与 macOS 支持计划已于 2026-12-18 取消，后续开发、CI 与验收仅面向 Windows 桌面端 + Android 移动端。
 
-> **V1.0.0 发布准备中**：V1.0 在 Stage 0–8 基础平台与 Stage 9 产品化量子保险箱之上，增量聚焦在线 `yusuo vault` CLI、经认证的 QUIC P2P 直传与 Android Keystore 保护（实现与验收进行中）。当前仓库尚未发布安装包；版本范围、交付状态、已知边界与发布清单以 [V1.0.0 发布说明（草稿）](./docs/07-roadmap-and-testing/04-v1.0-release-notes.md) 为准。
+> **V1.0.0 发布前冻结**：版本号已统一为 `1.0.0`，在线 `yusuo vault` CLI、经认证的 QUIC P2P 文件直传与 Android Keystore 已落地，最终功能提交 `e4890f7` 的 Server / Client & Rust Core / Mobile Android CI 全部通过。**目前尚未创建 `v1.0.0` 标签或 GitHub Release，也未构建签名安装包**；范围、实测证据、已知边界与正式上线清单以 [V1.0.0 发布说明（发布前冻结稿）](./docs/07-roadmap-and-testing/04-v1.0-release-notes.md) 为准。
 
 官网 **[yusuo.online](https://yusuo.online)** 作为官方发布页与开发日志静态站，内置离散量子粒子语梭图标，并自动同步本仓库最新 GitHub Tag 与 Release 安装包。
 
