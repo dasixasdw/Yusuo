@@ -539,6 +539,7 @@ export class YusuoAppShell {
   private quantumFpPeerUserId = "";
   private quantumFpPeerDeviceId = "";
   private quantumFpError = "";
+  private loginServerUrl = "";
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -1429,6 +1430,11 @@ export class YusuoAppShell {
     this.authBusy = true;
     this.render();
     try {
+      const editedUrl = this.loginServerUrl.trim().replace(/\/+$/, "");
+      if (editedUrl && editedUrl !== (this.status?.server_url ?? "")) {
+        this.status = await this.bridge.setServerUrl(editedUrl);
+        this.loginServerUrl = this.status.server_url;
+      }
       if (this.authMode === "register") {
         await this.bridge.registerAccount(username, password, this.authDisplayName.trim());
       }
@@ -2204,7 +2210,9 @@ export class YusuoAppShell {
   private renderLoginView(): string {
     const st = this.status;
     const currentTls = st?.tls_profile ?? "x25519mlkem768";
-    const serverUrl = st?.server_url ?? "https://yusuo.online";
+    const serverUrl = this.loginServerUrl || st?.server_url || "https://yusuo.online";
+    const activeSavedUrl = st?.server_url ?? "https://yusuo.online";
+    const isDomainUrl = serverUrl.toLowerCase().includes("yusuo.online");
     const isRegister = this.authMode === "register";
     const busy = this.authBusy;
     return `
@@ -2226,8 +2234,19 @@ export class YusuoAppShell {
           </div>
 
           <div class="field-row">
-            <label class="field-label" for="login-server">服务端入口（支持域名与 IP 双协议）</label>
-            <input id="login-server" class="field-control" type="url" value="${escapeHtml(serverUrl)}" readonly />
+            <label class="field-label" for="login-server">服务端入口（支持域名与 IP 双协议，保存后持久化到本机）</label>
+            <div style="display:flex;gap:0.45rem;align-items:center;">
+              <input id="login-server" class="field-control" type="url" value="${escapeHtml(serverUrl)}" placeholder="https://1.12.238.52 或 https://yusuo.online" ${busy ? "disabled" : ""} />
+              <button type="button" class="btn-secondary" id="btn-save-server-url" ${busy ? "disabled" : ""}>保存入口</button>
+            </div>
+            <div class="segmented-row" role="group" aria-label="快捷服务端入口切换" style="margin-top:0.4rem;">
+              <button type="button" class="seg-btn" data-server-preset="https://1.12.238.52" aria-pressed="${activeSavedUrl === "https://1.12.238.52"}" ${busy ? "disabled" : ""}>
+                IP 直连 (1.12.238.52)
+              </button>
+              <button type="button" class="seg-btn" data-server-preset="https://yusuo.online" aria-pressed="${activeSavedUrl === "https://yusuo.online"}" ${busy ? "disabled" : ""}>
+                域名入口 (yusuo.online)
+              </button>
+            </div>
           </div>
 
           <div class="field-row">
@@ -2254,6 +2273,11 @@ export class YusuoAppShell {
               ${
                 this.tlsProbeResult && !this.tlsProbeResult.ok && currentTls === "x25519-polarlac"
                   ? `<button type="button" class="btn-secondary" data-login-tls="x25519mlkem768">一键切回标准模式</button>`
+                  : ""
+              }
+              ${
+                this.tlsProbeResult && !this.tlsProbeResult.ok && isDomainUrl
+                  ? `<button type="button" class="btn-secondary" data-server-preset="https://1.12.238.52">切换到 IP 直连入口 (1.12.238.52)</button>`
                   : ""
               }
             </div>
@@ -2284,7 +2308,18 @@ export class YusuoAppShell {
                    </div>`
                 : ""
             }
-            ${this.authError ? `<p class="auth-error" role="alert">${escapeHtml(this.authError)}</p>` : ""}
+            ${
+              this.authError
+                ? `<div class="auth-error" role="alert" style="display:grid;gap:0.45rem;">
+                     <span>${escapeHtml(this.authError)}</span>
+                     ${
+                       isDomainUrl
+                         ? `<div><button type="button" class="btn-secondary" data-server-preset="https://1.12.238.52">域名握手失败？一键切换到 IP 直连 (https://1.12.238.52)</button></div>`
+                         : ""
+                     }
+                   </div>`
+                : ""
+            }
             <button type="submit" class="btn-primary auth-submit" id="btn-auth-submit" ${busy ? "disabled" : ""}>
               ${busy ? "正在连接云端…" : isRegister ? "注册并登录" : "登录并进入工作台"}
             </button>
@@ -3522,7 +3557,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.0")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.1")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3784,7 +3819,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.1")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>
@@ -4226,6 +4261,11 @@ export class YusuoAppShell {
       this.tlsProbeBusy = true;
       this.render();
       try {
+        const editedUrl = this.loginServerUrl.trim().replace(/\/+$/, "");
+        if (editedUrl && editedUrl !== (this.status?.server_url ?? "")) {
+          this.status = await this.bridge.setServerUrl(editedUrl);
+          this.loginServerUrl = this.status.server_url;
+        }
         const target = this.status?.tls_profile ?? "x25519mlkem768";
         this.tlsProbeResult = await this.bridge.probeTlsEndpoint(target);
       } catch (err) {
@@ -4243,6 +4283,32 @@ export class YusuoAppShell {
         this.tlsProbeBusy = false;
         this.render();
       }
+    });
+
+    const applyServerUrl = async (url: string): Promise<void> => {
+      try {
+        this.status = await this.bridge.setServerUrl(url);
+        this.loginServerUrl = this.status.server_url;
+        this.authError = "";
+        this.tlsProbeResult = null;
+        this.render();
+        this.showToast(`服务端入口已切换并保存：${this.status.server_url}`);
+      } catch (err) {
+        this.authError = err instanceof Error ? err.message : String(err);
+        this.render();
+      }
+    };
+
+    this.root.querySelectorAll<HTMLButtonElement>("[data-server-preset]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const preset = btn.dataset.serverPreset;
+        if (preset) void applyServerUrl(preset);
+      });
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-save-server-url")?.addEventListener("click", () => {
+      const raw = this.loginServerUrl.trim() || this.status?.server_url || "";
+      if (raw) void applyServerUrl(raw);
     });
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-auth-mode]").forEach((btn) => {
@@ -4268,6 +4334,9 @@ export class YusuoAppShell {
       const el = this.root.querySelector<HTMLInputElement>(selector);
       el?.addEventListener("input", () => apply(el.value));
     };
+    bindValue("#login-server", (value) => {
+      this.loginServerUrl = value;
+    });
     bindValue("#login-user", (value) => {
       this.authUsername = value;
     });

@@ -595,6 +595,7 @@ export interface CoreBridge {
   clearConversationMessages(conversationId: string): Promise<number>;
   deleteConversation(conversationId: string): Promise<boolean>;
   switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult>;
+  setServerUrl(url: string): Promise<SystemStatus>;
   getSecurityPanelStatus(): Promise<SecurityPanelStatus>;
   probeTlsEndpoint(target: TlsProfile, endpoint?: string): Promise<TlsProbeResult>;
   benchmarkTlsHandshakes(
@@ -937,6 +938,10 @@ class TauriCoreBridge implements CoreBridge {
 
   public switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult> {
     return invoke<TlsSwitchResult>("switch_tls_profile", { target });
+  }
+
+  public setServerUrl(url: string): Promise<SystemStatus> {
+    return invoke<SystemStatus>("set_server_url", { url });
   }
 
   public getSecurityPanelStatus(): Promise<SecurityPanelStatus> {
@@ -1421,7 +1426,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public async getSystemStatus(): Promise<SystemStatus> {
     const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
     return {
-      version: "1.1.0",
+      version: "1.1.1",
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
@@ -2001,6 +2006,15 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       relogin_required: true,
       local_data_preserved: true,
     };
+  }
+
+  public async setServerUrl(url: string): Promise<SystemStatus> {
+    const clean = url.trim().replace(/\/+$/, "");
+    if (!/^https?:\/\/\S+/.test(clean)) {
+      throw new Error("服务端入口必须以 https:// 或 http:// 开头");
+    }
+    const current = await this.getSystemStatus();
+    return { ...current, server_url: clean };
   }
 
   public async getSecurityPanelStatus(): Promise<SecurityPanelStatus> {

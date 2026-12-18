@@ -245,7 +245,19 @@ impl YusuoCore {
         let store = LocalStore::open(&db_path)?;
         let media_cache =
             MediaLruCache::new(cache_dir, config.effective_lru_cap_bytes(), store.clone())?;
-        let cloud = CloudApiClient::new(config.server_url)?;
+        let resolved_server_url = if std::env::var("YUSUO_SERVER_URL")
+            .ok()
+            .filter(|value| !value.trim().is_empty())
+            .is_some()
+        {
+            config.server_url
+        } else {
+            store
+                .get_config("server_url")?
+                .filter(|saved| !saved.trim().is_empty())
+                .unwrap_or(config.server_url)
+        };
+        let cloud = CloudApiClient::new(resolved_server_url)?;
         let (events_tx, _) = broadcast::channel(256);
 
         Ok(Self {
@@ -900,6 +912,39 @@ impl YusuoCore {
             relogin_required: was_logged_in,
             local_data_preserved: true,
         })
+    }
+
+    /// 更新并持久化云端服务端入口地址（写入本地 SQLite `app_config`），重启后自动生效。
+    pub fn set_server_url(&self, raw_url: &str) -> CoreResult<SystemStatus> {
+        let trimmed = raw_url.trim().trim_end_matches('/');
+        let after_scheme = trimmed
+            .strip_prefix("https://")
+            .or_else(|| trimmed.strip_prefix("http://"))
+            .ok_or_else(|| {
+                CoreError::Validation("服务端入口必须以 https:// 或 http:// 开头".to_string())
+            })?;
+        let host_part = after_scheme.split('/').next().unwrap_or("");
+        if host_part.is_empty()
+            || trimmed.len() > 256
+            || trimmed
+                .bytes()
+                .any(|byte| byte.is_ascii_whitespace() || byte.is_ascii_control())
+        {
+            return Err(CoreError::Validation(
+                "服务端入口格式无效，请输入合法的域名或 IP 地址（例如 https://1.12.238.52）"
+                    .to_string(),
+            ));
+        }
+        self.store.set_config("server_url", trimmed)?;
+        self.cloud.set_base_url(trimmed);
+        self.cloud.reset_negotiated_tls_group();
+        self.emit_local_event(
+            "server.url_changed",
+            json!({
+                "server_url": trimmed,
+            }),
+        );
+        self.system_status()
     }
 
     /// 探测目标 TLS 端点的连通性与协商组（3 秒超时，失败返回 `TLS_PORT_BLOCKED` 或 `TLS_GROUP_MISMATCH`）。

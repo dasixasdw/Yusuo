@@ -1043,6 +1043,18 @@ mod tests {
         assert_eq!(panel.total_peer_count, 1);
         assert_eq!(panel.verified_peer_count, 0);
         assert!(panel.vault_kem_fingerprint.is_some());
+
+        // 服务端入口持久化与格式校验
+        assert!(alice.set_server_url("ftp://1.12.238.52").is_err());
+        assert!(alice.set_server_url("https://").is_err());
+        let updated = alice.set_server_url("https://1.12.238.52/")?;
+        assert_eq!(updated.server_url, "https://1.12.238.52");
+        let reopened = YusuoCore::init(CoreConfig::new(
+            alice_dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        assert_eq!(reopened.system_status()?.server_url, "https://1.12.238.52");
         Ok(())
     }
 

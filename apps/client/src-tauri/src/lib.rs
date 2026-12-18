@@ -232,6 +232,11 @@ fn switch_tls_profile(
 }
 
 #[tauri::command]
+fn set_server_url(state: State<'_, ClientAppState>, url: String) -> Result<SystemStatus, String> {
+    state.core.set_server_url(&url).map_err(map_err)
+}
+
+#[tauri::command]
 fn get_security_panel_status(
     state: State<'_, ClientAppState>,
 ) -> Result<SecurityPanelStatus, String> {
@@ -1068,6 +1073,7 @@ pub fn run() {
             save_client_preferences,
             update_conversation_prefs,
             switch_tls_profile,
+            set_server_url,
             get_security_panel_status,
             probe_tls_endpoint,
             benchmark_tls_handshakes,
