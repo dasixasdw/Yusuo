@@ -14,9 +14,15 @@ from fastapi import APIRouter, Depends, Query, Request, Response
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.db import get_db_session
-from yusuo_server.modules.auth.dependencies import AuthContext, require_active_auth
+from yusuo_server.modules.auth.dependencies import (
+    AuthContext,
+    require_active_auth,
+    require_super_admin,
+)
 from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunner
 from yusuo_server.modules.sandbox.schemas import (
+    SandboxAdminListResponse,
+    SandboxEgressPolicyRequest,
     SandboxExecRequest,
     SandboxExecResponse,
     SandboxFileListResponse,
@@ -178,3 +184,39 @@ async def sandbox_delete_file(
     """删除工作区文件或目录（需 write/exec 权限；根目录受保护）。"""
     await service.delete_file(group_id, auth, path)
     return Response(status_code=204)
+
+
+@router.get("/v1/admin/sandboxes", response_model=SandboxAdminListResponse)
+async def admin_list_sandboxes(
+    _admin: Annotated[AuthContext, Depends(require_super_admin)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxAdminListResponse:
+    """超管：列出全部群组沙箱状态、出网策略与用量。"""
+    return await service.admin_list()
+
+
+@router.post(
+    "/v1/admin/sandboxes/{group_id}/egress-policy",
+    response_model=SandboxStatusResponse,
+)
+async def admin_set_sandbox_egress_policy(
+    group_id: uuid.UUID,
+    payload: SandboxEgressPolicyRequest,
+    _admin: Annotated[AuthContext, Depends(require_super_admin)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxStatusResponse:
+    """超管：一键切换群组出网策略（blocked 立即止损）。"""
+    return await service.admin_set_egress_policy(group_id, payload.policy, payload.reason)
+
+
+@router.post(
+    "/v1/admin/sandboxes/{group_id}/force-stop",
+    response_model=SandboxStatusResponse,
+)
+async def admin_force_stop_sandbox(
+    group_id: uuid.UUID,
+    _admin: Annotated[AuthContext, Depends(require_super_admin)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxStatusResponse:
+    """超管：立即强制停止容器并暂停该群沙箱（suspended）。"""
+    return await service.admin_force_stop(group_id)

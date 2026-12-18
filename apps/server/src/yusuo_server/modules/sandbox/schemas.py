@@ -103,3 +103,16 @@ class SandboxFileUploadResponse(BaseModel):
 
     path: str
     size_bytes: int
+
+
+class SandboxEgressPolicyRequest(BaseModel):
+    """超管一键切换群组沙箱出网策略（public 公网 / blocked 禁止出网）。"""
+
+    policy: str = Field(..., pattern="^(public|blocked)$")
+    reason: str | None = Field(default=None, max_length=200)
+
+
+class SandboxAdminListResponse(BaseModel):
+    """超管沙箱列表响应。"""
+
+    items: list[SandboxStatusResponse]

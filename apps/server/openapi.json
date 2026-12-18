@@ -3548,6 +3548,50 @@
         "title": "RevokeDeviceRequest",
         "type": "object"
       },
+      "SandboxAdminListResponse": {
+        "description": "超管沙箱列表响应。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/SandboxStatusResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "items"
+        ],
+        "title": "SandboxAdminListResponse",
+        "type": "object"
+      },
+      "SandboxEgressPolicyRequest": {
+        "description": "超管一键切换群组沙箱出网策略（public 公网 / blocked 禁止出网）。",
+        "properties": {
+          "policy": {
+            "pattern": "^(public|blocked)$",
+            "title": "Policy",
+            "type": "string"
+          },
+          "reason": {
+            "anyOf": [
+              {
+                "maxLength": 200,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Reason"
+          }
+        },
+        "required": [
+          "policy"
+        ],
+        "title": "SandboxEgressPolicyRequest",
+        "type": "object"
+      },
       "SandboxExecRequest": {
         "description": "`/terminal` 指令执行请求体。",
         "properties": {
@@ -4955,6 +4999,186 @@
         "summary": "List Audit Logs",
         "tags": [
           "admin"
+        ]
+      }
+    },
+    "/v1/admin/sandboxes": {
+      "get": {
+        "description": "超管：列出全部群组沙箱状态、出网策略与用量。",
+        "operationId": "admin_list_sandboxes_v1_admin_sandboxes_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxAdminListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Admin List Sandboxes",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/admin/sandboxes/{group_id}/egress-policy": {
+      "post": {
+        "description": "超管：一键切换群组出网策略（blocked 立即止损）。",
+        "operationId": "admin_set_sandbox_egress_policy_v1_admin_sandboxes__group_id__egress_policy_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxEgressPolicyRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Admin Set Sandbox Egress Policy",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/admin/sandboxes/{group_id}/force-stop": {
+      "post": {
+        "description": "超管：立即强制停止容器并暂停该群沙箱（suspended）。",
+        "operationId": "admin_force_stop_sandbox_v1_admin_sandboxes__group_id__force_stop_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Admin Force Stop Sandbox",
+        "tags": [
+          "sandbox"
         ]
       }
     },

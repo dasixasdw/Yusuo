@@ -17,11 +17,11 @@ import posixpath
 import shutil
 import uuid
 from contextlib import suppress
-from datetime import UTC, datetime
+from datetime import UTC, datetime, timedelta
 from typing import Any
 
 from sqlalchemy import func, select
-from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.ext.asyncio import AsyncSession, async_sessionmaker
 
 from yusuo_server.core.config import Settings
 from yusuo_server.core.errors import AppError, ErrorCode
@@ -55,6 +55,7 @@ from yusuo_server.modules.sandbox.runner import (
     sanitize_workspace_path,
 )
 from yusuo_server.modules.sandbox.schemas import (
+    SandboxAdminListResponse,
     SandboxExecResponse,
     SandboxFileEntryResponse,
     SandboxFileListResponse,
@@ -69,6 +70,8 @@ from yusuo_server.modules.storage.cos_client import StorageGateway
 DEFAULT_AVAILABLE_MEMORY_MB = 4096.0
 #: 单次通过 REST 上传的工作区文件大小上限（8 MiB，超限建议使用分片预签名直传）。
 MAX_SANDBOX_FILE_BYTES = 8 * 1024 * 1024
+#: 群组沙箱空闲自动休眠阈值（分钟）。
+SANDBOX_IDLE_TIMEOUT_MINUTES = 15
 
 
 def _utc_now() -> datetime:
@@ -184,6 +187,26 @@ class SandboxService:
                 egress_policy="public",
                 runner_available=runner_available,
             )
+        return SandboxStatusResponse(
+            group_id=record.group_id,
+            enabled=record.status != SandboxStatus.DISABLED.value,
+            status=record.status,
+            image_tag=record.image_tag,
+            quota_bytes=record.quota_bytes,
+            used_bytes=record.used_bytes,
+            reserved_bytes=record.reserved_bytes,
+            egress_policy=record.egress_policy,
+            container_id=record.container_id,
+            snapshot_key=record.snapshot_key,
+            last_active_at=record.last_active_at,
+            created_at=record.created_at,
+            updated_at=record.updated_at,
+            runner_available=runner_available,
+        )
+
+    @staticmethod
+    def _record_to_status(record: GroupSandbox, *, runner_available: bool) -> SandboxStatusResponse:
+        """纯同步映射（供批量列表避免 N 次 Runner 探测）。"""
         return SandboxStatusResponse(
             group_id=record.group_id,
             enabled=record.status != SandboxStatus.DISABLED.value,
@@ -549,3 +572,93 @@ class SandboxService:
         record.last_active_at = _utc_now()
         record.updated_at = _utc_now()
         await self._session.commit()
+
+    # -------------------- 超级管理员沙箱治理 --------------------
+
+    async def admin_list(self) -> SandboxAdminListResponse:
+        """超管列出全部群组沙箱状态。"""
+        records = (
+            await self._session.execute(
+                select(GroupSandbox).order_by(GroupSandbox.updated_at.desc())
+            )
+        ).scalars().all()
+        runner_available = await self._runner.is_available()
+        return SandboxAdminListResponse(
+            items=[
+                self._record_to_status(record, runner_available=runner_available)
+                for record in records
+            ]
+        )
+
+    async def admin_set_egress_policy(
+        self, group_id: uuid.UUID, policy: str, reason: str | None = None
+    ) -> SandboxStatusResponse:
+        """超管一键切换群组出网策略（public / blocked）用于止损。"""
+        if policy not in ("public", "blocked"):
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="出网策略只能是 public 或 blocked",
+                status_code=400,
+            )
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="目标群组尚未开启沙箱", status_code=404
+            )
+        record.egress_policy = policy
+        record.updated_at = _utc_now()
+        await self._session.commit()
+        _ = reason  # 审计原因后续写入 security_audit_logs；当前仅作为可选上下文接收
+        return self._record_to_status(record, runner_available=await self._runner.is_available())
+
+    async def admin_force_stop(self, group_id: uuid.UUID) -> SandboxStatusResponse:
+        """超管立即强制停止并暂停该群沙箱（suspended，阻止普通成员再次唤醒）。"""
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="目标群组尚未开启沙箱", status_code=404
+            )
+        if record.container_id:
+            with suppress(SandboxRunnerError):
+                await self._runner.stop(record.container_id)
+        record.container_id = None
+        record.status = SandboxStatus.SUSPENDED.value
+        record.updated_at = _utc_now()
+        await self._session.commit()
+        return self._record_to_status(record, runner_available=await self._runner.is_available())
+
+
+async def hibernate_idle_sandboxes(
+    session_factory: async_sessionmaker[AsyncSession],
+    runner: SandboxRunner,
+    *,
+    idle_minutes: int = SANDBOX_IDLE_TIMEOUT_MINUTES,
+) -> int:
+    """休眠超过 ``idle_minutes`` 无活动的 running 沙箱，返回休眠数量。
+
+    OPS: 由 APScheduler 周期任务（或 `yusuo serve` 的生命周期钩子）调用；容器停止后释放内存与
+    本地运行态，工作区数据卷/快照保留，下次 `/terminal` 或文件访问时自动冷启。
+    """
+    cutoff = _utc_now() - timedelta(minutes=idle_minutes)
+    hibernated = 0
+    async with session_factory() as session:
+        records = (
+            await session.execute(
+                select(GroupSandbox).where(GroupSandbox.status == SandboxStatus.RUNNING.value)
+            )
+        ).scalars().all()
+        for record in records:
+            last = record.last_active_at
+            if last is not None and last.tzinfo is None:
+                last = last.replace(tzinfo=UTC)
+            if last is not None and last > cutoff:
+                continue
+            if record.container_id:
+                with suppress(SandboxRunnerError):
+                    await runner.stop(record.container_id)
+            record.container_id = None
+            record.status = SandboxStatus.SLEEPING.value
+            record.updated_at = _utc_now()
+            hibernated += 1
+        await session.commit()
+    return hibernated
