@@ -354,7 +354,7 @@ async def sandbox_pty_websocket(
                 await process.stdin.drain()
     except WebSocketDisconnect:
         pass
-    except Exception:
+    except Exception:  # noqa: S110
         pass
     finally:
         pump_task.cancel()
