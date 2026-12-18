@@ -680,6 +680,7 @@ impl LocalStore {
                  ON CONFLICT(conversation_id, client_msg_id) DO UPDATE SET
                     id = excluded.id,
                     seq = COALESCE(excluded.seq, local_messages.seq),
+                    msg_type = excluded.msg_type,
                     local_status = excluded.local_status,
                     content_plain = excluded.content_plain,
                     mentions_json = COALESCE(excluded.mentions_json, local_messages.mentions_json),

@@ -60,6 +60,19 @@ impl CoreConfig {
     }
 }
 
+fn validate_sandbox_group_id(group_id: &str) -> CoreResult<()> {
+    let cleaned = group_id.trim();
+    if cleaned.is_empty()
+        || cleaned.len() > 64
+        || !cleaned
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err(CoreError::Validation("群组 ID 格式不合法".to_string()));
+    }
+    Ok(())
+}
+
 /// 按文件头魔数识别可作为表情包的图片类型，避免仅信任调用方传入的 MIME。
 fn sniff_sticker_mime(bytes: &[u8]) -> Option<&'static str> {
     if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
@@ -507,6 +520,124 @@ impl YusuoCore {
         self.cloud.list_drive_files(&token).await
     }
 
+    /// 读取指定群组沙箱状态与 5 GB 配额用量。
+    pub async fn sandbox_status(&self, group_id: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let token = self.require_active_token()?;
+        self.cloud.sandbox_status(&token, group_id).await
+    }
+
+    /// 读取指定群组沙箱三维容量预检。
+    pub async fn sandbox_preflight(&self, group_id: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let token = self.require_active_token()?;
+        self.cloud.sandbox_preflight(&token, group_id).await
+    }
+
+    /// 群主开启指定群组 5 GB 沙箱。
+    pub async fn sandbox_enable(&self, group_id: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let token = self.require_active_token()?;
+        self.cloud.sandbox_enable(&token, group_id).await
+    }
+
+    /// 群主/管理员快照并休眠指定群组沙箱。
+    pub async fn sandbox_stop(&self, group_id: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let token = self.require_active_token()?;
+        self.cloud.sandbox_stop(&token, group_id).await
+    }
+
+    /// 执行群沙箱非交互命令 `/terminal <cmd>` 并返回已完成卡片摘要。
+    pub async fn sandbox_exec(&self, group_id: &str, command: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let cleaned = command.trim();
+        if cleaned.is_empty() || cleaned.chars().count() > 4096 {
+            return Err(CoreError::Validation(
+                "沙箱命令不能为空且不超过 4096 字符".to_string(),
+            ));
+        }
+        let token = self.require_active_token()?;
+        self.cloud.sandbox_exec(&token, group_id, cleaned).await
+    }
+
+    /// 浏览群沙箱工作区指定目录。
+    pub async fn sandbox_list_files(&self, group_id: &str, path: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        if path.len() > 512 {
+            return Err(CoreError::Validation("工作区路径过长".to_string()));
+        }
+        let token = self.require_active_token()?;
+        self.cloud
+            .sandbox_list_files(&token, group_id, path.trim())
+            .await
+    }
+
+    /// 申请 30 秒一次性 PTY/tmux 终端 WebSocket 票据。
+    pub async fn sandbox_pty_ticket(
+        &self,
+        group_id: &str,
+        mode: &str,
+        session: &str,
+    ) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        if !matches!(mode, "shell" | "pair" | "watch") {
+            return Err(CoreError::Validation(
+                "PTY 模式只能是 shell / pair / watch".to_string(),
+            ));
+        }
+        let cleaned_session = session.trim();
+        if cleaned_session.is_empty()
+            || cleaned_session.len() > 32
+            || !cleaned_session
+                .chars()
+                .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+        {
+            return Err(CoreError::Validation(
+                "tmux 会话名仅允许 1–32 位字母、数字、_ 或 -".to_string(),
+            ));
+        }
+        let token = self.require_active_token()?;
+        self.cloud
+            .sandbox_pty_ticket(&token, group_id, mode, cleaned_session)
+            .await
+    }
+
+    /// 超管列出全部群组沙箱与出网策略。
+    pub async fn admin_list_sandboxes(&self) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_list_sandboxes(&token).await
+    }
+
+    /// 超管一键切换目标群组出网策略。
+    pub async fn admin_set_sandbox_egress(
+        &self,
+        group_id: &str,
+        policy: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        if !matches!(policy, "public" | "blocked") {
+            return Err(CoreError::Validation(
+                "出网策略只能是 public 或 blocked".to_string(),
+            ));
+        }
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud
+            .admin_set_sandbox_egress(&token, group_id, policy, reason)
+            .await
+    }
+
+    /// 超管立即强制停止并暂停目标群组沙箱。
+    pub async fn admin_force_stop_sandbox(&self, group_id: &str) -> CoreResult<Value> {
+        validate_sandbox_group_id(group_id)?;
+        let token = self.require_active_token()?;
+        self.require_super_admin()?;
+        self.cloud.admin_force_stop_sandbox(&token, group_id).await
+    }
+
     /// 聚合调用云端唯一 AI 网关（需要已登录，返回 `content/model/total_tokens`）。
     pub async fn ai_chat_collect(&self, messages: Value) -> CoreResult<Value> {
         let token = self.require_active_token()?;
@@ -775,6 +906,7 @@ impl YusuoCore {
         let now_ms = Utc::now().timestamp_millis();
         let client_msg_id = existing_client_msg_id.unwrap_or_else(|| Uuid::now_v7().to_string());
         let local_id = Uuid::now_v7().to_string();
+        let mut preview_text = trimmed.to_string();
 
         let (token_opt, sender_id, sender_name) = {
             let guard = self
@@ -838,6 +970,11 @@ impl YusuoCore {
                         .and_then(Value::as_str)
                         .map(ToString::to_string);
                     let auth_seq = resp.get("seq").and_then(Value::as_i64);
+                    let auth_type = resp
+                        .get("msg_type")
+                        .and_then(Value::as_str)
+                        .unwrap_or("text")
+                        .to_string();
                     self.store.transition_local_message_status(
                         conversation_id,
                         &client_msg_id,
@@ -850,6 +987,22 @@ impl YusuoCore {
                     }
                     local_msg.seq = auth_seq;
                     local_msg.local_status = LocalSendStatus::Sent.as_str().to_string();
+                    local_msg.msg_type = auth_type.clone();
+                    if auth_type == "terminal_exec" {
+                        local_msg.content_plain = resp
+                            .get("content")
+                            .and_then(Value::as_str)
+                            .map(ToString::to_string);
+                        let command_preview = trimmed
+                            .trim_start_matches("/terminal")
+                            .trim_start_matches("/term")
+                            .trim();
+                        preview_text = format!("⌨️ /terminal {command_preview}");
+                    }
+                    // WHY: 服务端可能把 /terminal 文本改写为终态 terminal_exec 卡片，
+                    // 必须用权威响应覆盖本地占位消息，UI 才会呈现输出与退出码。
+                    self.store
+                        .upsert_messages_batch(std::slice::from_ref(&local_msg))?;
                 }
                 Err(err) => {
                     self.store.transition_local_message_status(
@@ -892,9 +1045,12 @@ impl YusuoCore {
         {
             conv.last_seq = conv.last_seq.max(local_msg.seq.unwrap_or(conv.last_seq));
             conv.last_message_preview = Some(if reply_to_msg_id.is_some() {
-                format!("回复：{}", trimmed.chars().take(58).collect::<String>())
+                format!(
+                    "回复：{}",
+                    preview_text.chars().take(58).collect::<String>()
+                )
             } else {
-                trimmed.chars().take(64).collect()
+                preview_text.chars().take(64).collect()
             });
             conv.last_message_at_ms = Some(now_ms);
             self.store.upsert_conversation(&conv)?;

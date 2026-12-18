@@ -409,4 +409,183 @@ impl CloudApiClient {
         let (val, _) = self.parse_json_response(resp).await?;
         Ok(val)
     }
+
+    /// 读取群组 5 GB 沙箱状态 `GET /v1/groups/{id}/sandbox/status`。
+    pub async fn sandbox_status(&self, access_token: &str, group_id: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/groups/{}/sandbox/status", self.base_url(), group_id);
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 读取群组沙箱三维容量预检 `GET /v1/groups/{id}/sandbox/preflight`。
+    pub async fn sandbox_preflight(&self, access_token: &str, group_id: &str) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/groups/{}/sandbox/preflight",
+            self.base_url(),
+            group_id
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 群主开启群沙箱 `POST /v1/groups/{id}/sandbox/enable`。
+    pub async fn sandbox_enable(&self, access_token: &str, group_id: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/groups/{}/sandbox/enable", self.base_url(), group_id);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 群主/管理员手动快照并休眠 `POST /v1/groups/{id}/sandbox/stop`。
+    pub async fn sandbox_stop(&self, access_token: &str, group_id: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/groups/{}/sandbox/stop", self.base_url(), group_id);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 执行 `/terminal` 非交互命令并返回已完成终端卡片摘要。
+    pub async fn sandbox_exec(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        command: &str,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/groups/{}/sandbox/exec", self.base_url(), group_id);
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({ "command": command }))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 浏览群工作区目录 `GET /v1/groups/{id}/sandbox/files?path=...`。
+    pub async fn sandbox_list_files(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        path: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/groups/{}/sandbox/files?path={}",
+            self.base_url(),
+            group_id,
+            percent_encode_query(path)
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 申请 30 秒一次性 PTY/tmux 终端 WebSocket 票据。
+    pub async fn sandbox_pty_ticket(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        mode: &str,
+        session: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/groups/{}/sandbox/pty-ticket",
+            self.base_url(),
+            group_id
+        );
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({ "mode": mode, "session": session }))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 超管列出全部群组沙箱 `GET /v1/admin/sandboxes`。
+    pub async fn admin_list_sandboxes(&self, access_token: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/admin/sandboxes", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 超管一键切换出网策略 `POST /v1/admin/sandboxes/{id}/egress-policy`。
+    pub async fn admin_set_sandbox_egress(
+        &self,
+        access_token: &str,
+        group_id: &str,
+        policy: &str,
+        reason: Option<&str>,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/admin/sandboxes/{}/egress-policy",
+            self.base_url(),
+            group_id
+        );
+        let mut payload = json!({ "policy": policy });
+        if let Some(reason_value) = reason.map(str::trim).filter(|value| !value.is_empty()) {
+            payload["reason"] = json!(reason_value);
+        }
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&payload)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 超管强制停止并暂停沙箱 `POST /v1/admin/sandboxes/{id}/force-stop`。
+    pub async fn admin_force_stop_sandbox(
+        &self,
+        access_token: &str,
+        group_id: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/admin/sandboxes/{}/force-stop",
+            self.base_url(),
+            group_id
+        );
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+}
+
+fn percent_encode_query(value: &str) -> String {
+    let mut encoded = String::with_capacity(value.len());
+    for byte in value.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            encoded.push(char::from(*byte));
+        } else {
+            encoded.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    encoded
 }

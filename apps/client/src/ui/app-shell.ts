@@ -21,6 +21,8 @@ import type {
   LocalMessage,
   LocalSticker,
   MessageReaction,
+  SandboxFileEntry,
+  SandboxStatus,
   SearchHit,
   StorageQuota,
   SystemStatus,
@@ -41,6 +43,93 @@ type SettingsSection =
   | "about";
 type ConversationAction = "pin" | "mute" | "unread" | "clear" | "delete";
 type MessageActionPresentation = "popover" | "sheet";
+
+interface TerminalCardData {
+  command: string;
+  status: string;
+  stdout: string;
+  stderr: string;
+  exit_code: number | null;
+  duration_ms: number | null;
+  truncated: boolean;
+  log_id: string | null;
+  hint: string | null;
+}
+
+function parseTerminalCard(raw: string | null | undefined): TerminalCardData {
+  try {
+    const parsed = JSON.parse(raw ?? "") as Record<string, unknown>;
+    return {
+      command: typeof parsed.command === "string" ? parsed.command : "",
+      status: typeof parsed.status === "string" ? parsed.status : "completed",
+      stdout: typeof parsed.stdout === "string" ? parsed.stdout : "",
+      stderr: typeof parsed.stderr === "string" ? parsed.stderr : "",
+      exit_code: typeof parsed.exit_code === "number" ? parsed.exit_code : null,
+      duration_ms: typeof parsed.duration_ms === "number" ? parsed.duration_ms : null,
+      truncated: parsed.truncated === true,
+      log_id: typeof parsed.log_id === "string" ? parsed.log_id : null,
+      hint: typeof parsed.hint === "string" ? parsed.hint : null,
+    };
+  } catch {
+    return {
+      command: raw?.slice(0, 300) ?? "",
+      status: "failed",
+      stdout: "",
+      stderr: "终端卡片元数据无法解析",
+      exit_code: null,
+      duration_ms: null,
+      truncated: false,
+      log_id: null,
+      hint: null,
+    };
+  }
+}
+
+function sandboxStatusLabel(status: string): string {
+  switch (status) {
+    case "running":
+      return "运行中";
+    case "sleeping":
+      return "已休眠";
+    case "starting":
+      return "启动中";
+    case "suspended":
+      return "已暂停";
+    case "disabled":
+      return "未开启";
+    default:
+      return status;
+  }
+}
+
+function renderTerminalCard(raw: string | null): string {
+  const card = parseTerminalCard(raw);
+  const exitLabel = card.exit_code === null ? "—" : String(card.exit_code);
+  const durationLabel = card.duration_ms === null ? "—" : `${card.duration_ms} ms`;
+  const running = card.status === "running";
+  return `
+    <div class="terminal-card" data-terminal-status="${escapeHtml(card.status)}">
+      <div class="terminal-card-head">
+        <span class="terminal-card-title">⌨️ 远程终端</span>
+        <span class="terminal-badge terminal-badge-${escapeHtml(card.status)}">${running ? "执行中…" : escapeHtml(card.status)}</span>
+        <span class="terminal-card-meta">退出码 ${escapeHtml(exitLabel)} · 耗时 ${escapeHtml(durationLabel)}${card.truncated ? " · 输出已截断" : ""}</span>
+      </div>
+      <div class="terminal-card-command">$ ${escapeHtml(card.command || "（空命令）")}</div>
+      <pre class="terminal-card-output">${escapeHtml(card.stdout || (running ? "正在等待输出…" : "（无标准输出）"))}</pre>
+      ${
+        card.stderr
+          ? `<pre class="terminal-card-error">${escapeHtml(card.stderr)}</pre>`
+          : ""
+      }
+      ${
+        card.hint
+          ? `<div class="terminal-card-hint">${escapeHtml(card.hint)}</div>`
+          : ""
+      }
+      <div class="terminal-card-foot">交互式全屏程序请使用群工具栏「本地终端」或 <code>yusuo sandbox shell</code>。</div>
+    </div>
+  `;
+}
 
 const DEFAULT_PROFILE: UserProfile = {
   display_name: "语梭用户",
@@ -386,6 +475,16 @@ export class YusuoAppShell {
   private adminLoading = false;
   private adminError = "";
   private adminLoaded = false;
+  private adminSandboxes: SandboxStatus[] = [];
+  private adminSandboxBusyId: string | null = null;
+  private sandboxOpen = false;
+  private sandboxStatus: SandboxStatus | null = null;
+  private sandboxFiles: SandboxFileEntry[] = [];
+  private sandboxFilesPath = "/workspace";
+  private sandboxLoading = false;
+  private sandboxFilesLoading = false;
+  private sandboxBusy = false;
+  private sandboxError = "";
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -615,6 +714,7 @@ export class YusuoAppShell {
     this.forwardTargetIds.clear();
     this.pendingDeleteIds = null;
     this.openBundle = null;
+    this.resetSandboxPanel();
     // 已读即立刻消除未读气泡与 @我 提醒
     if (this.preferences.auto_mark_read_on_open) {
       await this.bridge.markConversationRead(convId);
@@ -1389,16 +1489,18 @@ export class YusuoAppShell {
     this.adminError = "";
     this.render();
     try {
-      const [health, config, users, audit] = await Promise.all([
+      const [health, config, users, audit, sandboxes] = await Promise.all([
         this.bridge.adminSystemHealth(),
         this.bridge.adminAiConfig(),
         this.bridge.adminListUsers(50),
         this.bridge.adminAuditLogs(30),
+        this.bridge.adminListSandboxes(),
       ]);
       this.adminHealth = health;
       this.adminConfig = config;
       this.adminUsers = Array.isArray(users?.items) ? users.items : [];
       this.adminAudit = Array.isArray(audit?.items) ? audit.items : [];
+      this.adminSandboxes = Array.isArray(sandboxes?.items) ? sandboxes.items : [];
       this.adminLoaded = true;
     } catch (err) {
       this.adminError = this.formatAuthError(err);
@@ -1406,6 +1508,162 @@ export class YusuoAppShell {
       this.adminLoading = false;
       this.render();
     }
+  }
+
+  private resetSandboxPanel(): void {
+    this.sandboxOpen = false;
+    this.sandboxStatus = null;
+    this.sandboxFiles = [];
+    this.sandboxFilesPath = "/workspace";
+    this.sandboxError = "";
+    this.sandboxLoading = false;
+    this.sandboxFilesLoading = false;
+    this.sandboxBusy = false;
+  }
+
+  private async loadSandboxStatus(): Promise<void> {
+    if (!this.activeConvId) return;
+    this.sandboxLoading = true;
+    this.sandboxError = "";
+    this.render();
+    try {
+      const status = await this.bridge.sandboxStatus(this.activeConvId);
+      this.sandboxStatus = status;
+      if (status.enabled) {
+        await this.loadSandboxFiles(this.sandboxFilesPath);
+      } else {
+        this.sandboxFiles = [];
+      }
+    } catch (err) {
+      this.sandboxError = this.formatAuthError(err);
+    } finally {
+      this.sandboxLoading = false;
+      this.render();
+    }
+  }
+
+  private async loadSandboxFiles(path = this.sandboxFilesPath): Promise<void> {
+    if (!this.activeConvId) return;
+    this.sandboxFilesLoading = true;
+    this.sandboxError = "";
+    this.render();
+    try {
+      const listing = await this.bridge.sandboxListFiles(this.activeConvId, path);
+      this.sandboxFilesPath = listing.path;
+      this.sandboxFiles = Array.isArray(listing.items) ? listing.items : [];
+    } catch (err) {
+      this.sandboxError = this.formatAuthError(err);
+    } finally {
+      this.sandboxFilesLoading = false;
+      this.render();
+    }
+  }
+
+  private async enableSandboxForActiveGroup(): Promise<void> {
+    if (!this.activeConvId || this.sandboxBusy) return;
+    this.sandboxBusy = true;
+    this.sandboxError = "";
+    this.render();
+    try {
+      await this.bridge.sandboxEnable(this.activeConvId);
+      this.showToast("已开启 5 GB 群组远程办公沙箱");
+      await this.loadSandboxStatus();
+    } catch (err) {
+      this.sandboxError = this.formatAuthError(err);
+    } finally {
+      this.sandboxBusy = false;
+      this.render();
+    }
+  }
+
+  private async stopSandboxForActiveGroup(): Promise<void> {
+    if (!this.activeConvId || this.sandboxBusy) return;
+    this.sandboxBusy = true;
+    this.sandboxError = "";
+    this.render();
+    try {
+      const status = await this.bridge.sandboxStop(this.activeConvId);
+      this.sandboxStatus = status;
+      this.showToast("沙箱已保存 COS 快照并休眠");
+    } catch (err) {
+      this.sandboxError = this.formatAuthError(err);
+    } finally {
+      this.sandboxBusy = false;
+      this.render();
+    }
+  }
+
+  private async openLocalSandboxTerminal(mode = "shell", session = "main"): Promise<void> {
+    if (!this.activeConvId) return;
+    try {
+      await this.bridge.openSandboxTerminal(this.activeConvId, mode, session);
+    } catch (err) {
+      this.showToast(this.formatAuthError(err));
+    }
+  }
+
+  private async submitSandboxQuickCommand(): Promise<void> {
+    if (!this.activeConvId) return;
+    const input = this.root.querySelector<HTMLInputElement>("#sandbox-command-input");
+    const command = input?.value.trim() ?? "";
+    if (!command) return;
+    try {
+      const content = command.startsWith("/terminal") || command.startsWith("/term ")
+        ? command
+        : `/terminal ${command}`;
+      await this.bridge.sendMessage(this.activeConvId, content, {});
+      input!.value = "";
+      await this.refreshAll();
+      if (this.sandboxOpen) await this.loadSandboxStatus();
+      this.scrollLatestIntoViewFallback();
+    } catch (err) {
+      this.sandboxError = this.formatAuthError(err);
+      this.render();
+    }
+  }
+
+  private async adminToggleSandboxEgress(
+    groupId: string,
+    policy: "public" | "blocked",
+  ): Promise<void> {
+    if (this.adminSandboxBusyId) return;
+    this.adminSandboxBusyId = groupId;
+    this.adminError = "";
+    this.render();
+    try {
+      await this.bridge.adminSetSandboxEgress(
+        groupId,
+        policy,
+        policy === "blocked" ? "super_admin_console_blocked" : "super_admin_console_restore",
+      );
+      await this.refreshAdminSandboxes();
+    } catch (err) {
+      this.adminError = this.formatAuthError(err);
+    } finally {
+      this.adminSandboxBusyId = null;
+      this.render();
+    }
+  }
+
+  private async adminForceStopSandbox(groupId: string): Promise<void> {
+    if (this.adminSandboxBusyId) return;
+    this.adminSandboxBusyId = groupId;
+    this.adminError = "";
+    this.render();
+    try {
+      await this.bridge.adminForceStopSandbox(groupId);
+      await this.refreshAdminSandboxes();
+    } catch (err) {
+      this.adminError = this.formatAuthError(err);
+    } finally {
+      this.adminSandboxBusyId = null;
+      this.render();
+    }
+  }
+
+  private async refreshAdminSandboxes(): Promise<void> {
+    const payload = await this.bridge.adminListSandboxes();
+    this.adminSandboxes = Array.isArray(payload?.items) ? payload.items : [];
   }
 
   private buildMentionsJson(text: string, conversationType: string): string | null {
@@ -1694,6 +1952,81 @@ export class YusuoAppShell {
     `;
   }
 
+  private renderSandboxPanel(): string {
+    const conv = this.conversations.find((c) => c.id === this.activeConvId);
+    if (!conv || conv.type !== "group") return "";
+    const status = this.sandboxStatus;
+    const quota = status?.quota_bytes ?? 5 * 1024 ** 3;
+    const used = status?.used_bytes ?? 0;
+    const reserved = status?.reserved_bytes ?? 0;
+    const usedPct = quota > 0 ? Math.min(100, (used / quota) * 100) : 0;
+    const busy = this.sandboxLoading || this.sandboxBusy;
+    const canManage =
+      conv.type === "group" &&
+      Boolean(this.status?.logged_in || !this.status);
+    const filesHtml = this.sandboxFilesLoading
+      ? `<p class="settings-hint">正在读取工作区目录…</p>`
+      : this.sandboxFiles.length === 0
+        ? `<p class="settings-hint">工作区当前为空，发送 <code>/terminal ls -la</code> 或上传文件开始协作。</p>`
+        : `<div class="sandbox-file-list">${this.sandboxFiles
+            .map((entry) => {
+              const icon = entry.is_dir ? "📁" : "📄";
+              const label = entry.is_dir
+                ? `<button type="button" class="sandbox-file-name sandbox-file-link" data-sandbox-dir="${escapeHtml(entry.path)}">${icon} ${escapeHtml(entry.name)}/</button>`
+                : `<span class="sandbox-file-name">${icon} ${escapeHtml(entry.name)}</span>`;
+              return `<div class="sandbox-file-row">${label}<span class="settings-hint">${entry.is_dir ? "目录" : formatBytes(entry.size_bytes)}</span></div>`;
+            })
+            .join("")}</div>`;
+    const body = !status && this.sandboxLoading
+      ? `<p class="settings-hint">正在读取群组沙箱状态与容量预检…</p>`
+      : !status || !status.enabled
+        ? `<div class="sandbox-intro">
+             <div>
+               <strong>5 GB 隔离远程办公沙箱</strong>
+               <p class="settings-hint">群主自助开启后，成员可发送 <code>/terminal &lt;命令&gt;</code> 生成实时流式终端卡片；工作区文件共享、15 分钟空闲自动快照休眠，公网可出网但严格隔离宿主与内网。</p>
+             </div>
+             <button type="button" class="btn-primary" id="btn-sandbox-enable" ${busy ? "disabled" : ""}>${this.sandboxBusy ? "正在开启…" : "启用 5 GB 沙箱"}</button>
+           </div>`
+        : `<div class="sandbox-meter-row">
+             <span class="sandbox-state-chip sandbox-state-${escapeHtml(status.status)}">${escapeHtml(sandboxStatusLabel(status.status))}</span>
+             <span class="settings-hint">工作区 ${formatBytes(used)} / ${formatBytes(quota)}${reserved > 0 ? ` · 上传预占 ${formatBytes(reserved)}` : ""}</span>
+             <span class="settings-hint">出网：${status.egress_policy === "blocked" ? "⛔ 已阻断" : "🌐 公网"}</span>
+             <span class="settings-hint">${status.runner_available ? "Runner 就绪" : "Runner 不可用"}</span>
+           </div>
+           <div class="meter-track"><div class="meter-fill" style="inline-size:${usedPct.toFixed(1)}%;"></div></div>
+           <div class="sandbox-panel-actions">
+             <button type="button" class="btn-secondary" id="btn-sandbox-refresh" ${busy ? "disabled" : ""}>刷新状态</button>
+             <button type="button" class="btn-secondary" id="btn-sandbox-stop" ${busy || status.status !== "running" ? "disabled" : ""}>快照并休眠</button>
+             <button type="button" class="btn-secondary" id="btn-sandbox-local-terminal">🖥️ 本地终端</button>
+             <button type="button" class="btn-secondary" id="btn-sandbox-pair-terminal">👥 tmux 结对</button>
+             <button type="button" class="btn-secondary" id="btn-sandbox-watch-terminal">👀 只读围观</button>
+           </div>
+           <div class="sandbox-files-head">
+             <strong>工作区 <code>${escapeHtml(this.sandboxFilesPath)}</code></strong>
+             <button type="button" class="link-btn" id="btn-sandbox-files-root">返回根目录</button>
+           </div>
+           ${filesHtml}
+           <form class="sandbox-quick-form" id="sandbox-command-form">
+             <input id="sandbox-command-input" type="text" maxlength="4096" placeholder="快速执行 /terminal 命令，例如 echo hello 或 python3 app.py" aria-label="快速执行沙箱命令" />
+             <button type="submit" class="btn-primary">执行并生成终端卡片</button>
+           </form>
+           <p class="settings-hint">vim / htop / tmux 等交互式程序请使用本地终端或 tmux 结对入口；所有命令写入 <code>sandbox_exec_logs</code> 审计。</p>`;
+    return `
+      <section class="sandbox-panel" aria-label="群组远程沙箱面板">
+        <div class="sandbox-panel-title-row">
+          <div>
+            <strong class="sandbox-panel-title">🖥️ 群组 5 GB 远程办公沙箱</strong>
+            <span class="settings-hint"> ${this.status?.logged_in ? "云端实时状态" : "本地离线模式不访问云端沙箱"}</span>
+          </div>
+          <button type="button" class="btn-secondary" id="btn-sandbox-close" aria-label="收起沙箱面板">收起</button>
+        </div>
+        ${this.sandboxError ? `<div class="cloud-error-banner" role="alert"><strong>沙箱操作失败：</strong>${escapeHtml(this.sandboxError)}</div>` : ""}
+        ${body}
+        ${canManage ? "" : `<p class="settings-hint">登录云端账号后可使用群组沙箱。</p>`}
+      </section>
+    `;
+  }
+
   private renderChatMain(): string {
     const conv = this.conversations.find((c) => c.id === this.activeConvId);
     if (!conv) {
@@ -1825,6 +2158,8 @@ export class YusuoAppShell {
               </div>
             `;
           }
+        } else if (m.msg_type === "terminal_exec") {
+          bubbleInnerHtml = renderTerminalCard(m.content_plain);
         } else if (m.msg_type === "forward_bundle") {
           const bundle = parseForwardBundle(m.content_plain);
           bubbleInnerHtml = bundle
@@ -1942,6 +2277,11 @@ export class YusuoAppShell {
             </div>
           </div>
           <div class="pane-actions">
+            ${
+              conv.type === "group"
+                ? `<button type="button" class="btn-secondary" id="btn-toggle-sandbox" aria-expanded="${this.sandboxOpen}" title="打开 5 GB 群组远程沙箱与工作区">🖥️ 沙箱</button>`
+                : ""
+            }
             <button type="button" class="btn-secondary" id="btn-toggle-pin">
               ${conv.is_pinned ? "取消置顶" : "置顶会话"}
             </button>
@@ -1951,6 +2291,7 @@ export class YusuoAppShell {
           </div>
         </header>
 
+        ${conv.type === "group" && this.sandboxOpen ? this.renderSandboxPanel() : ""}
         ${selectionToolbarHtml}
 
         <div class="message-stream" id="message-stream" role="log" aria-live="polite">
@@ -2157,6 +2498,24 @@ export class YusuoAppShell {
         `,
       )
       .join("");
+    const sandboxRows = this.adminSandboxes
+      .map((sandbox) => {
+        const busy = this.adminSandboxBusyId === sandbox.group_id;
+        const blocked = sandbox.egress_policy === "blocked";
+        return `
+          <div class="manage-conv-row sandbox-admin-row">
+            <div class="manage-conv-info">
+              <div class="manage-conv-title">${escapeHtml(sandbox.group_id)} <span class="sandbox-state-chip sandbox-state-${escapeHtml(sandbox.status)}">${escapeHtml(sandboxStatusLabel(sandbox.status))}</span></div>
+              <div class="manage-conv-sub">工作区 ${formatBytes(sandbox.used_bytes)} / ${formatBytes(sandbox.quota_bytes)} · 预占 ${formatBytes(sandbox.reserved_bytes)} · 出网 ${blocked ? "⛔ 已禁止" : "🌐 公网"} · ${sandbox.runner_available ? "Runner 就绪" : "Runner 不可用"}</div>
+            </div>
+            <div class="sandbox-admin-actions">
+              <button type="button" class="btn-secondary" data-admin-sandbox-egress="${escapeHtml(sandbox.group_id)}" data-admin-sandbox-policy="${blocked ? "public" : "blocked"}" ${busy ? "disabled" : ""}>${blocked ? "恢复公网出网" : "⛔ 一键禁止出网"}</button>
+              <button type="button" class="btn-danger" data-admin-sandbox-force-stop="${escapeHtml(sandbox.group_id)}" ${busy || sandbox.status === "suspended" ? "disabled" : ""}>${busy ? "处理中…" : "强制停止并暂停"}</button>
+            </div>
+          </div>
+        `;
+      })
+      .join("");
     return `
       <section class="main-pane" aria-label="超级管理员控制台">
         ${header}
@@ -2190,6 +2549,11 @@ export class YusuoAppShell {
           <div class="panel-section">
             <h2 class="panel-heading">全站用户（${this.adminUsers.length}）</h2>
             <div class="manage-conv-list">${userRows || `<p class="settings-empty">暂无用户</p>`}</div>
+          </div>
+          <div class="panel-section">
+            <h2 class="panel-heading">群组沙箱治理（${this.adminSandboxes.length}）</h2>
+            <p class="settings-hint">超管可逐群止损：一键切换出网策略立即生效；强制停止会终止容器并进入 suspended，阻止普通成员再次唤醒。</p>
+            <div class="manage-conv-list">${sandboxRows || `<p class="settings-empty">暂无已开启的群组沙箱</p>`}</div>
           </div>
           <div class="panel-section">
             <h2 class="panel-heading">安全审计日志（最近 ${this.adminAudit.length} 条）</h2>
@@ -3337,6 +3701,7 @@ export class YusuoAppShell {
           this.forwardTargetIds.clear();
           this.pendingDeleteIds = null;
           this.openBundle = null;
+          this.resetSandboxPanel();
         }
         if (this.activeTab === "chat") {
           this.mobileInThread = false;
@@ -3370,6 +3735,65 @@ export class YusuoAppShell {
     });
     this.root.querySelector<HTMLButtonElement>("#btn-admin-retry")?.addEventListener("click", () => {
       void this.loadAdmin();
+    });
+
+    // 群聊沙箱面板：状态/工作区缓存/休眠与本地终端入口
+    this.root.querySelector<HTMLButtonElement>("#btn-toggle-sandbox")?.addEventListener("click", () => {
+      this.sandboxOpen = !this.sandboxOpen;
+      if (this.sandboxOpen) {
+        this.sandboxError = "";
+        void this.loadSandboxStatus();
+      } else {
+        this.render();
+      }
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-close")?.addEventListener("click", () => {
+      this.sandboxOpen = false;
+      this.render();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-enable")?.addEventListener("click", () => {
+      void this.enableSandboxForActiveGroup();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-refresh")?.addEventListener("click", () => {
+      void this.loadSandboxStatus();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-stop")?.addEventListener("click", () => {
+      void this.stopSandboxForActiveGroup();
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-local-terminal")?.addEventListener("click", () => {
+      void this.openLocalSandboxTerminal("shell", "main");
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-pair-terminal")?.addEventListener("click", () => {
+      void this.openLocalSandboxTerminal("pair", "main");
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-watch-terminal")?.addEventListener("click", () => {
+      void this.openLocalSandboxTerminal("watch", "main");
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-sandbox-files-root")?.addEventListener("click", () => {
+      void this.loadSandboxFiles("/workspace");
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-sandbox-dir]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const dir = btn.dataset.sandboxDir;
+        if (dir) void this.loadSandboxFiles(dir);
+      });
+    });
+    this.root.querySelector<HTMLFormElement>("#sandbox-command-form")?.addEventListener("submit", (event) => {
+      event.preventDefault();
+      void this.submitSandboxQuickCommand();
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-admin-sandbox-egress]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const groupId = btn.dataset.adminSandboxEgress;
+        const policy = btn.dataset.adminSandboxPolicy === "blocked" ? "blocked" : "public";
+        if (groupId) void this.adminToggleSandboxEgress(groupId, policy);
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-admin-sandbox-force-stop]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const groupId = btn.dataset.adminSandboxForceStop;
+        if (groupId) void this.adminForceStopSandbox(groupId);
+      });
     });
 
     this.root.querySelector<HTMLButtonElement>("#btn-rail-tls")?.addEventListener("click", () => {

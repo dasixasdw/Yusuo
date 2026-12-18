@@ -530,6 +530,186 @@ async fn admin_audit_logs(
         .map_err(map_err)
 }
 
+/// 读取指定群组 5 GB 沙箱状态与配额消耗。
+#[tauri::command]
+async fn sandbox_status(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+) -> Result<serde_json::Value, String> {
+    state.core.sandbox_status(&group_id).await.map_err(map_err)
+}
+
+/// 读取指定群组沙箱三维容量预检。
+#[tauri::command]
+async fn sandbox_preflight(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .sandbox_preflight(&group_id)
+        .await
+        .map_err(map_err)
+}
+
+/// 群主自助开启指定群组 5 GB 沙箱。
+#[tauri::command]
+async fn sandbox_enable(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+) -> Result<serde_json::Value, String> {
+    state.core.sandbox_enable(&group_id).await.map_err(map_err)
+}
+
+/// 群主/管理员立即快照并休眠群沙箱。
+#[tauri::command]
+async fn sandbox_stop(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+) -> Result<serde_json::Value, String> {
+    state.core.sandbox_stop(&group_id).await.map_err(map_err)
+}
+
+/// 执行群沙箱 `/terminal` 命令并返回最终卡片结果。
+#[tauri::command]
+async fn sandbox_exec(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+    command: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .sandbox_exec(&group_id, &command)
+        .await
+        .map_err(map_err)
+}
+
+/// 浏览群沙箱工作区目录。
+#[tauri::command]
+async fn sandbox_list_files(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+    path: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .sandbox_list_files(&group_id, path.as_deref().unwrap_or("/"))
+        .await
+        .map_err(map_err)
+}
+
+/// 超管列出全部群组沙箱与出网策略。
+#[tauri::command]
+async fn admin_list_sandboxes(
+    state: State<'_, ClientAppState>,
+) -> Result<serde_json::Value, String> {
+    state.core.admin_list_sandboxes().await.map_err(map_err)
+}
+
+/// 超管一键切换群组沙箱出网策略。
+#[tauri::command]
+async fn admin_set_sandbox_egress(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+    policy: String,
+    reason: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .admin_set_sandbox_egress(&group_id, &policy, reason.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+/// 超管立即强制停止并暂停目标群组沙箱。
+#[tauri::command]
+async fn admin_force_stop_sandbox(
+    state: State<'_, ClientAppState>,
+    group_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .admin_force_stop_sandbox(&group_id)
+        .await
+        .map_err(map_err)
+}
+
+/// 在系统终端中一键启动 `yusuo sandbox shell`（Windows Terminal / Terminal.app / Linux 终端）。
+#[tauri::command]
+fn open_sandbox_terminal(
+    group_id: String,
+    mode: Option<String>,
+    session: Option<String>,
+) -> Result<(), String> {
+    let gid = group_id.trim();
+    if gid.is_empty()
+        || gid.len() > 64
+        || !gid
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_')
+    {
+        return Err("群组 ID 格式不合法".to_string());
+    }
+    let normalized_mode = mode.unwrap_or_else(|| "shell".to_string());
+    if !matches!(normalized_mode.as_str(), "shell" | "pair" | "watch") {
+        return Err("终端模式只能是 shell / pair / watch".to_string());
+    }
+    let normalized_session = session.unwrap_or_else(|| "main".to_string());
+    if normalized_session.is_empty()
+        || normalized_session.len() > 32
+        || !normalized_session
+            .chars()
+            .all(|ch| ch.is_ascii_alphanumeric() || ch == '_' || ch == '-')
+    {
+        return Err("tmux 会话名格式不合法".to_string());
+    }
+    // SECURITY: 所有参数都经过白名单校验后才拼入终端启动命令，杜绝 shell 元字符注入。
+    let mut shell_command = format!("yusuo sandbox shell {gid}");
+    match normalized_mode.as_str() {
+        "pair" => shell_command.push_str(&format!(" --pair {normalized_session}")),
+        "watch" => shell_command.push_str(&format!(" --watch {normalized_session}")),
+        _ => {}
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let launched = std::process::Command::new("wt.exe")
+            .args(["pwsh", "-NoExit", "-Command", &shell_command])
+            .spawn();
+        if launched.is_err() {
+            std::process::Command::new("pwsh.exe")
+                .args(["-NoExit", "-Command", &shell_command])
+                .spawn()
+                .map_err(|err| format!("无法启动本地终端：{err}"))?;
+        }
+        return Ok(());
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let script = format!("tell application \"Terminal\" to do script \"{shell_command}\"");
+        std::process::Command::new("osascript")
+            .args(["-e", &script])
+            .spawn()
+            .map_err(|err| format!("无法启动 Terminal.app：{err}"))?;
+        return Ok(());
+    }
+    #[cfg(all(unix, not(target_os = "macos")))]
+    {
+        std::process::Command::new("x-terminal-emulator")
+            .args(["-e", "sh", "-lc", &shell_command])
+            .spawn()
+            .map_err(|err| format!("无法启动本地终端：{err}"))?;
+        return Ok(());
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = shell_command;
+        return Err("移动端不支持唤起本机 PTY 终端，请使用桌面端".to_string());
+    }
+    #[allow(unreachable_code)]
+    Err("当前平台不支持唤起本地终端".to_string())
+}
+
 /// 当本地 SQLite 尚为空库时注入个人备忘（文件传输助手）与演示研发群，方便首开体验 FTS5 检索与 Markdown。
 fn seed_initial_local_workspace(core: &YusuoCore) {
     let existing = core.list_conversations().unwrap_or_default();
@@ -715,6 +895,16 @@ pub fn run() {
             admin_ai_config,
             admin_list_users,
             admin_audit_logs,
+            sandbox_status,
+            sandbox_preflight,
+            sandbox_enable,
+            sandbox_stop,
+            sandbox_exec,
+            sandbox_list_files,
+            admin_list_sandboxes,
+            admin_set_sandbox_egress,
+            admin_force_stop_sandbox,
+            open_sandbox_terminal,
             parse_deep_link,
             receive_deep_link,
             take_pending_deep_link,

@@ -57,6 +57,22 @@ struct MessagesQuery {
     limit: Option<usize>,
 }
 
+#[derive(Debug, Deserialize)]
+struct SandboxFilesQuery {
+    path: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+struct SandboxExecBody {
+    command: String,
+}
+
+#[derive(Debug, Deserialize, Default)]
+struct SandboxPtyTicketBody {
+    mode: Option<String>,
+    session: Option<String>,
+}
+
 /// 生成 256-bit URL 安全本地 API 令牌。
 pub fn generate_local_token() -> String {
     let mut raw = [0u8; 32];
@@ -93,6 +109,22 @@ pub fn build_local_api_router(core: Arc<YusuoCore>, raw_token: &str, bound_port:
         .route("/v1/messages/:id/recall", post(handle_recall_message))
         .route("/v1/search", get(handle_search))
         .route("/v1/files", get(handle_list_drive_files))
+        .route(
+            "/v1/groups/:group_id/sandbox/status",
+            get(handle_sandbox_status),
+        )
+        .route(
+            "/v1/groups/:group_id/sandbox/files",
+            get(handle_sandbox_files),
+        )
+        .route(
+            "/v1/groups/:group_id/sandbox/exec",
+            post(handle_sandbox_exec),
+        )
+        .route(
+            "/v1/groups/:group_id/sandbox/pty-ticket",
+            post(handle_sandbox_pty_ticket),
+        )
         .route("/v1/audit-logs", get(handle_audit_logs))
         .route("/v1/events", get(handle_sse_events))
         .route("/mcp", post(handle_mcp_http))
@@ -196,6 +228,74 @@ async fn handle_list_drive_files(State(core): State<Arc<YusuoCore>>) -> Response
     match core.list_drive_files().await {
         Ok(payload) => Json(payload).into_response(),
         Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_sandbox_status(
+    State(core): State<Arc<YusuoCore>>,
+    Path(group_id): Path<String>,
+) -> Response {
+    match core.sandbox_status(&group_id).await {
+        Ok(status) => Json(status).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_sandbox_files(
+    State(core): State<Arc<YusuoCore>>,
+    Path(group_id): Path<String>,
+    Query(params): Query<SandboxFilesQuery>,
+) -> Response {
+    match core
+        .sandbox_list_files(&group_id, params.path.as_deref().unwrap_or("/"))
+        .await
+    {
+        Ok(files) => Json(files).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_sandbox_exec(
+    State(core): State<Arc<YusuoCore>>,
+    Path(group_id): Path<String>,
+    Json(body): Json<SandboxExecBody>,
+) -> Response {
+    match core.sandbox_exec(&group_id, &body.command).await {
+        Ok(result) => {
+            let _ = core
+                .store()
+                .append_audit_log("local_api", "sandbox.exec", &group_id, true);
+            Json(result).into_response()
+        }
+        Err(err) => {
+            let _ = core
+                .store()
+                .append_audit_log("local_api", "sandbox.exec", &group_id, false);
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_sandbox_pty_ticket(
+    State(core): State<Arc<YusuoCore>>,
+    Path(group_id): Path<String>,
+    Json(body): Json<SandboxPtyTicketBody>,
+) -> Response {
+    let mode = body.mode.unwrap_or_else(|| "shell".to_string());
+    let session = body.session.unwrap_or_else(|| "main".to_string());
+    match core.sandbox_pty_ticket(&group_id, &mode, &session).await {
+        Ok(ticket) => {
+            let _ =
+                core.store()
+                    .append_audit_log("local_api", "sandbox.pty_ticket", &group_id, true);
+            Json(ticket).into_response()
+        }
+        Err(err) => {
+            let _ =
+                core.store()
+                    .append_audit_log("local_api", "sandbox.pty_ticket", &group_id, false);
+            core_err_to_response(err)
+        }
     }
 }
 

@@ -1103,6 +1103,228 @@ dialog::backdrop {
   }
 }
 
+/* Stage 8 群组远程沙箱面板与 /terminal 流式终端卡片 */
+.sandbox-panel {
+  margin: 0.65rem 0.9rem 0.25rem;
+  padding: 0.8rem 0.9rem;
+  border: 1px solid var(--border-hairline);
+  border-radius: var(--radius-lg);
+  background: var(--bg-surface);
+  display: grid;
+  gap: 0.65rem;
+  box-shadow: 0 8px 24px color-mix(in srgb, var(--bg-canvas) 55%, transparent);
+}
+
+.sandbox-panel-title-row,
+.sandbox-panel-actions,
+.sandbox-files-head,
+.sandbox-intro,
+.sandbox-meter-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 0.55rem;
+}
+
+.sandbox-panel-title-row,
+.sandbox-files-head,
+.sandbox-intro {
+  justify-content: space-between;
+}
+
+.sandbox-panel-title {
+  font-size: 0.9rem;
+  letter-spacing: 0.01em;
+}
+
+.sandbox-panel .meter-track {
+  margin: 0;
+}
+
+.sandbox-state-chip,
+.terminal-badge {
+  display: inline-flex;
+  align-items: center;
+  padding: 0.12rem 0.5rem;
+  border-radius: 999px;
+  font-size: 0.7rem;
+  font-weight: 650;
+  border: 1px solid var(--border-hairline);
+  background: var(--bg-subtle);
+}
+
+.sandbox-state-running,
+.terminal-badge-completed {
+  color: var(--accent-secure);
+  border-color: color-mix(in srgb, var(--accent-secure) 35%, transparent);
+}
+
+.sandbox-state-sleeping,
+.sandbox-state-starting,
+.terminal-badge-running {
+  color: var(--accent-warn);
+  border-color: color-mix(in srgb, var(--accent-warn) 35%, transparent);
+}
+
+.sandbox-state-suspended,
+.terminal-badge-failed,
+.terminal-badge-timeout {
+  color: var(--accent-danger);
+  border-color: color-mix(in srgb, var(--accent-danger) 35%, transparent);
+}
+
+.sandbox-file-list {
+  display: grid;
+  gap: 0.25rem;
+  max-block-size: 11rem;
+  overflow: auto;
+  padding: 0.45rem;
+  border-radius: var(--radius-md);
+  background: var(--bg-subtle);
+}
+
+.sandbox-file-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 0.6rem;
+  min-block-size: 1.85rem;
+  padding-inline: 0.3rem;
+}
+
+.sandbox-file-name {
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.sandbox-file-link {
+  border: 0;
+  background: transparent;
+  padding: 0;
+  color: var(--accent-brand);
+  min-block-size: 1.6rem;
+  text-align: left;
+}
+
+.sandbox-quick-form {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 0.45rem;
+}
+
+.sandbox-quick-form input {
+  flex: 1 1 16rem;
+  min-inline-size: 0;
+  padding: 0.4rem 0.6rem;
+  border: 1px solid var(--border-strong);
+  border-radius: var(--radius-md);
+  background: var(--bg-canvas);
+  font-family: var(--font-mono);
+  font-size: 0.78rem;
+}
+
+.sandbox-admin-row {
+  align-items: flex-start;
+  flex-wrap: wrap;
+}
+
+.sandbox-admin-actions {
+  display: flex;
+  gap: 0.45rem;
+  flex-wrap: wrap;
+}
+
+.msg-bubble:has(.terminal-card) {
+  inline-size: min(100%, 52rem);
+  max-inline-size: 100%;
+  padding: 0.3rem;
+  background: transparent;
+  border: 0;
+}
+
+.terminal-card {
+  display: grid;
+  gap: 0.45rem;
+  min-inline-size: min(18rem, 74vw);
+  padding: 0.7rem 0.8rem;
+  border: 1px solid #263957;
+  border-radius: var(--radius-md);
+  background: #0b1322;
+  color: #dbeafe;
+  font-family: var(--font-mono);
+  text-align: left;
+}
+
+.terminal-card-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0.45rem;
+  font-family: var(--font-sans);
+}
+
+.terminal-card-title {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #f8fafc;
+}
+
+.terminal-card-meta {
+  font-size: 0.68rem;
+  color: #94a3b8;
+  margin-inline-start: auto;
+}
+
+.terminal-card-command {
+  font-size: 0.76rem;
+  color: #7dd3fc;
+  overflow-wrap: anywhere;
+}
+
+.terminal-card-output,
+.terminal-card-error {
+  margin: 0;
+  padding: 0.55rem 0.6rem;
+  border-radius: var(--radius-sm);
+  background: #07101d;
+  font-family: var(--font-mono);
+  font-size: 0.74rem;
+  line-height: 1.48;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+  max-block-size: 21rem;
+  overflow: auto;
+}
+
+.terminal-card-error {
+  color: #fca5a5;
+  border-inline-start: 2px solid #ef4444;
+}
+
+.terminal-card-hint {
+  font-family: var(--font-sans);
+  font-size: 0.74rem;
+  color: #fde68a;
+}
+
+.terminal-card-foot {
+  font-family: var(--font-sans);
+  font-size: 0.68rem;
+  color: #94a3b8;
+  line-height: 1.4;
+}
+
+@container shell (inline-size <= 860px) {
+  .sandbox-panel {
+    margin: 0.5rem;
+    padding: 0.65rem;
+  }
+
+  .terminal-card {
+    min-inline-size: 0;
+  }
+}
+
 /* ==================== 微信式「我」与设置中心 / 消息管理 ==================== */
 
 button:disabled {

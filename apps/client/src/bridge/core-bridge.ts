@@ -272,6 +272,68 @@ export interface AdminAuditPayload {
   has_more: boolean;
 }
 
+export interface SandboxStatus {
+  group_id: string;
+  enabled: boolean;
+  status: string;
+  image_tag: string;
+  quota_bytes: number;
+  used_bytes: number;
+  reserved_bytes: number;
+  egress_policy: string;
+  container_id?: string | null;
+  snapshot_key?: string | null;
+  last_active_at?: string | null;
+  created_at?: string | null;
+  updated_at?: string | null;
+  runner_available: boolean;
+}
+
+export interface SandboxPreflight {
+  allowed: boolean;
+  level: string;
+  reason_code: string;
+  message: string;
+  metrics: {
+    group_quota_gb: number;
+    bucket_total_gb: number;
+    bucket_used_gb: number;
+    bucket_usage_pct: number;
+    host_disk_free_gb: number;
+    active_sandboxes: number;
+    max_active_sandboxes: number;
+    available_memory_mb: number;
+  };
+}
+
+export interface SandboxFileEntry {
+  name: string;
+  path: string;
+  is_dir: boolean;
+  size_bytes: number;
+}
+
+export interface SandboxFileList {
+  path: string;
+  items: SandboxFileEntry[];
+}
+
+export interface SandboxExecResult {
+  log_id: string;
+  group_id: string;
+  command: string;
+  exit_code: number;
+  duration_ms: number;
+  stdout: string;
+  stderr: string;
+  truncated: boolean;
+  status: string;
+}
+
+export interface SandboxListPayload {
+  items: SandboxStatus[];
+}
+
 export interface CoreBridge {
   readonly isTauriRuntime: boolean;
   getSystemStatus(): Promise<SystemStatus>;
@@ -334,6 +396,20 @@ export interface CoreBridge {
   adminAiConfig(): Promise<AdminAiConfig>;
   adminListUsers(limit?: number): Promise<AdminUsersPayload>;
   adminAuditLogs(limit?: number): Promise<AdminAuditPayload>;
+  sandboxStatus(groupId: string): Promise<SandboxStatus>;
+  sandboxPreflight(groupId: string): Promise<SandboxPreflight>;
+  sandboxEnable(groupId: string): Promise<SandboxStatus>;
+  sandboxStop(groupId: string): Promise<SandboxStatus>;
+  sandboxExec(groupId: string, command: string): Promise<SandboxExecResult>;
+  sandboxListFiles(groupId: string, path?: string): Promise<SandboxFileList>;
+  openSandboxTerminal(groupId: string, mode?: string, session?: string): Promise<void>;
+  adminListSandboxes(): Promise<SandboxListPayload>;
+  adminSetSandboxEgress(
+    groupId: string,
+    policy: "public" | "blocked",
+    reason?: string,
+  ): Promise<SandboxStatus>;
+  adminForceStopSandbox(groupId: string): Promise<SandboxStatus>;
   syncNow(): Promise<number>;
   takePendingDeepLink(): Promise<string | null>;
   onDeepLink(handler: (rawUrl: string) => void): Promise<() => void>;
@@ -663,6 +739,54 @@ class TauriCoreBridge implements CoreBridge {
     return invoke<AdminAuditPayload>("admin_audit_logs", { limit });
   }
 
+  public sandboxStatus(groupId: string): Promise<SandboxStatus> {
+    return invoke<SandboxStatus>("sandbox_status", { groupId });
+  }
+
+  public sandboxPreflight(groupId: string): Promise<SandboxPreflight> {
+    return invoke<SandboxPreflight>("sandbox_preflight", { groupId });
+  }
+
+  public sandboxEnable(groupId: string): Promise<SandboxStatus> {
+    return invoke<SandboxStatus>("sandbox_enable", { groupId });
+  }
+
+  public sandboxStop(groupId: string): Promise<SandboxStatus> {
+    return invoke<SandboxStatus>("sandbox_stop", { groupId });
+  }
+
+  public sandboxExec(groupId: string, command: string): Promise<SandboxExecResult> {
+    return invoke<SandboxExecResult>("sandbox_exec", { groupId, command });
+  }
+
+  public sandboxListFiles(groupId: string, path = "/"): Promise<SandboxFileList> {
+    return invoke<SandboxFileList>("sandbox_list_files", { groupId, path });
+  }
+
+  public openSandboxTerminal(groupId: string, mode = "shell", session = "main"): Promise<void> {
+    return invoke<void>("open_sandbox_terminal", { groupId, mode, session });
+  }
+
+  public adminListSandboxes(): Promise<SandboxListPayload> {
+    return invoke<SandboxListPayload>("admin_list_sandboxes");
+  }
+
+  public adminSetSandboxEgress(
+    groupId: string,
+    policy: "public" | "blocked",
+    reason?: string,
+  ): Promise<SandboxStatus> {
+    return invoke<SandboxStatus>("admin_set_sandbox_egress", {
+      groupId,
+      policy,
+      reason: reason ?? null,
+    });
+  }
+
+  public adminForceStopSandbox(groupId: string): Promise<SandboxStatus> {
+    return invoke<SandboxStatus>("admin_force_stop_sandbox", { groupId });
+  }
+
   public syncNow(): Promise<number> {
     return invoke<number>("sync_now");
   }
@@ -718,6 +842,47 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   private favorites: LocalFavorite[] = [];
   private conversations: LocalConversation[];
   private messages: LocalMessage[];
+  private sandboxStatuses = new Map<string, SandboxStatus>([
+    [
+      "grp-yusuo-core",
+      {
+        group_id: "grp-yusuo-core",
+        enabled: true,
+        status: "sleeping",
+        image_tag: "yusuo-sandbox:base",
+        quota_bytes: 5 * 1024 ** 3,
+        used_bytes: 2_684_928,
+        reserved_bytes: 0,
+        egress_policy: "public",
+        container_id: null,
+        snapshot_key: "sandboxes/grp-yusuo-core/snapshot.tar.zst",
+        last_active_at: new Date(Date.now() - 18 * 60_000).toISOString(),
+        created_at: new Date(Date.now() - 86_400_000).toISOString(),
+        updated_at: new Date(Date.now() - 18 * 60_000).toISOString(),
+        runner_available: true,
+      },
+    ],
+  ]);
+  private sandboxWorkspaces = new Map<string, SandboxFileEntry[]>([
+    [
+      "grp-yusuo-core",
+      [
+        { name: "reports", path: "/workspace/reports", is_dir: true, size_bytes: 0 },
+        {
+          name: "README.md",
+          path: "/workspace/README.md",
+          is_dir: false,
+          size_bytes: 1840,
+        },
+        {
+          name: "stage8-plan.md",
+          path: "/workspace/stage8-plan.md",
+          is_dir: false,
+          size_bytes: 8620,
+        },
+      ],
+    ],
+  ]);
 
   constructor() {
     const now = Date.now();
@@ -939,6 +1104,30 @@ class BrowserPreviewCoreBridge implements CoreBridge {
         throw new Error("已撤回的消息不能被引用");
       }
     }
+    let msgType = "text";
+    let contentPlain = content;
+    let previewText = content.slice(0, 64);
+    const terminalMatch =
+      conv?.type === "group"
+        ? /^\/(?:terminal|term)(?:\s+([\s\S]+))?$/.exec(content.trim())
+        : null;
+    if (terminalMatch) {
+      const command = (terminalMatch[1] ?? "").trim();
+      if (!command) throw new Error("用法：/terminal <命令>；查看状态请发送 /terminal status。");
+      const result = await this.sandboxExec(conversationId, command);
+      msgType = "terminal_exec";
+      contentPlain = JSON.stringify({
+        command,
+        status: result.status,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        exit_code: result.exit_code,
+        duration_ms: result.duration_ms,
+        truncated: result.truncated,
+        log_id: result.log_id,
+      });
+      previewText = `⌨️ /terminal ${command}`.slice(0, 64);
+    }
     const msg: LocalMessage = {
       id: `local-${now}`,
       conversation_id: conversationId,
@@ -946,11 +1135,11 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       client_msg_id: `cm-${now}`,
       sender_id: "self",
       sender_name: "我",
-      msg_type: "text",
+      msg_type: msgType,
       delivery_origin: "server",
       hlc_ts: `${now}:0`,
       local_status: "sent",
-      content_plain: content,
+      content_plain: contentPlain,
       mentions_json: options.mentionsJson ?? null,
       reactions_json: null,
       recalled_at_ms: null,
@@ -963,9 +1152,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       conv.last_seq = nextSeq;
       conv.last_read_seq = nextSeq;
       conv.unread_count = 0;
-      conv.last_message_preview = replyToMessageId
-        ? `回复：${content.slice(0, 58)}`
-        : content.slice(0, 64);
+      conv.last_message_preview = replyToMessageId ? `回复：${previewText.slice(0, 58)}` : previewText;
       conv.last_message_at_ms = now;
     }
     return msg;
@@ -1645,6 +1832,197 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       },
     ];
     return { items: items.slice(0, limit), has_more: false };
+  }
+
+  private previewSandbox(groupId: string): SandboxStatus {
+    const record = this.sandboxStatuses.get(groupId);
+    if (!record) {
+      return {
+        group_id: groupId,
+        enabled: false,
+        status: "disabled",
+        image_tag: "yusuo-sandbox:base",
+        quota_bytes: 5 * 1024 ** 3,
+        used_bytes: 0,
+        reserved_bytes: 0,
+        egress_policy: "public",
+        container_id: null,
+        snapshot_key: null,
+        last_active_at: null,
+        created_at: null,
+        updated_at: null,
+        runner_available: true,
+      };
+    }
+    return { ...record };
+  }
+
+  public async sandboxStatus(groupId: string): Promise<SandboxStatus> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再访问群组沙箱。");
+    return this.previewSandbox(groupId);
+  }
+
+  public async sandboxPreflight(groupId: string): Promise<SandboxPreflight> {
+    await this.sandboxStatus(groupId);
+    return {
+      allowed: true,
+      level: "ok",
+      reason_code: "OK",
+      message: "浏览器预览模式：三维容量评估通过（2C4G 活跃槽位 1/3，对象存储水位正常）。",
+      metrics: {
+        group_quota_gb: 5,
+        bucket_total_gb: 100,
+        bucket_used_gb: 18.4,
+        bucket_usage_pct: 18.4,
+        host_disk_free_gb: 41.2,
+        active_sandboxes: 1,
+        max_active_sandboxes: 3,
+        available_memory_mb: 2048,
+      },
+    };
+  }
+
+  public async sandboxEnable(groupId: string): Promise<SandboxStatus> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再试。");
+    const existing = this.previewSandbox(groupId);
+    if (!existing.enabled) {
+      const now = new Date().toISOString();
+      this.sandboxStatuses.set(groupId, {
+        ...existing,
+        enabled: true,
+        status: "sleeping",
+        created_at: now,
+        updated_at: now,
+      });
+      if (!this.sandboxWorkspaces.has(groupId)) this.sandboxWorkspaces.set(groupId, []);
+    }
+    return this.previewSandbox(groupId);
+  }
+
+  public async sandboxStop(groupId: string): Promise<SandboxStatus> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再试。");
+    const record = this.sandboxStatuses.get(groupId);
+    if (!record || !record.enabled || record.status === "suspended") {
+      throw new Error("该群沙箱尚未开启或已被管理员暂停。");
+    }
+    record.status = "sleeping";
+    record.container_id = null;
+    record.updated_at = new Date().toISOString();
+    record.snapshot_key = `sandboxes/${groupId}/snapshot.tar.zst`;
+    return { ...record };
+  }
+
+  public async sandboxExec(groupId: string, command: string): Promise<SandboxExecResult> {
+    if (!this.loggedIn) throw new Error("尚未登录云端账号，请先登录后再执行 /terminal。");
+    const cleaned = command.trim();
+    if (!cleaned) throw new Error("沙箱命令不能为空。");
+    const record = this.sandboxStatuses.get(groupId);
+    if (!record || !record.enabled) throw new Error("该群尚未开启远程沙箱。");
+    if (record.status === "suspended") throw new Error("该群沙箱已被管理员暂停，请联系超级管理员。");
+    if (/^(vim|vi|nano|emacs|htop|top|less|more|man|tmux|screen)(\s|$)/.test(cleaned)) {
+      throw new Error("检测到交互式命令，请使用本地终端 `yusuo sandbox shell <group_id>`。");
+    }
+    let stdout = "";
+    let stderr = "";
+    let exitCode = 0;
+    if (cleaned.startsWith("echo ")) {
+      stdout = `${cleaned.slice(5)}\n`;
+    } else if (cleaned === "pwd") {
+      stdout = "/workspace\n";
+    } else if (cleaned === "ls" || cleaned === "ls -la") {
+      stdout = "README.md\nreports\nstage8-plan.md\n";
+    } else if (cleaned === "status") {
+      stdout = `status=${record.status} used=${record.used_bytes}/${record.quota_bytes} bytes egress=${record.egress_policy}\n`;
+    } else if (cleaned === "stop") {
+      await this.sandboxStop(groupId);
+      stdout = "sandbox sleeping; snapshot saved\n";
+    } else if (cleaned === "reset") {
+      throw new Error("重置沙箱必须由群主在确认后通过 Ed25519 + ML-DSA-65 二次签名调用 /sandbox/reset。");
+    } else {
+      stdout = `[browser preview] ${cleaned}\n`;
+    }
+    if (record.status !== "running") {
+      record.status = "running";
+      record.container_id = `preview-container-${groupId}`;
+    }
+    record.last_active_at = new Date().toISOString();
+    record.updated_at = record.last_active_at;
+    if (record.egress_policy === "blocked" && /curl|wget|git\s+clone|https?:\/\//.test(cleaned)) {
+      stdout = "";
+      stderr = "egress blocked by super-admin policy\n";
+      exitCode = 1;
+    }
+    return {
+      log_id: `preview-log-${Date.now()}`,
+      group_id: groupId,
+      command: cleaned,
+      exit_code: exitCode,
+      duration_ms: 7,
+      stdout,
+      stderr,
+      truncated: false,
+      status: exitCode === 0 ? "completed" : "failed",
+    };
+  }
+
+  public async sandboxListFiles(groupId: string, path = "/workspace"): Promise<SandboxFileList> {
+    await this.sandboxStatus(groupId);
+    const root = path === "/" ? "/workspace" : path;
+    const prefix = `${root.replace(/\/$/, "")}/`;
+    const entries = (this.sandboxWorkspaces.get(groupId) ?? []).filter((item) =>
+      item.path.startsWith(prefix),
+    );
+    const direct = new Map<string, SandboxFileEntry>();
+    for (const item of entries) {
+      const rest = item.path.slice(prefix.length);
+      if (!rest) continue;
+      const name = rest.split("/")[0];
+      if (!name) continue;
+      const childPath = `${prefix}${name}`;
+      if (!direct.has(childPath)) {
+        direct.set(childPath, {
+          name,
+          path: childPath,
+          is_dir: rest.includes("/") || item.is_dir,
+          size_bytes: rest.includes("/") ? 0 : item.size_bytes,
+        });
+      }
+    }
+    const items = [...direct.values()].sort((a, b) =>
+      a.is_dir === b.is_dir ? a.name.localeCompare(b.name) : a.is_dir ? -1 : 1,
+    );
+    return { path: root, items };
+  }
+
+  public async openSandboxTerminal(): Promise<void> {
+    throw new Error("浏览器预览模式无法启动本机终端；请在桌面端点击「本地终端」或运行 `yusuo sandbox shell`。");
+  }
+
+  public async adminListSandboxes(): Promise<SandboxListPayload> {
+    if (this.currentRole !== "super_admin") throw new Error("仅超级管理员可访问该管理接口。");
+    return { items: [...this.sandboxStatuses.values()].map((item) => ({ ...item })) };
+  }
+
+  public async adminSetSandboxEgress(
+    groupId: string,
+    policy: "public" | "blocked",
+  ): Promise<SandboxStatus> {
+    if (this.currentRole !== "super_admin") throw new Error("仅超级管理员可访问该管理接口。");
+    const record = this.sandboxStatuses.get(groupId);
+    if (!record) throw new Error("目标群组尚未开启沙箱。");
+    record.egress_policy = policy;
+    record.updated_at = new Date().toISOString();
+    return { ...record };
+  }
+
+  public async adminForceStopSandbox(groupId: string): Promise<SandboxStatus> {
+    if (this.currentRole !== "super_admin") throw new Error("仅超级管理员可访问该管理接口。");
+    const record = this.sandboxStatuses.get(groupId);
+    if (!record) throw new Error("目标群组尚未开启沙箱。");
+    record.status = "suspended";
+    record.container_id = null;
+    record.updated_at = new Date().toISOString();
+    return { ...record };
   }
 
   public async syncNow(): Promise<number> {
