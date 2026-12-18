@@ -146,6 +146,57 @@ class DriveFile(Base):
     )
 
 
+class VaultShareGrant(Base):
+    """量子保险箱密文免口令分享授权与接收方专属 KEM 信封。
+
+    SECURITY: 服务端只保存客户端生成的密文信封，不持有 DEK、不解封、不复制底层密文对象。
+    授权是否有效还必须同时满足：未撤销、未过期、来源文件仍 active、双方未被拉黑。
+    """
+
+    __tablename__ = "vault_share_grants"
+    __table_args__ = (
+        CheckConstraint("grantor_id <> recipient_id", name="vault_grant_not_self"),
+        CheckConstraint(
+            "length(envelope) >= 64 AND length(envelope) <= 6144",
+            name="vault_grant_envelope_size",
+        ),
+        CheckConstraint("expires_at > created_at", name="vault_grant_expiry_after_created"),
+        Index("idx_vault_grants_recipient_active", "recipient_id", "revoked_at", "expires_at"),
+        Index("idx_vault_grants_file_active", "file_id", "revoked_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=new_uuid7)
+    file_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("drive_files.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    grantor_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    recipient_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    envelope: Mapped[bytes] = mapped_column(LargeBinary, nullable=False)
+    envelope_version: Mapped[str] = mapped_column(
+        String(32),
+        nullable=False,
+        default="x25519-mlkem768-v1",
+        server_default="x25519-mlkem768-v1",
+    )
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
 class ChatAttachment(Base):
     """聊天图片、文件、Opus 短语音与贴纸滚动缓存元数据表（7–14 天自动回收，不占 5 GB 配额）。"""
 

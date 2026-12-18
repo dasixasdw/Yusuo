@@ -40,6 +40,7 @@ from yusuo_server.modules.storage.models import (
     DriveFileStatus,
 )
 from yusuo_server.modules.storage.schemas import StorageCleanupReportResponse
+from yusuo_server.modules.storage.vault_service import revoke_grants_for_file
 from yusuo_server.modules.sync.service import SyncService
 from yusuo_server.modules.users.models import User
 
@@ -501,6 +502,11 @@ class StorageCleanupManager:
                         continue
                     object_key = record.object_key
                     size_bytes = record.size_bytes
+                    await revoke_grants_for_file(
+                        session,
+                        file_id=record.id,
+                        revoked_at=resolved_now,
+                    )
                     record.status = DriveFileStatus.PURGED.value
                     record.trashed_at = None
                     purged_trash += 1

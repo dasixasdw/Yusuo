@@ -3,6 +3,7 @@
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
 > `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备安全区密钥迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
+> 后续已追加 **量子保险箱服务端授权 broker**（第五节表格保留最初审计状态，最新状态以第八节为准）。
 
 ## 一、推进背景与审计发现
 
@@ -123,7 +124,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 
 - `TlsProfile`、`switch_tls_profile` 与本地 SQLite 保留的状态机骨架已存在，但只证明“切换配置档清理内存会话并保留本地数据”，**不证明真实 Polar-LAC 握手**。
 - `yusuo sandbox proxy` CLI 隧道入口已存在；本轮未在真实 VS Code/Cursor Remote-SSH 上重跑验收，不计入本轮通过项。
-- `drive_files.vault_envelope` 字段已有落库 Schema，但没有已验收的客户端分块加密、KEM 信封或免口令分享闭环。
+- `drive_files.vault_envelope` 字段最初仅落库、不上传回读；后续增量已补齐服务端授权 broker，见第八节。客户端真实 KEM 信封/分块加密仍未实现。
 
 ## 五、尚未完成 / 不得宣称通过的 Stage 9 边界
 
@@ -134,7 +135,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | 客户端双 TLS 栈与安全切换 | 部分骨架 | 未接入真实 Polar-LAC TLS 栈；未验证 3 秒端口探测、降级阻断、旧连接/旧令牌即时失效及一键新信道重登 |
 | ML-DSA-65 设备身份全量激活 | **部分完成** | 服务端真实验签已启用、Rust 签名原语已完成；`YusuoCore::ensure_device_identity` 仍是结构占位，尚未接入 Windows DPAPI/TPM、macOS/iOS Keychain、Android Keystore；扫码背书/高危审计/Rust 客户端自动签名链路未端到端联调；未使用 openHiTLS |
 | Release `SHA256SUMS` ML-DSA 签名与更新器验签 | 未完成 | 无发布签名、更新器强制验签或移除伪造签名测试 |
-| #1 量子保险箱与免口令分享 | 仅旧 Schema | 4 MiB 分块 AES-256-GCM、nonce/AAD 绑定、混合 KEM 信封、`POST /v1/vault/files/{id}/share` 与零拷贝授权下载均未实现/验收 |
+| #1 量子保险箱与免口令分享 | **部分完成** | 后续增量已实现服务端信封回读、好友专属信封 broker、撤销/过期/拉黑/删除闭环与零拷贝 Range 下载；4 MiB 分块 AES-256-GCM、真实客户端 KEM 信封生成/解封与客户端 UI/CLI 仍未实现，不计作 #1 完整验收 |
 | #3 安全面板 / 量子安全纹 / 握手测速 | 仅旧状态骨架 | 无实际 P2P 路径指标、无真实协商组 UI、无双方公钥指纹与物理核验状态、无并行冷握手测速 |
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
 | #6 本地 API 抗量子能力令牌 | 未完成 | 本地 API 仍使用启动随机令牌 `X-Yusuo-Token`；无 ML-DSA 签名 claims、细粒度 scope 校验、离线自验签、可撤销列表与签发弹窗联动；插件签名生态未做 |
@@ -161,3 +162,39 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 - “openHiTLS + PQCP / Polar-LAC 网关已接通”；
 - “Wireshark 已验证双抗量子握手、500 MB 局域网 QUIC 秒传、VS Code Remote-SSH 已验真”；
 - “私有 ML-DSA 能力令牌 / 量子保险箱 / E2EE / P2P 已交付”。
+
+## 八、后续增量：量子保险箱服务端授权 broker（2026-12-18）
+
+### 1. 已交付
+
+- **数据库**：新增 `vault_share_grants` 表（Alembic `0008`，可逆）：`file_id` / `grantor_id` / `recipient_id`、64–6144B 不透明 `envelope`、`envelope_version = x25519-mlkem768-v1`、`created_at` / `expires_at` / `revoked_at`。约束分享双方不同、信封长度有界、到期晚于创建；索引支持接收方有效授权与来源文件查询。
+- **服务**：新增 `storage/vault_service.py`。服务端只做授权与密文代理，**不保存 DEK、不解封信封、不宣称验证了信封的密码学内容**。
+- **API**：
+  - `GET /v1/vault/files/{file_id}/envelope`：仅文件所有者读回自己上传的本地解封信封；通用 `/v1/files` 列表不暴露该字段。
+  - `POST /v1/vault/files/{file_id}/share`：仅 active 保险箱文件所有者、仅向已接受且双向未拉黑好友、禁止自分享；校验一致 Base64、信封 64–6144B 非零、版本和 1h–7d TTL；返回接收方授权记录（不把接收方信封回显给发起方）。
+  - `GET /v1/vault/shares?direction=received|sent`：只列当前用户仍有效的授权；接收方得到专属信封与下载端点；撤销/过期/删除/拉黑自动隐藏。
+  - `DELETE /v1/vault/shares/{grant_id}`：仅发起方可撤销，幂等保留首次 `revoked_at`。
+  - `GET /v1/vault/shares/{grant_id}/content`：仅接收方；每次实时重验授权、来源文件 active、双方未拉黑、发起方可用，再经既有流式代理读取**同一 object_key 原密文**，支持 Range，不执行 `CopyObject`、不新增配额占用。
+- **上传/生命周期加固**：
+  - `is_vault=true` 必须提供合法信封；非保险箱文件拒绝携带信封；信封不合法、全零或超限拒绝。
+  - 保险箱上传禁用 SHA-256 秒传及同 Key 覆盖，每次生成独立 `/vault/<uuid>/blobs/...` 对象 Key，避免 AES-GCM AAD 绑定 `file_id` 时新 ID 无法解旧密文。
+  - 软删除、永久删除、到期回收站清理均在**同一事务**撤销相关授权；恢复 active 不会复活已撤销授权。
+  - 拉黑双方任一方向时永久撤销双方现存保险箱授权，解除拉黑不能复活旧授权；授权后新拉黑同样阻断读取。
+  - JSON 信封/授权响应携带 `Cache-Control: private, no-store`；原密文下载保留 `attachment`、`nosniff` 与 `private, no-store`。
+- **契约**：重新生成 `apps/server/openapi.json`（新增 5 个 `/v1/vault/*` 路由与模型），未手改生成文件。
+
+### 2. 自动化验收
+
+- 新增 `tests/test_vault_stage9.py` 三个集成测试，真实注册/登录/好友申请/拉黑/上传/下载全走生产 ASGI 路由：
+  - 所有者信封回读、非所有者 404、通用列表不泄密；陌生人/自分享拒绝；
+  - 接收方拿到的是另一份专属信封；原密文全量读取与 `Range` 206 正确，第三方不能列表/下载/撤销；
+  - 接收方配额保持 0，不产生额外密文副本；同 SHA 两次保险箱上传 ID/object_key 均不同；
+  - 明确撤销幂等立即失效；到期失效；拉黑后撤销且解除拉黑不恢复；软删除撤销、恢复不复活；
+  - 缺失/多余/全零/超限信封、非法 TTL/版本、非保险箱来源均失败关闭。
+- 服务端全量回归：**47 passed**（原 44 + 新增 3）；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；Alembic upgrade→downgrade→upgrade 往返通过（表清单新增 `vault_share_grants`）。
+
+### 3. 仍然缺失的 #1 边界
+
+- 服务端对信封是零知识的：它不能证明信封真的封装了对应 DEK，也不能证明上传字节确为密文；这些只能由可信客户端验证。
+- 客户端 4 MiB 分块 AES-256-GCM、每块 nonce/AAD 规则、真实 X25519 + ML-KEM-768 信封生成/解封、好友混合 KEM 公钥目录与二维码指纹核验、CLI/UI 操作均尚未实现；当前测试使用不透明测试密文/信封，不代表真实保险箱加密已验收。
+- 因此状态为“#1 服务端授权/密文代理部分完成”，不能宣称量子保险箱或免口令加密分享全链路交付。

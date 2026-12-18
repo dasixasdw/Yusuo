@@ -11,7 +11,6 @@
 from __future__ import annotations
 
 import asyncio
-import base64
 import hashlib
 import uuid
 from collections.abc import AsyncIterator
@@ -24,6 +23,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.config import Settings
 from yusuo_server.core.errors import AppError, ErrorCode
+from yusuo_server.core.ids import new_uuid7
 from yusuo_server.core.logging import get_logger
 from yusuo_server.modules.storage.cos_client import (
     CompletedPart,
@@ -42,6 +42,10 @@ from yusuo_server.modules.storage.schemas import (
     UploadPartResponse,
     UploadStatusResponse,
     WatermarkLevel,
+)
+from yusuo_server.modules.storage.vault_service import (
+    decode_vault_envelope_b64,
+    revoke_grants_for_file,
 )
 from yusuo_server.modules.users.models import User
 
@@ -330,20 +334,31 @@ class DriveService:
         """
         self._ensure_bucket_not_frozen()
         vault_envelope_bytes: bytes | None = None
-        if payload.vault_envelope_b64 is not None:
-            try:
-                vault_envelope_bytes = base64.b64decode(payload.vault_envelope_b64, validate=True)
-            except Exception as exc:
+        if payload.is_vault:
+            if payload.vault_envelope_b64 is None:
                 raise AppError(
                     code=ErrorCode.BAD_REQUEST,
-                    message="vault_envelope_b64 必须为合法 Base64 字符串",
+                    message="量子保险箱密文上传必须同时提交 vault_envelope_b64",
                     status_code=400,
-                ) from exc
+                )
+            vault_envelope_bytes = decode_vault_envelope_b64(payload.vault_envelope_b64)
+        elif payload.vault_envelope_b64 is not None:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="非保险箱文件不得携带 vault_envelope_b64",
+                status_code=400,
+            )
 
         async with self._quota_locks.for_user(user_id):
             await self._ensure_parent_folder(user_id=user_id, parent_id=payload.parent_id)
             user = await self._lock_user(user_id)
-            object_key = f"users/{user_id}/blobs/{payload.sha256}"
+            # SECURITY: 保险箱密文 AAD 绑定服务端生成的 file_id，禁止秒传复用旧密文；
+            # 每个保险箱文件必须使用独立对象 Key，避免同 SHA 覆盖已有密文。
+            object_key = (
+                f"users/{user_id}/vault/{new_uuid7()}/blobs/{payload.sha256}"
+                if payload.is_vault
+                else f"users/{user_id}/blobs/{payload.sha256}"
+            )
 
             # 1) 同用户 SHA-256 秒传检测（验证物理对象确实仍在私有桶内）
             existing_stmt = (
@@ -358,7 +373,7 @@ class DriveService:
                 .limit(1)
             )
             existing = (await self._session.execute(existing_stmt)).scalar_one_or_none()
-            if existing is not None and existing.object_key:
+            if existing is not None and existing.object_key and not payload.is_vault:
                 head_meta = await self._storage.head_object(existing.object_key)
                 if head_meta is not None and head_meta.size_bytes == payload.size_bytes:
                     dedup_record = DriveFile(
@@ -929,8 +944,14 @@ class DriveService:
                 )
 
             if not permanent and record.status == DriveFileStatus.ACTIVE.value:
+                revoked_at = datetime.now(UTC)
                 record.status = DriveFileStatus.TRASHED.value
-                record.trashed_at = datetime.now(UTC)
+                record.trashed_at = revoked_at
+                await revoke_grants_for_file(
+                    self._session,
+                    file_id=record.id,
+                    revoked_at=revoked_at,
+                )
                 await self._session.commit()
                 return DeleteDriveFileResponse(
                     file_id=record.id,
@@ -948,6 +969,7 @@ class DriveService:
             record.status = DriveFileStatus.PURGED.value
             record.upload_id = None
             record.trashed_at = None
+            await revoke_grants_for_file(self._session, file_id=record.id)
 
             if was_pending:
                 user.drive_reserved_bytes = max(user.drive_reserved_bytes - size_bytes, 0)

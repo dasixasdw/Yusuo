@@ -13,7 +13,7 @@ from __future__ import annotations
 import uuid
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Header, Path, Query, Request, status
+from fastapi import APIRouter, Depends, Header, Path, Query, Request, Response, status
 from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -40,7 +40,14 @@ from yusuo_server.modules.storage.schemas import (
     StorageQuotaResponse,
     UploadPartResponse,
     UploadStatusResponse,
+    VaultOwnerEnvelopeResponse,
+    VaultShareCreateRequest,
+    VaultShareDirection,
+    VaultShareItemResponse,
+    VaultShareListResponse,
+    VaultShareRevokedResponse,
 )
+from yusuo_server.modules.storage.vault_service import VaultService
 
 router = APIRouter(tags=["storage"])
 
@@ -57,6 +64,18 @@ def get_drive_service(
         quota_locks=request.app.state.quota_locks,
         proxy_semaphore=request.app.state.storage_proxy_semaphore,
         watermark_state=request.app.state.bucket_watermark_state,
+    )
+
+
+def get_vault_service(
+    request: Request,
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+) -> VaultService:
+    """构造请求作用域的量子保险箱授权 broker 服务。"""
+    return VaultService(
+        session=session,
+        storage=request.app.state.storage_gateway,
+        proxy_semaphore=request.app.state.storage_proxy_semaphore,
     )
 
 
@@ -262,6 +281,95 @@ async def restore_drive_file(
 ) -> DriveFileItemResponse:
     """从 14 天回收站恢复已删除的云盘文件。"""
     return await service.restore_file(user_id=auth.user.id, file_id=file_id)
+
+
+@router.get(
+    "/v1/vault/files/{file_id}/envelope",
+    response_model=VaultOwnerEnvelopeResponse,
+)
+async def get_vault_owner_envelope(
+    file_id: uuid.UUID,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultService, Depends(get_vault_service)],
+) -> VaultOwnerEnvelopeResponse:
+    """仅允许保险箱所有者读回自己上传的本地解封信封（不进入通用列表）。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.get_owner_envelope(owner_id=auth.user.id, file_id=file_id)
+
+
+@router.post(
+    "/v1/vault/files/{file_id}/share",
+    response_model=VaultShareItemResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def create_vault_share(
+    file_id: uuid.UUID,
+    payload: VaultShareCreateRequest,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultService, Depends(get_vault_service)],
+) -> VaultShareItemResponse:
+    """向已接受好友创建保险箱分享：保存好友专属 KEM 信封并授予临时零拷贝下载权。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.create_share(
+        grantor_id=auth.user.id,
+        file_id=file_id,
+        payload=payload,
+    )
+
+
+@router.get("/v1/vault/shares", response_model=VaultShareListResponse)
+async def list_vault_shares(
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultService, Depends(get_vault_service)],
+    direction: VaultShareDirection = "received",
+) -> VaultShareListResponse:
+    """列出当前用户仍有效的收到/发出保险箱授权；接收方响应包含专属信封。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.list_shares(user_id=auth.user.id, direction=direction)
+
+
+@router.delete(
+    "/v1/vault/shares/{grant_id}",
+    response_model=VaultShareRevokedResponse,
+)
+async def revoke_vault_share(
+    grant_id: uuid.UUID,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultService, Depends(get_vault_service)],
+) -> VaultShareRevokedResponse:
+    """由授权发起者撤销保险箱分享，后续列表与下载立即拒绝。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.revoke_share(grantor_id=auth.user.id, grant_id=grant_id)
+
+
+@router.get("/v1/vault/shares/{grant_id}/content")
+async def download_vault_shared_content(
+    grant_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultService, Depends(get_vault_service)],
+    range_header: Annotated[str | None, Header(alias="Range")] = None,
+) -> StreamingResponse:
+    """接收方零拷贝下载原保险箱密文；每次请求实时校验撤销/过期/拉黑/来源状态。"""
+    record, byte_range, total_size = await service.prepare_share_download(
+        recipient_id=auth.user.id,
+        grant_id=grant_id,
+        range_header=range_header,
+    )
+    object_key = record.object_key or ""
+    return _build_proxy_download_response(
+        stream_iter=service.stream_download(
+            object_key=object_key,
+            byte_range=byte_range,
+        ),
+        filename=record.name,
+        mime_type=record.mime_type or "application/octet-stream",
+        total_size=total_size,
+        byte_range=byte_range,
+    )
 
 
 @router.post(

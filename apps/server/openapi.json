@@ -5181,6 +5181,200 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VaultOwnerEnvelopeResponse": {
+        "description": "仅返回给保险箱文件所有者的本地解封信封（绝不由通用文件列表暴露）。",
+        "properties": {
+          "envelope_b64": {
+            "title": "Envelope B64",
+            "type": "string"
+          },
+          "envelope_version": {
+            "const": "x25519-mlkem768-v1",
+            "title": "Envelope Version",
+            "type": "string"
+          },
+          "file_id": {
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "file_id",
+          "envelope_version",
+          "envelope_b64"
+        ],
+        "title": "VaultOwnerEnvelopeResponse",
+        "type": "object"
+      },
+      "VaultShareCreateRequest": {
+        "description": "为指定好友重新封装 DEK 并创建临时免口令分享授权。",
+        "properties": {
+          "envelope_b64": {
+            "description": "客户端用好友混合 KEM 公钥重新封装的 DEK 信封（标准 Base64）",
+            "maxLength": 8192,
+            "minLength": 86,
+            "title": "Envelope B64",
+            "type": "string"
+          },
+          "envelope_version": {
+            "const": "x25519-mlkem768-v1",
+            "default": "x25519-mlkem768-v1",
+            "title": "Envelope Version",
+            "type": "string"
+          },
+          "recipient_user_id": {
+            "format": "uuid",
+            "title": "Recipient User Id",
+            "type": "string"
+          },
+          "ttl_seconds": {
+            "default": 86400,
+            "description": "授权有效期（1 小时至 7 天）",
+            "maximum": 604800.0,
+            "minimum": 3600.0,
+            "title": "Ttl Seconds",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "recipient_user_id",
+          "envelope_b64"
+        ],
+        "title": "VaultShareCreateRequest",
+        "type": "object"
+      },
+      "VaultShareItemResponse": {
+        "description": "保险箱分享授权元数据与接收方专属信封（不暴露任何对象存储物理 Key）。",
+        "properties": {
+          "created_at": {
+            "format": "date-time",
+            "title": "Created At",
+            "type": "string"
+          },
+          "download_endpoint": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅接收方有效授权返回原密文的零拷贝流式下载端点",
+            "title": "Download Endpoint"
+          },
+          "envelope_b64": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "仅接收方响应返回；用它配合自身 KEM 私钥解封 DEK",
+            "title": "Envelope B64"
+          },
+          "envelope_version": {
+            "title": "Envelope Version",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "file_id": {
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          },
+          "file_name": {
+            "title": "File Name",
+            "type": "string"
+          },
+          "file_size_bytes": {
+            "title": "File Size Bytes",
+            "type": "integer"
+          },
+          "grantor_id": {
+            "format": "uuid",
+            "title": "Grantor Id",
+            "type": "string"
+          },
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "recipient_id": {
+            "format": "uuid",
+            "title": "Recipient Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "file_id",
+          "file_name",
+          "file_size_bytes",
+          "grantor_id",
+          "recipient_id",
+          "envelope_version",
+          "created_at",
+          "expires_at"
+        ],
+        "title": "VaultShareItemResponse",
+        "type": "object"
+      },
+      "VaultShareListResponse": {
+        "description": "当前用户有效保险箱分享授权列表。",
+        "properties": {
+          "direction": {
+            "enum": [
+              "received",
+              "sent"
+            ],
+            "title": "Direction",
+            "type": "string"
+          },
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VaultShareItemResponse"
+            },
+            "title": "Items",
+            "type": "array"
+          }
+        },
+        "required": [
+          "direction",
+          "items"
+        ],
+        "title": "VaultShareListResponse",
+        "type": "object"
+      },
+      "VaultShareRevokedResponse": {
+        "description": "撤销分享授权后的最小响应。",
+        "properties": {
+          "id": {
+            "format": "uuid",
+            "title": "Id",
+            "type": "string"
+          },
+          "revoked_at": {
+            "format": "date-time",
+            "title": "Revoked At",
+            "type": "string"
+          }
+        },
+        "required": [
+          "id",
+          "revoked_at"
+        ],
+        "title": "VaultShareRevokedResponse",
+        "type": "object"
+      },
       "WsTicketResponse": {
         "description": "30 秒一次性 WebSocket 建连票据响应。",
         "properties": {
@@ -11627,6 +11821,334 @@
         "summary": "Get Sync Delta",
         "tags": [
           "sync"
+        ]
+      }
+    },
+    "/v1/vault/files/{file_id}/envelope": {
+      "get": {
+        "description": "仅允许保险箱所有者读回自己上传的本地解封信封（不进入通用列表）。",
+        "operationId": "get_vault_owner_envelope_v1_vault_files__file_id__envelope_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultOwnerEnvelopeResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Get Vault Owner Envelope",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/files/{file_id}/share": {
+      "post": {
+        "description": "向已接受好友创建保险箱分享：保存好友专属 KEM 信封并授予临时零拷贝下载权。",
+        "operationId": "create_vault_share_v1_vault_files__file_id__share_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VaultShareCreateRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultShareItemResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Create Vault Share",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/shares": {
+      "get": {
+        "description": "列出当前用户仍有效的收到/发出保险箱授权；接收方响应包含专属信封。",
+        "operationId": "list_vault_shares_v1_vault_shares_get",
+        "parameters": [
+          {
+            "in": "query",
+            "name": "direction",
+            "required": false,
+            "schema": {
+              "default": "received",
+              "enum": [
+                "received",
+                "sent"
+              ],
+              "title": "Direction",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultShareListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List Vault Shares",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/shares/{grant_id}": {
+      "delete": {
+        "description": "由授权发起者撤销保险箱分享，后续列表与下载立即拒绝。",
+        "operationId": "revoke_vault_share_v1_vault_shares__grant_id__delete",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultShareRevokedResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Revoke Vault Share",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/shares/{grant_id}/content": {
+      "get": {
+        "description": "接收方零拷贝下载原保险箱密文；每次请求实时校验撤销/过期/拉黑/来源状态。",
+        "operationId": "download_vault_shared_content_v1_vault_shares__grant_id__content_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "grant_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Grant Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Range",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Range"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Download Vault Shared Content",
+        "tags": [
+          "storage"
         ]
       }
     },

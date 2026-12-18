@@ -90,6 +90,7 @@ from yusuo_server.modules.chat.schemas import (
 from yusuo_server.modules.realtime.ws_manager import RealtimeHub
 from yusuo_server.modules.sandbox.service import SandboxService, split_terminal_command
 from yusuo_server.modules.storage.models import AttachmentStatus, ChatAttachment
+from yusuo_server.modules.storage.vault_service import revoke_grants_between_users
 from yusuo_server.modules.sync.service import SyncService
 from yusuo_server.modules.users.models import User, UserStatus
 
@@ -515,7 +516,12 @@ class ChatService:
         existing = await self._session.get(UserBlock, (blocker_id, target_user_id))
         if existing is None:
             self._session.add(UserBlock(blocker_id=blocker_id, blocked_id=target_user_id))
-            await self._session.commit()
+        await revoke_grants_between_users(
+            self._session,
+            user_a=blocker_id,
+            user_b=target_user_id,
+        )
+        await self._session.commit()
         return BlockStatusResponse(target_user_id=target_user_id, blocked=True)
 
     async def unblock_user(

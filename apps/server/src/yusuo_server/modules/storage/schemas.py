@@ -16,6 +16,8 @@ from pydantic import BaseModel, Field, field_validator
 from yusuo_server.modules.storage.models import AttachmentKind
 
 UploadStrategy = Literal["single", "multipart"]
+VaultEnvelopeVersion = Literal["x25519-mlkem768-v1"]
+VaultShareDirection = Literal["received", "sent"]
 WatermarkLevel = Literal[
     "normal",
     "warning_70",
@@ -169,6 +171,69 @@ class DeleteDriveFileResponse(BaseModel):
     status: str
     physically_deleted: bool
     freed_quota_bytes: int
+
+
+class VaultOwnerEnvelopeResponse(BaseModel):
+    """仅返回给保险箱文件所有者的本地解封信封（绝不由通用文件列表暴露）。"""
+
+    file_id: uuid.UUID
+    envelope_version: VaultEnvelopeVersion
+    envelope_b64: str
+
+
+class VaultShareCreateRequest(BaseModel):
+    """为指定好友重新封装 DEK 并创建临时免口令分享授权。"""
+
+    recipient_user_id: uuid.UUID
+    envelope_b64: str = Field(
+        ...,
+        min_length=86,
+        max_length=8192,
+        description="客户端用好友混合 KEM 公钥重新封装的 DEK 信封（标准 Base64）",
+    )
+    envelope_version: VaultEnvelopeVersion = "x25519-mlkem768-v1"
+    ttl_seconds: int = Field(
+        default=86_400,
+        ge=3_600,
+        le=604_800,
+        description="授权有效期（1 小时至 7 天）",
+    )
+
+
+class VaultShareItemResponse(BaseModel):
+    """保险箱分享授权元数据与接收方专属信封（不暴露任何对象存储物理 Key）。"""
+
+    id: uuid.UUID
+    file_id: uuid.UUID
+    file_name: str
+    file_size_bytes: int
+    grantor_id: uuid.UUID
+    recipient_id: uuid.UUID
+    envelope_version: str
+    envelope_b64: str | None = Field(
+        default=None,
+        description="仅接收方响应返回；用它配合自身 KEM 私钥解封 DEK",
+    )
+    download_endpoint: str | None = Field(
+        default=None,
+        description="仅接收方有效授权返回原密文的零拷贝流式下载端点",
+    )
+    created_at: datetime
+    expires_at: datetime
+
+
+class VaultShareListResponse(BaseModel):
+    """当前用户有效保险箱分享授权列表。"""
+
+    direction: VaultShareDirection
+    items: list[VaultShareItemResponse]
+
+
+class VaultShareRevokedResponse(BaseModel):
+    """撤销分享授权后的最小响应。"""
+
+    id: uuid.UUID
+    revoked_at: datetime
 
 
 class ChatAttachmentInitRequest(BaseModel):
