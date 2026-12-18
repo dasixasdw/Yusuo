@@ -1829,6 +1829,16 @@ async fn publish_no_clobber(
         let candidate = sanitize_file_name(&candidate)
             .map_err(|_| CoreError::Conflict("无法为不覆盖发布生成安全的候选文件名".to_string()))?;
         let final_path = root.join(&candidate);
+        #[cfg(target_os = "android")]
+        {
+            // WHY: Android SELinux 禁止 linkat/hard_link（EACCES os error 13）；先检存在再同目录原子 rename。
+            if tokio::fs::try_exists(&final_path).await.unwrap_or(false) {
+                continue;
+            }
+            tokio::fs::rename(temp_path, &final_path).await?;
+            return Ok(candidate);
+        }
+        #[cfg(not(target_os = "android"))]
         match tokio::fs::hard_link(temp_path, &final_path).await {
             Ok(()) => {
                 if let Err(err) = tokio::fs::remove_file(temp_path).await {

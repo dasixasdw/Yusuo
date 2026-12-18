@@ -1049,17 +1049,33 @@ impl PartialOutput {
         if self.file.is_some() {
             return Err(vault_crypto_error("临时输出文件尚未关闭"));
         }
-        // SECURITY: `rename` 在 Windows/Unix 上都会覆盖竞争出现的目标文件，不满足“拒绝覆盖”。
-        // 同目录硬链接是原子且绝不替换已存在目标；成功后再移除临时名，保留 no-clobber 语义。
-        match fs::hard_link(&self.temp_path, &self.final_path) {
-            Ok(()) => {}
-            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+        #[cfg(target_os = "android")]
+        {
+            // WHY: Android SELinux 禁止 linkat/hard_link（EACCES os error 13）；同目录先检后原子 rename。
+            if self.final_path.exists() {
                 return Err(CoreError::Validation(format!(
                     "输出路径在写入期间被其他进程创建，拒绝覆盖：{}",
                     self.final_path.display()
                 )));
             }
-            Err(error) => return Err(error.into()),
+            fs::rename(&self.temp_path, &self.final_path)?;
+            self.committed = true;
+            return Ok(());
+        }
+        #[cfg(not(target_os = "android"))]
+        {
+            // SECURITY: `rename` 在 Windows/Unix 上都会覆盖竞争出现的目标文件，不满足“拒绝覆盖”。
+            // 同目录硬链接是原子且绝不替换已存在目标；成功后再移除临时名，保留 no-clobber 语义。
+            match fs::hard_link(&self.temp_path, &self.final_path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                    return Err(CoreError::Validation(format!(
+                        "输出路径在写入期间被其他进程创建，拒绝覆盖：{}",
+                        self.final_path.display()
+                    )));
+                }
+                Err(error) => return Err(error.into()),
+            }
         }
         self.committed = true;
         // 目标已原子出现；临时名清理失败不应误报为“未生成输出”，但 guard 不再删除目标。
@@ -1585,20 +1601,38 @@ fn write_new_private_file(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         return Err(error.into());
     }
     drop(file);
-    // SECURITY: 先完整写盘再原子 hard-link 发布，避免其他进程读到半截 current.json/公钥/私钥。
-    match fs::hard_link(&staged_path, path) {
-        Ok(()) => {
+    #[cfg(target_os = "android")]
+    {
+        // WHY: Android SELinux 禁止 linkat/hard_link（EACCES os error 13）；同目录原子 rename。
+        if path.exists() {
             let _ = fs::remove_file(&staged_path);
+            return Err(CoreError::Conflict(format!(
+                "密钥库文件在写入期间被其他进程创建，拒绝覆盖：{}",
+                path.display()
+            )));
         }
-        Err(error) => {
+        if let Err(error) = fs::rename(&staged_path, path) {
             let _ = fs::remove_file(&staged_path);
-            if error.kind() == std::io::ErrorKind::AlreadyExists {
-                return Err(CoreError::Conflict(format!(
-                    "密钥库文件在写入期间被其他进程创建，拒绝覆盖：{}",
-                    path.display()
-                )));
-            }
             return Err(error.into());
+        }
+    }
+    #[cfg(not(target_os = "android"))]
+    {
+        // SECURITY: 先完整写盘再原子 hard-link 发布，避免其他进程读到半截 current.json/公钥/私钥。
+        match fs::hard_link(&staged_path, path) {
+            Ok(()) => {
+                let _ = fs::remove_file(&staged_path);
+            }
+            Err(error) => {
+                let _ = fs::remove_file(&staged_path);
+                if error.kind() == std::io::ErrorKind::AlreadyExists {
+                    return Err(CoreError::Conflict(format!(
+                        "密钥库文件在写入期间被其他进程创建，拒绝覆盖：{}",
+                        path.display()
+                    )));
+                }
+                return Err(error.into());
+            }
         }
     }
     Ok(())

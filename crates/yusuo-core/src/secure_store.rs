@@ -237,6 +237,23 @@ fn write_new_private_atomic(path: &Path, bytes: &[u8]) -> CoreResult<()> {
         return Err(error.into());
     }
     drop(file);
+    #[cfg(target_os = "android")]
+    {
+        // WHY: Android SELinux (untrusted_app) 禁止 linkat/hard_link（会返回 EACCES os error 13）；
+        // 调用方已持有 SecretLock 并在上方检查过 path.exists()，此处改用同目录原子 rename。
+        if path.exists() {
+            let _ = fs::remove_file(&staged_path);
+            return Err(CoreError::Conflict(format!(
+                "安全存储文件已存在：{}",
+                path.display()
+            )));
+        }
+        fs::rename(&staged_path, path).map_err(|error| {
+            let _ = fs::remove_file(&staged_path);
+            CoreError::from(error)
+        })
+    }
+    #[cfg(not(target_os = "android"))]
     match fs::hard_link(&staged_path, path) {
         Ok(()) => {
             let _ = fs::remove_file(&staged_path);
