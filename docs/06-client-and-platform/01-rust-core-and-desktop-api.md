@@ -1,6 +1,6 @@
 # 06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API
 
-> **实现进展（2026-12-18）**：桌面本地 API 已新增进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`），精确 scope 在 REST 与 `/mcp` 写/读工具调用前强制校验，Owner-only 管理 API 与 CLI 签发/撤销/离线验证已落地。旧 `server.json` 随机令牌仍为全权限 Owner；Tauri 弹窗和 OS Keystore 持久签发未完成。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+> **实现进展（2026-12-18）**：桌面本地 API 已新增进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`），精确 scope 在 REST 与 `/mcp` 写/读工具调用前强制校验，Owner-only 管理 API 与 CLI 签发/撤销/离线验证已落地。旧 `server.json` 随机令牌仍为全权限 Owner；Tauri 弹窗和 OS Keystore 持久签发未完成。Rust Core 另已新增量子保险箱客户端密码模块与 `yusuo vault keygen/encrypt/decrypt/rewrap` 离线 CLI：X25519+ML-KEM-768 信封、4 MiB 分块 AES-256-GCM、Windows 当前用户 DPAPI 私钥保护（非 Windows 暂为 0600 回退），尚未接入云端上传/分享命令或 Tauri UI。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
 
 ## 一、定位与核心设计
 
@@ -70,7 +70,7 @@ flowchart TB
 | **抗量子算法 FFI** | `openhitls-sys`（自建薄 C FFI 绑定） | 调用 `openHiTLS + PQCP` 的 `X25519 + Polar-LAC` TLS、`ML-DSA-65`、`ML-KEM-768`、`SLH-DSA` |
 | **P2P 局域网/公网直连** | `quinn`（QUIC）+ `mdns-sd` | 无服务器局域网高速互通与 STUN 打洞直连 |
 | **桌面本地服务** | `axum` + `tower`（仅桌面编译 feature `desktop-api`） | 提供 `127.0.0.1` HTTP API、SSE 与内置 MCP Server |
-| **系统安全存储** | `keyring`（DPAPI / Keychain）+ iOS/Android 平台桥接 | 保护设备私钥与能力令牌签发私钥 |
+| **系统安全存储** | `yusuo-platform`：Windows DPAPI 当前用户已实现；Keychain/iOS/Android Keystore 待接入 | 当前保护 Vault KEM 主私钥；设备身份私钥与能力令牌签发私钥仍未迁移，非 Windows 暂为 0600 文件回退 |
 
 ### 2. 客户端 UI 框架正式选型（已锁定：**Tauri v2 统一桌面端 + 移动端**）
 - **最终决策**：采用 **Tauri v2（Rust + TypeScript + Vite）** 一体化架构同时支撑桌面端（Windows / macOS / Linux）与移动端（Android / iOS）。
@@ -111,10 +111,15 @@ yusuo chat list --json
 yusuo chat send <conversation_id> "构建完成"
 yusuo search "部署脚本" --json
 yusuo files upload ./report.pdf --vault
+yusuo --json vault keygen --data-dir .\vault-data --public-out .\vault-pub.json
+yusuo --json vault encrypt .\report.pdf --output .\report.yvlt --envelope-out .\owner-envelope.json --data-dir .\vault-data
+yusuo --json vault decrypt .\report.yvlt --envelope .\owner-envelope.json --output .\report.restored.pdf --data-dir .\vault-data
+yusuo --json vault rewrap --envelope .\owner-envelope.json --recipient-public-key .\bob-vault-pub.json --expected-recipient-fingerprint <64位hex> --output .\bob-envelope.json
 yusuo sandbox shell <group_id> [--pair [name] | --watch [name]]
 yusuo sandbox proxy <group_id>                 # OpenSSH ProxyCommand (VS Code / Cursor Remote-SSH)
 yusuo serve --headless
 ```
+- **说明**：上面 `files upload --vault` 仍是规划中的云端联动入口；当前实际可运行的是纯离线 `vault` 文件命令（不读取 `server.json`、不需要登录），`encrypt` 产物需要按既有 HTTP 上传 API 另行提交。`vault rewrap` 强制比对经可信渠道核实的接收方指纹；`peer_cache`/公钥目录与桌面上传 UI 尚未实现。
 - **桌面端一键唤起本地终端**：桌面界面点击群组「在本地终端打开」，Windows 默认拉起 `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`（无 Windows Terminal 时回退 `pwsh.exe`），macOS 拉起 Terminal.app / iTerm2。
 
 ### 4. 内置 MCP Server 工具清单（面向 Antigravity / Cursor 等 AI Agent）

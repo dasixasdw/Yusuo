@@ -1,9 +1,9 @@
-# Stage 9 进展记录：真实混合验签与 `.yusuo-proof` 离线验真基础（2026-12-18）
+# Stage 9 进展记录：真实混合验签、`.yusuo-proof` 离线验真与量子保险箱客户端加密（2026-12-18）
 
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
-> `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备安全区密钥迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
-> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌** 与 **E2EE/沙箱失败关闭加固**（第五节表格保留最初审计状态，最新状态以第八至十一节为准）。
+> `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备身份安全区迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
+> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌**、**E2EE/沙箱失败关闭加固** 与 **量子保险箱客户端真实分块加密/混合 KEM 信封**（第五节表格保留最初审计状态，最新状态以第八至十二节为准）。
 
 ## 一、推进背景与审计发现
 
@@ -133,9 +133,9 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | `openHiTLS + PQCP` `:8443` 混合 TLS 网关 | **未完成** | 尚无网关部署代码、证书 `inotify` 热重载、共享 Caddy 证书、真实 `X25519 + Polar-LAC` ClientHello 或 Wireshark 验收 |
 | 标准 `:443` X25519MLKEM768 网关实测 | 未完成 | 本轮未部署 Caddy / 未抓包；不能把 TLS1.3 配置档名称当作握手实测 |
 | 客户端双 TLS 栈与安全切换 | 部分骨架 | 未接入真实 Polar-LAC TLS 栈；未验证 3 秒端口探测、降级阻断、旧连接/旧令牌即时失效及一键新信道重登 |
-| ML-DSA-65 设备身份全量激活 | **部分完成** | 服务端真实验签已启用、Rust 签名原语已完成；`YusuoCore::ensure_device_identity` 仍是结构占位，尚未接入 Windows DPAPI/TPM、macOS/iOS Keychain、Android Keystore；扫码背书/高危审计/Rust 客户端自动签名链路未端到端联调；未使用 openHiTLS |
+| ML-DSA-65 设备身份全量激活 | **部分完成** | 服务端真实验签已启用、Rust 签名原语已完成；`YusuoCore::ensure_device_identity` 仍是结构占位。第十二节新增的 Windows DPAPI 适配层当前只保护 **Vault KEM 主私钥**，尚未迁移设备身份私钥到 Windows DPAPI/TPM、macOS/iOS Keychain、Android Keystore；扫码背书/高危审计/Rust 客户端自动签名链路未端到端联调；未使用 openHiTLS |
 | Release `SHA256SUMS` ML-DSA 签名与更新器验签 | 未完成 | 无发布签名、更新器强制验签或移除伪造签名测试 |
-| #1 量子保险箱与免口令分享 | **部分完成** | 后续增量已实现服务端信封回读、好友专属信封 broker、撤销/过期/拉黑/删除闭环与零拷贝 Range 下载；4 MiB 分块 AES-256-GCM、真实客户端 KEM 信封生成/解封与客户端 UI/CLI 仍未实现，不计作 #1 完整验收 |
+| #1 量子保险箱与免口令分享 | **部分完成（密码核心已落地，产品闭环未完成）** | 已实现服务端信封回读/好友专属信封 broker/撤销/拉黑/删除闭环/零拷贝 Range 下载，以及第十二节的客户端 1292B X25519+ML-KEM-768 信封、4 MiB 分块 AES-256-GCM、Windows DPAPI 私钥保护与离线 CLI；尚未接入云端上传/下载/分享命令、Tauri UI、公钥目录/`peer_cache` 与跨设备恢复，不计作 #1 完整验收 |
 | #3 安全面板 / 量子安全纹 / 握手测速 | 仅旧状态骨架 | 无实际 P2P 路径指标、无真实协商组 UI、无双方公钥指纹与物理核验状态、无并行冷握手测速 |
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
 | #6 本地 API 抗量子能力令牌 | **部分完成** | 后续增量已实现进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope 强制、实时撤销、CLI 签发/列表/撤销/离线自验签；尚未接入 Tauri 授权弹窗、平台 Keystore 持久签发密钥、插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
@@ -177,7 +177,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
   - `GET /v1/vault/shares/{grant_id}/content`：仅接收方；每次实时重验授权、来源文件 active、双方未拉黑、发起方可用，再经既有流式代理读取**同一 object_key 原密文**，支持 Range，不执行 `CopyObject`、不新增配额占用。
 - **上传/生命周期加固**：
   - `is_vault=true` 必须提供合法信封；非保险箱文件拒绝携带信封；信封不合法、全零或超限拒绝。
-  - 保险箱上传禁用 SHA-256 秒传及同 Key 覆盖，每次生成独立 `/vault/<uuid>/blobs/...` 对象 Key，避免 AES-GCM AAD 绑定 `file_id` 时新 ID 无法解旧密文。
+- 保险箱上传禁用 SHA-256 秒传及同 Key 覆盖，每次生成独立 `/vault/<uuid>/blobs/...` 对象 Key。客户端 v1 实际以客户端生成的 `vault_id` 作为 AAD（见第十二节），不绑定服务端 `file_id`；因此服务端无需为了 AAD 二次改 ID，但保留独立对象 Key 避免同 SHA 对象复用歧义。
   - 软删除、永久删除、到期回收站清理均在**同一事务**撤销相关授权；恢复 active 不会复活已撤销授权。
   - 拉黑双方任一方向时永久撤销双方现存保险箱授权，解除拉黑不能复活旧授权；授权后新拉黑同样阻断读取。
   - JSON 信封/授权响应携带 `Cache-Control: private, no-store`；原密文下载保留 `attachment`、`nosniff` 与 `private, no-store`。
@@ -197,8 +197,8 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 ### 3. 仍然缺失的 #1 边界
 
 - 服务端对信封是零知识的：它不能证明信封真的封装了对应 DEK，也不能证明上传字节确为密文；这些只能由可信客户端验证。
-- 客户端 4 MiB 分块 AES-256-GCM、每块 nonce/AAD 规则、真实 X25519 + ML-KEM-768 信封生成/解封、好友混合 KEM 公钥目录与二维码指纹核验、CLI/UI 操作均尚未实现；当前测试使用不透明测试密文/信封，不代表真实保险箱加密已验收。
-- 因此状态为“#1 服务端授权/密文代理部分完成”，不能宣称量子保险箱或免口令加密分享全链路交付。
+- 服务端 broker 本身仍只处理不透明信封/密文；客户端 4 MiB 分块 AES-256-GCM、真实 X25519 + ML-KEM-768 信封生成/解封与离线 CLI 已于第十二节补齐，但云端上传/下载/分享命令、Tauri UI、好友混合 KEM 公钥目录与二维码指纹核验仍未实现。
+- 因此状态为“#1 服务端授权/密文代理 + 客户端密码核心部分完成”，不能宣称量子保险箱或免口令加密分享全链路交付。
 
 ## 九、后续增量：桌面本地 API 抗量子能力令牌（2026-12-18）
 
@@ -273,3 +273,132 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 - 上游存在 Windows MinGW 构建路径，但受限于上述 TLS 组缺口，**本轮没有把普通 TLS/仅 MLKEM768 代理冒充成 `:8443 X25519 + Polar-LAC` 网关**，也没有伪称 Wireshark 抓到 Polar-LAC。规范目标若继续坚持该私有实验组，需要额外开发并安全审计 openHiTLS/PQCP 的 TLS KeyShare、HKDF 组合、证书/密钥调度与互操作测试，属于尚未启动的实质性研发，不能由部署配置替代。
 
 因此 Stage 9 出口验收的 `:8443 X25519 + Polar-LAC`、Wireshark 抓包、500 MB 断外网局域网 QUIC、VS Code Remote-SSH 真实接入仍全部保留为未完成边界。
+
+## 十二、后续增量：量子保险箱客户端真实分块加密与混合 KEM 信封（2026-12-18）
+
+### 1. 已交付
+
+- **核心模块**：新增 `crates/yusuo-core/src/vault.rs`（含 `src/vault/tests.rs`）与独立平台适配 crate `crates/yusuo-platform`；CLI 新增 `yusuo vault` 离线子命令。密码原语使用 `aws-lc-rs 1.19` 的 X25519、FIPS 203 ML-KEM-768、HKDF-SHA256 与 AES-256-GCM，`zeroize 1.9` 擦除本模块持有的 DEK、KEM 私钥副本与共享秘密；没有回退到结构占位或自研密码算法。
+- **服务端无关的客户端保护**：服务端继续只保存不透明信封与密文；`DEK`、`base_nonce`、X25519/ML-KEM 私钥均不出现在上传 JSON、服务端日志、CLI 报告或能力/审计载荷中。
+
+#### 1.1 KEM 信封（`x25519-mlkem768-v1`，固定 1292B）
+
+二进制布局（整数均为大端）：
+
+```text
+magic "YUSUVEN1"(8) | version u16=1 | suite u16=1 | recipient_fp(32) |
+vault_id(16) | ephemeral_x25519_pub(32) | mlkem768_ct(1088) |
+wrap_nonce(12) | AES-256-GCM wrapped payload(100)
+```
+
+- **混合 KEM**：每次封装生成新的临时 X25519 密钥并封装到接收方 X25519 公钥，同时对接收方 ML-KEM-768 公钥执行真实 `encapsulate`；两个 32B 共享秘密拼接为 64B IKM，经 HKDF-SHA256 派生 32B 包装密钥。
+- **域分离与绑定**：HKDF salt 为 `YUSUO-VAULT-KEM-SALT-V1| || recipient_fp || vault_id`，info 为 `YUSUO-VAULT-WRAP-KEY-V1| || 信封前缀(1192B)`；AES-256-GCM 的 AAD 是整个 1192B 前缀。因此更换接收方指纹、`vault_id`、临时公钥、ML-KEM 密文或 nonce 都会导致解封失败。
+- **被封装机密载荷**：`DEK(32) || base_nonce(12) || plaintext_size u64(8) || plaintext_sha256(32)` 共 84B，再加 16B GCM 标签为 100B；这些元数据随信封一起被 AEAD 认证，不能由服务端篡改。
+- **公钥指纹**：`SHA-256("YUSUO-VAULT-KEM-PUB-V1|" || x25519_public_key || mlkem768_public_key)`，输出 64 位小写十六进制。公开公钥 JSON 包 `yusuo-vault-kem-public` 严格限制字段、版本、算法、长度、规范 Base64 与内部指纹一致性。
+- **解封校验顺序**：先按信封内 32B 指纹从本机密钥库选择私钥（绝不回退 active 密钥）→ 解析固定长度/魔数/版本/套件/非零关键字段 → X25519 协商与 ML-KEM 解封装 → HKDF → AES-GCM 验证整段前缀并解出 84B 机密载荷。
+- 这一实现以真实 X25519 + ML-KEM-768 与 HKDF-SHA256/AES-256-GCM 替代了文档最初“将 DEK 直接存 `vault_envelopes` 表”的简化描述；当前 owner 信封落在 `drive_files.vault_envelope`，接收方专属信封落在 `vault_share_grants.envelope`，无需额外表。
+
+#### 1.2 4 MiB 分块密文与 AAD 设计（明确偏离原 `file_id` 口径）
+
+密文文件头固定 70B：
+
+```text
+magic "YUSUVLT1"(8) | version u16=1 | chunk_size u32=4194304 |
+vault_id(16) | plaintext_size u64 | plaintext_sha256(32)
+```
+
+每个明文块最多 4 MiB，输出为该块明文后追加 16B GCM 标签；总密文长度为 `70 + plaintext_size + 16 * ceil(plaintext_size / 4MiB)`。空文件合法，为 70B 头且 0 个分块。
+
+- **块 nonce**：`nonce = base_nonce XOR (chunk_index as u64 BE 右对齐到 nonce 的后 8 字节)`；96-bit nonce 在同一随机 256-bit DEK 生命周期内对块序号唯一。
+- **块 AAD**：`"YUSUO-VAULT-CHUNK-AAD-V1|" || vault_id(16) || chunk_index u64 || is_final u8 || chunk_plaintext_len u32 || plaintext_size u64 || plaintext_sha256(32)`。同一明文块在不同序号、不同 `is_final`、不同总长/摘要或不同 `vault_id` 下均不能通过认证，防块重排、复制、截断、末尾拼接与跨文件替换。
+- **为何不绑定服务端 `file_id`**：服务端 `file_id` 在上传初始化时才生成，而客户端必须在该请求中提交已封装 DEK 的 owner 信封与密文；若 AAD 等到拿到 `file_id` 后再绑定会形成鸡生蛋问题。v1 改为绑定客户端在加密前随机生成的 `vault_id`，并让信封 AEAD 认证同一 `vault_id`；服务端仍禁止保险箱秒传与对象复用。该选择已同步修正 `drive_service.py`/`vault_service.py` 注释；物理文件名不参与 AAD，服务端仍可见改名。
+- **两遍流式加密**：先流式计算明文长度/SHA-256，再逐块加密并复核长度、末块与摘要；内存仅保留一个小块，不随文件大小增长。加密中途输入变化即中止，同目录临时文件清理后不产生输出。
+- **解密失败关闭**：先解封信封并核对文件实际长度与 `70 + plaintext + 16*chunks`；再核对密文头与已认证信封元数据；逐块 AEAD 后校验精确块长、明文总长与 SHA-256。任何一比特密文/标签/头/信封篡改、块重排、截断、追加、错误密钥或不匹配元数据均返回错误，临时文件删除，不创建明文输出。输出发布使用同目录硬链接的原子 no-clobber 语义（不使用会覆盖目标的 `rename`）；即使目标在检查后被另一进程创建，也拒绝覆盖、保留对方文件并清理临时文件。解密明文块采用 `Zeroizing` 缓冲并在写盘后立即擦除。
+
+#### 1.3 本机 KEM 密钥库与 Windows DPAPI
+
+- 路径：`<data_dir>/vault/keys/`；`current.json` 只存格式、版本、算法与当前指纹；`<fingerprint>.public.json` 存公开公钥包；`<fingerprint>.key` 存私钥保护结果；首次生成的瞬态锁为 `.keygen.lock`。
+- **Windows 真实验证**：`yusuo-platform` 以最小 FFI 封装 `CryptProtectData` / `CryptUnprotectData`，使用当前 Windows 用户作用域与固定应用域熵，禁止 UI 提示；DPAPI 分配的缓冲区经 RAII 释放并在释放前擦除明文。`yusuo-platform` 是 workspace `unsafe_code = "forbid"` 的显式受审计例外（crate 内为 `deny`，`unsafe` 仅在 DPAPI 模块），业务与密码代码仍禁用 `unsafe`。
+- **失败关闭**：Windows 上若 DPAPI 保护/解封失败或发现未受 DPAPI 保护的私钥文件，直接拒绝，不静默降级为明文；当前指针或公钥文件损坏时报告错误而非静默生成新密钥覆盖。
+- **当前公钥必须可用**：`current_public_key()` / `keygen` / CLI `encrypt` 在返回或使用当前公钥前，必须实际解封匹配私钥并比对派生公钥；指针/公钥完好但 `.key` 缺失、损坏或不匹配时拒绝报告 `ready`，避免把新文件封装给永久无法解密的公钥。不采用“缺失就静默轮换新密钥”的行为，以免旧密文失去恢复可能。
+- **并发生成串行化**：`keygen` 先取得 `.keygen.lock` 再读当前指针，并在锁内重查；等待者共享赢家密钥。锁等待把 `AlreadyExists` 与 Windows 释放中锁文件导致的瞬时 `PermissionDenied` 都视为竞争并重试，标记 120 秒以上陈旧锁可回收。密钥文件采用“同目录暂存完整写盘 → 硬链接原子发布”，避免其他进程读到半截 `current.json`/公钥/私钥；失败清理只删除本次调用成功创建的文件，绝不再删除其他进程已发布的 `current.json`。
+- **非 Windows 过渡回退**：Linux/macOS/移动端当前将内部私钥载荷以 `0600` 文件模式保存（目录 `0700`），且明确标注为 `unix-file-mode-0600`；读取/解封前用 `lstat` 校验密钥库目录为当前有效用户（`geteuid`）所有的真实目录且 group/other 无权限（期望 `0700`），私钥为当前用户所有的常规文件、group/other 无权限（期望 `0600`）且不是符号链接；任一不满足即拒绝。**这不是 macOS Keychain、iOS/Android Keystore 或 TPM**，不能据此宣称移动端安全区验收通过；后续可复用 `yusuo-platform` 接入对应平台安全区。
+- **同用户写权限边界**：`current.json` 与公开公钥包没有独立的 DPAPI/MAC 认证；同一 OS 用户下能写密钥目录的恶意进程可替换整套密钥（包括自行生成并 DPAPI 保护的私钥）。DPAPI 保护的是离线磁盘窃取、跨用户读取与密文外泄场景，不是同用户恶意代码隔离或硬件不可导出密钥；密钥目录 ACL 加固与指针认证尚未实现。
+- **不导出私钥**：`keygen` 只写本机保护文件与可选公开公钥包；CLI 报告不含私钥。信封、密钥、公钥包的错误消息不包含秘密值。
+
+#### 1.4 重封装与离线 CLI
+
+```powershell
+# 1) 每个用户在本机生成/读取 KEM 主密钥；公钥包可安全发给好友
+yusuo --json vault keygen --data-dir .\bob-data --public-out .\bob-vault-pub.json
+
+# 2) 加密文件：输出 YUSUO-VAULT v1 密文与 owner 信封 JSON
+yusuo --json vault encrypt .\secret.bin --output .\secret.yvlt `
+  --envelope-out .\owner-envelope.json --data-dir .\alice-data
+
+# 3) 用本机私钥解封自己的信封并恢复明文
+yusuo --json vault decrypt .\secret.yvlt --envelope .\owner-envelope.json `
+  --output .\restored.bin --data-dir .\alice-data
+
+# 4) 解封自己的 owner 信封，把同一 DEK 重新封装给好友公钥（不重新加密密文）
+yusuo --json vault rewrap --envelope .\owner-envelope.json `
+  --recipient-public-key .\bob-vault-pub.json `
+  --expected-recipient-fingerprint <经可信渠道核实的64位hex> `
+  --output .\bob-envelope.json --data-dir .\alice-data
+
+# 5) Bob 收到同一份密文 + 自己的专属信封后，用 Bob 私钥解密
+yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
+  --output .\bob-restored.bin --data-dir .\bob-data
+```
+
+- 这些 `vault` 子命令是**纯离线文件工具**：不读 `server.json`、不启动 Core、不联网、不要求登录；`--data-dir` 只定位本机密钥库。
+- `rewrap` 强制要求 `--expected-recipient-fingerprint` 并重算公钥包指纹；仅比对 `recipient.fingerprint_sha256_hex()` 与参数。它防止在可信渠道获得指纹后，被错误/掉包的公钥包静默重封装。当前公钥包本身尚未用 ML-DSA-65 签名。
+- **CLI 输出顺序**：`encrypt` 先把密文完整写入同目录隐藏暂存文件，再把 owner 信封原子发布到最终路径，最后用 no-clobber 原子发布密文；信封写入/发布失败会清理暂存密文，密文发布遇到竞争目标时会清理本次发布的信封。CLI 的所有新建输出（含 `public-out`/`rewrap`）均为“完整暂存 → 原子 no-clobber 发布”，不会覆盖已存在文件。若进程直接崩溃，仍可能留下孤儿信封或 `.staged` 文件，但不会留下“已发布最终密文而 owner 信封尚未落盘”的不可恢复窗口；两个文件不是跨文件事务。
+- 免口令分享的密码学部分已具备：A 重封装后只需把 `bob-envelope.json` 中的 `envelope_b64` 提交给现有 `POST /v1/vault/files/{file_id}/share`；B 下载同一原密文并用自己私钥解封。**注意：本轮尚未把 `vault encrypt/rewrap` 与真实云端上传/分享 API 或桌面 UI 串起来**；CLI 也不会自动把本地产物上传，服务端授权 broker 行为本轮未改。
+
+### 2. 自动化与真实进程验证
+
+- Rust workspace 本机 Windows 全量：**44 passed**（core **34**、CLI **6**、client **3**、platform **1**；原 31 + 新增 13）；Linux CI 还会运行 1 个 `cfg(unix)` 权限回退测试（共 45）。`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features --offline` 均通过；另用 Android NDK 27 对 `aarch64-linux-android` 执行 `cargo clippy -p yusuo-core --lib --tests -- -D warnings`，验证非 Windows/Unix 分支与测试可编译。
+- 新增/扩展 `vault::tests`（Windows 10 个、Linux 11 个）与 CLI 测试覆盖：
+  1. 公钥包严格解析、错误格式/算法/版本/长度/未知字段/内部指纹不一致拒绝；
+  2. 私钥载荷往返与错误魔数/截断拒绝；
+  3. 信封往返、错误接收方、对魔数/版本/套件/指纹/`vault_id`/临时公钥/ML-KEM 密文/nonce/载荷首尾逐区域翻转 1 bit、截断/扩展/非规范 Base64 均拒绝；
+  4. 0B、1B、4 KiB、4 MiB−1、4 MiB、4 MiB+1、8 MiB+17 边界往返；同明文两次加密的 `vault_id`/信封/密文均不同；
+  5. 8 MiB+17 三块密文的位翻转、末标签翻转、截断、追加、前两块等长密文交换、密文头 `vault_id`/长度/摘要改写、信封 `vault_id` 改写、错误私钥均拒绝且无明文输出/无 `.partial` 残留；输出已存在不覆盖、输入输出同路径拒绝；
+  6. 同一密文重封装给 Bob 后 Bob 可解密、Alice 不能解 Bob 信封、重封装不改密文、不能拿 Bob 信封再用 Alice 私钥重封；
+  7. 密钥库幂等/重开恢复/指纹大小写、Windows DPAPI 文件头且不含原始私钥载荷、损坏私钥与损坏当前指针失败关闭；当前指针与公钥完好但匹配私钥缺失时，`current_public_key`/`ensure_current_key` 均失败而非返回 `ready`；
+  8. 并发 `keygen`：8 个线程在同一密钥库竞争，全部得到同一指纹、当前密钥可解封、锁与临时文件清理完毕；
+  9. 原子 no-clobber：`PartialOutput` 在暂存后模拟目标被竞争创建，提交失败且保留目标哨兵、无 `.partial` 残留；CLI 输出 helper 同样验证目标竞争不被覆盖、无 `.staged` 残留；
+  10. Unix 回退（Linux CI 运行）：私钥 `0644`、密钥目录 `0755`、私钥路径被替换为 symlink 均拒绝，恢复 `0600/0700` 后可用；
+  11. Python 独立实现生成的跨语言向量可由 Rust 解封/解密，翻转 Python 密文 1 bit 被拒绝。
+- `yusuo-platform` 新增 Windows DPAPI 往返测试：密文不同于明文、篡改末字节后解封失败、空输入拒绝。
+- CLI 新增命令解析与原子输出 helper 测试，并实测以下离线命令（隔离目录 `target/stage9-vault-cli`，未触碰用户 `%APPDATA%\Yusuo` 或任何既有运行实例）：
+  - Alice/Bob 分别 `keygen`，均报告 `key_protection=windows-dpapi-current-user`，公钥指纹各为 64 位 hex；私钥文件头为 `YUSUO-VAULT-KEYSTORE-V1-DPAPI`。
+  - 4,194,427B 随机明文 → 2 个分块；密文 4,194,529B（`70 + 4,194,427 + 32`）；Alice 解密 `integrity_verified=true` 且 SHA-256/字节一致。
+  - Alice 用自己的 owner 信封重封装给 Bob 指纹后，Bob 用其密钥库解密同一份密文，明文 SHA-256 与原件一致。
+  - 翻转密文 1 bit：退出码 1、无输出文件、报“第 0 个密文分块认证失败”；用 Bob 密钥库解 Alice 信封：退出码 1、无输出；错误 `--expected-recipient-fingerprint`：退出码 1、无输出；输出已存在：退出码 1、原文件哈希未变。
+  - 8 个独立 `yusuo vault keygen` 进程同时冷启动：8/8 成功且输出同一指纹，`current.json` 存在、`.keygen.lock` 已清理；锁定修正后再做 4 轮 × 24 个独立进程冷启动，**96/96 成功**，每轮唯一指纹、`current.json` 存在且无锁/暂存残留。
+  - 删除副本密钥库中的 `.key` 后再次 `keygen`：退出码 1，明确报“当前公钥对应的私钥不可用”，不再返回 `ready`；正常加密后的目录中无 `.staged`/`.partial`/`.keygen.lock` 残留。
+
+#### 跨语言互操作证据（非自洽测试）
+
+- 新增 [Python 独立向量生成/反向验证脚本](../../scripts/stage9_vault_interop.py) 与固定向量 [vault-v1-cross-language.json](../../crates/yusuo-core/tests/data/vault-v1-cross-language.json)。Python 侧使用 `cryptography 51` 的 X25519、ML-KEM-768、HKDF-SHA256、AES-256-GCM，按同一线格式独立实现，不调用 Rust；生成公开测试种子固定、固定向量指纹为 `76c423f3a4a2da592ab25c54c69e3907971bd62b2475754bbd522caff6b11a67`。
+- 因 cryptography 51 的 `private_bytes_raw()` 只返回 64B 种子，而 `aws-lc-rs` 从原始展开私钥（2400B）构造解封装密钥，脚本在生成固定向量时调用本机 OpenSSL 3.6 CLI 读取同一 ML-KEM 私钥的 `dk` 字段，并校验其中内嵌 `ek` 等于 cryptography 公钥，再交由 Rust 解封；Rust 在生成新密钥时另行断言内嵌 `ek` 与 AWS-LC 生成公钥一致。
+- **Python → Rust**：Rust 读取固定向量私钥解封 Python 信封、解密 Python 密文，`integrity_verified=true`，明文/摘要/`vault_id` 与向量一致；翻转该密文 1 bit 被拒绝且无输出。
+- **Rust → Python**：`cargo run -p yusuo-core --example stage9_vault_interop -- <fixture> target/stage9-vault-interop` 用 Rust 对 Python 收件人公钥真实加密；随后脚本 `verify-rust` 用 Python 独立解封/解密并输出 `"verified": true`（本次运行明文 368B、密文 454B、1 块）。详见 [Rust 互操作示例](../../crates/yusuo-core/examples/stage9_vault_interop.rs)。
+
+### 3. 仍缺失的 #1 边界
+
+- **未接入云端/桌面闭环**：没有 `vault upload/download/share` 网络命令或 Tauri 命令/UI；`encrypt`/`rewrap` 产物仍需另行通过既有 HTTP API 上传、取回；未跑真实服务器 + 对象存储 + 两用户端到端验收。服务端公钥目录、`peer_cache` 公钥缓存/物理核验、二维码指纹展示均未实现；当前跨人分享需离线交换公钥包并核验指纹。另：离线 CLI 默认数据目录与 `yusuo serve` 相同（`dirs::data_local_dir()/Yusuo/data`），而 Tauri 客户端当前使用 `app_local_data_dir()`；两者尚未统一，CLI 与桌面 UI 尚不会自动共用同一密钥库，接入时须显式 `--data-dir` 或先统一路径。
+- **崩溃原子性边界**：CLI 通过“暂存密文 → 发布信封 → 发布密文”的顺序与 no-clobber 发布消除了不可恢复的最终密文窗口，但两个文件不构成事务；进程在两步之间被强杀仍可能留下孤儿信封或隐藏 `.staged` 文件，未实现自动清理/journal。`encrypt_file` 单文件输出自身的原子 no-clobber 语义不受此影响。
+- **整文件替换不在 v1 防护内**：`vault_id` 能阻止不同文件的块被拼接，但未锚定到服务端 `file_id`；能同时替换整份密文、密文头与匹配信封的恶意服务端，可把该位置替换为另一个完整有效的保险箱文件而不触发 AEAD 失败。客户端后续应本地 pin `vault_id` + 密文 SHA-256，或使用经签名的文件清单/服务端可信绑定；当前不宣称能检测这种整文件重放。
+- **密钥生命周期有限**：私钥按设备保存，不支持导出/恢复、多设备解锁、密钥轮换 UI 或丢失恢复；Windows 仅当前用户 DPAPI（非 TPM/硬件不可导出密钥，也不隔离同用户恶意进程），非 Windows 仅校验后的 0600 回退；DPAPI 适配层尚未用于 `ensure_device_identity` 或能力令牌签发密钥持久化。设备身份仍是结构占位。
+- **未做性能/耐久验收**：自动化最大 8 MiB+17、真实 CLI 冒烟约 4 MiB；未对 2 GiB 单文件上限或 5 GB 配额做耗时/内存/断点续传实测，解密尚不支持 Range 断点恢复。AAD 未绑定原始文件名/服务器 `file_id`，只绑定 `vault_id` 与内容元数据。
+- **未改变 openHiTLS 边界**：客户端使用 AWS-LC 真实原语，不是 openHiTLS FFI 或 Polar-LAC；不能把本轮计作 `openHiTLS + PQCP` 网关或 FIPS 140 认证模块验收。
+- 因此 #1 状态为“**服务端授权 broker + 客户端密码核心与离线 CLI 部分完成**”；Stage 9 整体仍未通过出口验收。
+
+### 4. 建议的下一增量
+
+1. 将 `vault` 模块接入 `YusuoCore` / 本地 API / Tauri 命令与最小 UI，并增加云端 `upload/download/share` 封装；用本地 FastAPI + LocalDiskStorage 或真实 COS 跑通 Alice/Bob 两用户真实上传、分享、撤销、下载、解密全链路。
+2. 增加服务端/本地 `peer_cache`：发布与获取混合 KEM 公钥包，支持 ML-DSA-65 签名公钥包、首次物理指纹确认、指纹变化告警与二维码展示；阻止中间人替换公钥。
+3. 将 `yusuo-platform` 的 DPAPI 保护扩展到真实设备身份私钥（随后挑战签名/扫码背书/高危审计）与能力令牌签发密钥；为 macOS/iOS/Android 接入各自安全区，禁止在安全区不可用时静默降级。

@@ -19,7 +19,11 @@ reqwest = { version = "0.12", default-features = false, features = ["json", "rus
 serde_json = "1"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "io-std", "io-util", "signal", "time", "sync"] }
 tokio-tungstenite = { version = "0.29", features = ["rustls-tls-webpki-roots"] }
+uuid = { version = "1", features = ["v7"] }
 yusuo-core = { path = "../../crates/yusuo-core", features = ["desktop-api"] }
+
+[dev-dependencies]
+tempfile = "3"
 
 [lints]
 workspace = true

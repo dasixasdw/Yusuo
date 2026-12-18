@@ -53,12 +53,12 @@ CREATE TABLE drive_files (
     is_vault           BOOLEAN NOT NULL DEFAULT FALSE,   -- 是否为量子保险箱零知识密文
     status             VARCHAR(16) NOT NULL
                        CHECK (status IN ('pending', 'active', 'trashed', 'purged')),
-    object_key         TEXT,                             -- users/{uid}/blobs/{sha256}
+    object_key         TEXT,                             -- 普通文件 users/{uid}/blobs/{sha256}；保险箱独立 users/{uid}/vault/{uuid}/blobs/{sha256}
     sha256             CHAR(64),
     mime_type          VARCHAR(128),
     size_bytes         BIGINT NOT NULL DEFAULT 0,        -- 保险箱按密文实际字节计费
     upload_id          TEXT,                             -- COS 分片上传 ID
-    vault_envelope     BYTEA,                            -- X25519+ML-KEM-768 封装的 DEK 信封
+    vault_envelope     BYTEA,                            -- 客户端生成的固定 1292B X25519+ML-KEM-768 信封（含认证元数据）
     trashed_at         TIMESTAMPTZ,                      -- 进回收站时间 (14 天后物理删除)
     created_at         TIMESTAMPTZ NOT NULL DEFAULT NOW(),
     updated_at         TIMESTAMPTZ NOT NULL DEFAULT NOW()

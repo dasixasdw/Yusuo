@@ -12,6 +12,7 @@ pub mod models;
 pub mod proof;
 pub mod storage;
 pub mod sync;
+pub mod vault;
 
 pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::crypto::{

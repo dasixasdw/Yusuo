@@ -1,9 +1,9 @@
-//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / proof verify / sandbox shell & proxy / serve / mcp stdio)。
+//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / vault / proof verify / sandbox shell & proxy / serve / mcp stdio)。
 //! 关键依赖: clap, reqwest, tokio-tungstenite, crossterm, yusuo-core (desktop-api)。
 //! 安全不变量: 所有本地 HTTP 调用从仅当前用户可读的 server.json 读取令牌，绝不通过命令行参数明文传令牌。
 //! 运维关联: PowerShell 7 / Bash 均可通过 `--json` 与 `ConvertFrom-Json` / `jq` 管道无缝自动化。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -22,6 +22,10 @@ use yusuo_core::desktop_api::discovery::{
 use yusuo_core::desktop_api::mcp::{handle_mcp_request, McpJsonRpcRequest};
 use yusuo_core::desktop_api::server::start_local_api_server;
 use yusuo_core::proof::verify_proof_file;
+use yusuo_core::vault::{
+    decrypt_file, encrypt_file, parse_envelope_container, rewrap_envelope, VaultEnvelopeDocument,
+    VaultKeyStore, VaultPublicKey,
+};
 use yusuo_core::{CoreConfig, PlatformKind, YusuoCore};
 
 #[derive(Debug, Parser)]
@@ -74,6 +78,11 @@ enum Commands {
     Capability {
         #[command(subcommand)]
         action: CapabilityAction,
+    },
+    /// 离线量子保险箱：真实 X25519+ML-KEM-768 信封、4 MiB 分块 AES-256-GCM 与接收方重封装。
+    Vault {
+        #[command(subcommand)]
+        action: VaultAction,
     },
     /// 远程办公沙箱：本地全双工 PTY 终端、tmux 结对/围观与 SSH 隧道入口。
     Sandbox {
@@ -168,6 +177,66 @@ enum CapabilityAction {
     },
 }
 
+/// 量子保险箱 v1 的离线文件操作；不读取 server.json、不联网，也不要求已登录。
+#[derive(Debug, Subcommand)]
+enum VaultAction {
+    /// 幂等生成/读取本机保险箱 KEM 主密钥，并可导出公开公钥包供好友重封装信封。
+    Keygen {
+        /// 本机数据目录（默认与 `yusuo serve` 相同的用户数据目录；密钥库位于其 vault/keys 下）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 将可公开分享的 KEM 公钥包写入此文件（绝不包含私钥）。
+        #[arg(long)]
+        public_out: Option<PathBuf>,
+    },
+    /// 流式加密文件为 YUSUO-VAULT v1 密文，并生成仅当前用户可解封的 owner 信封文件。
+    Encrypt {
+        /// 待加密的原始文件。
+        input: PathBuf,
+        /// 输出密文路径（必须不存在，失败不会留下半成品）。
+        #[arg(long)]
+        output: PathBuf,
+        /// 输出 owner 信封 JSON 路径（用于上传时提交 vault_envelope_b64）。
+        #[arg(long)]
+        envelope_out: PathBuf,
+        /// 本机数据目录（定位 vault/keys 密钥库）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 解封 owner/接收方信封并流式解密文件；任一 AEAD、长度或摘要校验失败则不产生明文输出。
+    Decrypt {
+        /// 待解密的 YUSUO-VAULT v1 密文文件。
+        input: PathBuf,
+        /// 信封 JSON/服务端信封响应/裸 Base64；接收方指纹必须与本机密钥库中的私钥匹配。
+        #[arg(long)]
+        envelope: PathBuf,
+        /// 输出明文路径（必须不存在，认证失败不产生文件）。
+        #[arg(long)]
+        output: PathBuf,
+        /// 本机数据目录（定位 vault/keys 密钥库）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+    /// 用本机私钥解封自己的 owner 信封，将同一 DEK 用好友公钥重新封装为专属信封（不重新加密密文）。
+    Rewrap {
+        /// 自己的 owner 信封 JSON/裸 Base64。
+        #[arg(long)]
+        envelope: PathBuf,
+        /// 经可信渠道获得的好友 KEM 公钥包 JSON。
+        #[arg(long)]
+        recipient_public_key: PathBuf,
+        /// 通过可信渠道核实的 64 位接收方公钥指纹；不匹配则拒绝重封装。
+        #[arg(long)]
+        expected_recipient_fingerprint: String,
+        /// 输出接收方专属信封 JSON 路径（必须不存在）。
+        #[arg(long)]
+        output: PathBuf,
+        /// 本机数据目录（定位 vault/keys 密钥库）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+    },
+}
+
 #[derive(Debug, Subcommand)]
 enum SandboxAction {
     /// 连接群组 5 GB 沙箱本地终端；默认独立 shell，--pair 共享 tmux，--watch 只读围观。
@@ -224,6 +293,90 @@ fn print_output(value: &Value, as_json: bool) -> Result<(), Box<dyn std::error::
         println!("{}", serde_json::to_string_pretty(value)?);
     }
     Ok(())
+}
+
+fn resolve_vault_data_dir(
+    data_dir: Option<PathBuf>,
+) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    match data_dir {
+        Some(path) => Ok(path),
+        None => default_data_dir(),
+    }
+}
+
+fn staging_path_for(final_path: &Path, tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
+    let parent = final_path
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    Ok(parent.join(format!(
+        ".yusuo-vault-{tag}-{}.staged",
+        uuid::Uuid::now_v7()
+    )))
+}
+
+/// 将字节写入全新的私有暂存文件；不覆盖已有文件，失败时清理暂存半成品。
+fn write_raw_private_new(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if path.exists() {
+        return Err(format!("暂存文件已存在，拒绝覆盖：{}", path.display()).into());
+    }
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let mut file = options
+        .open(path)
+        .map_err(|error| format!("无法创建输出文件 {}：{error}", path.display()))?;
+    {
+        use std::io::Write as _;
+        if let Err(error) = file.write_all(bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = std::fs::remove_file(path);
+            return Err(format!("写入输出文件 {} 失败：{error}", path.display()).into());
+        }
+    }
+    Ok(())
+}
+
+/// 将已完整写盘的暂存文件原子发布到最终路径；目标已存在时绝不覆盖或删除目标。
+fn publish_new_file_no_clobber(
+    staged_path: &Path,
+    final_path: &Path,
+) -> Result<(), Box<dyn std::error::Error>> {
+    if let Err(error) = std::fs::hard_link(staged_path, final_path) {
+        let _ = std::fs::remove_file(staged_path);
+        if error.kind() == std::io::ErrorKind::AlreadyExists {
+            return Err(format!(
+                "输出文件在写入期间被其他进程创建，拒绝覆盖：{}",
+                final_path.display()
+            )
+            .into());
+        }
+        return Err(format!("发布输出文件 {} 失败：{error}", final_path.display()).into());
+    }
+    let _ = std::fs::remove_file(staged_path);
+    Ok(())
+}
+
+/// 以“暂存完整写入 → 原子 no-clobber 发布”新建私有输出文件，拒绝覆盖已有路径。
+fn write_new_cli_output(path: &Path, bytes: &[u8]) -> Result<(), Box<dyn std::error::Error>> {
+    if path.exists() {
+        return Err(format!("输出文件已存在，拒绝覆盖：{}", path.display()).into());
+    }
+    let staged_path = staging_path_for(path, "output")?;
+    write_raw_private_new(&staged_path, bytes)?;
+    publish_new_file_no_clobber(&staged_path, path)
+}
+
+fn validate_expected_fingerprint(value: &str) -> Result<String, Box<dyn std::error::Error>> {
+    let normalized = value.trim().to_ascii_lowercase();
+    if normalized.len() != 64 || !normalized.bytes().all(|byte| byte.is_ascii_hexdigit()) {
+        return Err("--expected-recipient-fingerprint 必须为 64 位十六进制 KEM 公钥指纹".into());
+    }
+    Ok(normalized)
 }
 
 fn encode_query_component(value: &str) -> String {
@@ -580,6 +733,160 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 )?;
             }
         },
+        Commands::Vault { action } => match action {
+            VaultAction::Keygen {
+                data_dir,
+                public_out,
+            } => {
+                let data_dir = resolve_vault_data_dir(data_dir)?;
+                let store = VaultKeyStore::for_data_dir(&data_dir);
+                let public = store.ensure_current_key()?;
+                let bundle = public.to_bundle();
+                let mut output = json!({
+                    "status": "ready",
+                    "offline_only": true,
+                    "key_protection": store.protection_mode(),
+                    "key_store": store.root().to_string_lossy(),
+                    "fingerprint_sha256": public.fingerprint_sha256_hex(),
+                    "public_bundle": bundle,
+                    "private_key_exported": false,
+                });
+                if let Some(path) = public_out {
+                    let public_bytes = serde_json::to_vec_pretty(&bundle)?;
+                    write_new_cli_output(&path, &public_bytes)?;
+                    output["public_out"] = json!(path.to_string_lossy());
+                }
+                print_output(&output, cli.json)?;
+            }
+            VaultAction::Encrypt {
+                input,
+                output,
+                envelope_out,
+                data_dir,
+            } => {
+                let data_dir = resolve_vault_data_dir(data_dir)?;
+                let store = VaultKeyStore::for_data_dir(&data_dir);
+                let recipient = store
+                    .current_public_key()?
+                    .ok_or("尚未生成保险箱 KEM 密钥；请先运行 `yusuo vault keygen`，再重试加密")?;
+                if output == envelope_out {
+                    return Err("密文输出路径与信封输出路径不能相同".into());
+                }
+                if output.exists() {
+                    return Err(
+                        format!("密文输出文件已存在，拒绝覆盖：{}", output.display()).into(),
+                    );
+                }
+                if envelope_out.exists() {
+                    return Err(format!(
+                        "信封输出文件已存在，拒绝覆盖：{}",
+                        envelope_out.display()
+                    )
+                    .into());
+                }
+                // SECURITY: 先把密文完整写入同目录暂存文件，再原子发布信封，最后无覆盖发布密文；
+                // 避免进程在“最终密文已出现、owner 信封尚未落盘”的窗口崩溃，留下 DEK 仅存于内存的孤儿密文。
+                let staged_output = staging_path_for(&output, "ciphertext")?;
+                let outcome = encrypt_file(&input, &staged_output, &recipient)?;
+                let document = VaultEnvelopeDocument::from_envelope(&outcome.envelope);
+                let envelope_bytes = serde_json::to_vec_pretty(&document)?;
+                if let Err(error) = write_new_cli_output(&envelope_out, &envelope_bytes) {
+                    let _ = std::fs::remove_file(&staged_output);
+                    return Err(error);
+                }
+                if let Err(error) = publish_new_file_no_clobber(&staged_output, &output) {
+                    // 目标在发布前被竞争创建：清理本次已发布的信封与暂存密文，不改动竞争者的输出。
+                    let _ = std::fs::remove_file(&envelope_out);
+                    return Err(error);
+                }
+                print_output(
+                    &json!({
+                        "status": "encrypted",
+                        "offline_only": true,
+                        "key_protection": store.protection_mode(),
+                        "input": input.to_string_lossy(),
+                        "output": output.to_string_lossy(),
+                        "envelope_out": envelope_out.to_string_lossy(),
+                        "report": outcome.report,
+                    }),
+                    cli.json,
+                )?;
+            }
+            VaultAction::Decrypt {
+                input,
+                envelope,
+                output,
+                data_dir,
+            } => {
+                let data_dir = resolve_vault_data_dir(data_dir)?;
+                let store = VaultKeyStore::for_data_dir(&data_dir);
+                let envelope_bytes = std::fs::read(&envelope)
+                    .map_err(|error| format!("无法读取信封文件 {}：{error}", envelope.display()))?;
+                let parsed_envelope = parse_envelope_container(&envelope_bytes)?;
+                let recipient_fingerprint = parsed_envelope.recipient_fingerprint_sha256();
+                let keypair = store.unlock(&recipient_fingerprint)?;
+                let report = decrypt_file(&input, &output, &parsed_envelope, &keypair)?;
+                print_output(
+                    &json!({
+                        "status": "decrypted",
+                        "offline_only": true,
+                        "key_protection": store.protection_mode(),
+                        "input": input.to_string_lossy(),
+                        "output": output.to_string_lossy(),
+                        "report": report,
+                    }),
+                    cli.json,
+                )?;
+            }
+            VaultAction::Rewrap {
+                envelope,
+                recipient_public_key,
+                expected_recipient_fingerprint,
+                output,
+                data_dir,
+            } => {
+                let data_dir = resolve_vault_data_dir(data_dir)?;
+                let store = VaultKeyStore::for_data_dir(&data_dir);
+                let expected_fingerprint =
+                    validate_expected_fingerprint(&expected_recipient_fingerprint)?;
+                let owner_envelope_bytes = std::fs::read(&envelope).map_err(|error| {
+                    format!("无法读取 owner 信封文件 {}：{error}", envelope.display())
+                })?;
+                let owner_envelope = parse_envelope_container(&owner_envelope_bytes)?;
+                let owner_fingerprint = owner_envelope.recipient_fingerprint_sha256();
+                let owner_keypair = store.unlock(&owner_fingerprint)?;
+                let recipient_json =
+                    std::fs::read_to_string(&recipient_public_key).map_err(|error| {
+                        format!(
+                            "无法读取接收方公钥包 {}：{error}",
+                            recipient_public_key.display()
+                        )
+                    })?;
+                let recipient = VaultPublicKey::from_bundle_json(&recipient_json)?;
+                if recipient.fingerprint_sha256_hex() != expected_fingerprint {
+                    return Err(
+                        "接收方公钥包指纹与 --expected-recipient-fingerprint 不一致，拒绝重封装"
+                            .into(),
+                    );
+                }
+                let rewrapped = rewrap_envelope(&owner_envelope, &owner_keypair, &recipient)?;
+                let document = VaultEnvelopeDocument::from_envelope(&rewrapped.envelope);
+                let envelope_bytes = serde_json::to_vec_pretty(&document)?;
+                write_new_cli_output(&output, &envelope_bytes)?;
+                print_output(
+                    &json!({
+                        "status": "rewrapped",
+                        "offline_only": true,
+                        "key_protection": store.protection_mode(),
+                        "vault_id": rewrapped.metadata.vault_id().to_string(),
+                        "recipient_fingerprint_sha256": recipient.fingerprint_sha256_hex(),
+                        "recipient_fingerprint_confirmed": true,
+                        "envelope_out": output.to_string_lossy(),
+                    }),
+                    cli.json,
+                )?;
+            }
+        },
         Commands::Sandbox { action } => {
             let disc = load_discovery(cli.discovery_file)?;
             let client = build_local_http_client()?;
@@ -716,7 +1023,11 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_websocket_url, CapabilityAction, Cli, Commands, ProofAction, SandboxAction};
+    use super::{
+        build_websocket_url, publish_new_file_no_clobber, staging_path_for, write_new_cli_output,
+        write_raw_private_new, CapabilityAction, Cli, Commands, ProofAction, SandboxAction,
+        VaultAction,
+    };
     use clap::Parser;
 
     #[test]
@@ -874,6 +1185,178 @@ mod tests {
             }
             _ => return Err("expected capability verify".into()),
         }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_vault_offline_keygen_encrypt_decrypt_and_rewrap_commands(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let keygen = Cli::try_parse_from([
+            "yusuo",
+            "--json",
+            "vault",
+            "keygen",
+            "--data-dir",
+            "vault-data",
+            "--public-out",
+            "bob-vault-pub.json",
+        ])?;
+        assert!(keygen.json);
+        match keygen.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Keygen {
+                        data_dir,
+                        public_out,
+                    },
+            } => {
+                assert_eq!(data_dir, Some(std::path::PathBuf::from("vault-data")));
+                assert_eq!(
+                    public_out,
+                    Some(std::path::PathBuf::from("bob-vault-pub.json"))
+                );
+            }
+            _ => return Err("expected vault keygen".into()),
+        }
+
+        let encrypt = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "encrypt",
+            "secret.bin",
+            "--output",
+            "secret.yvlt",
+            "--envelope-out",
+            "owner-envelope.json",
+            "--data-dir",
+            "vault-data",
+        ])?;
+        match encrypt.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Encrypt {
+                        input,
+                        output,
+                        envelope_out,
+                        data_dir,
+                    },
+            } => {
+                assert_eq!(input, std::path::PathBuf::from("secret.bin"));
+                assert_eq!(output, std::path::PathBuf::from("secret.yvlt"));
+                assert_eq!(
+                    envelope_out,
+                    std::path::PathBuf::from("owner-envelope.json")
+                );
+                assert_eq!(data_dir, Some(std::path::PathBuf::from("vault-data")));
+            }
+            _ => return Err("expected vault encrypt".into()),
+        }
+
+        let decrypt = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "decrypt",
+            "secret.yvlt",
+            "--envelope",
+            "owner-envelope.json",
+            "--output",
+            "restored.bin",
+        ])?;
+        match decrypt.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Decrypt {
+                        input,
+                        envelope,
+                        output,
+                        data_dir,
+                    },
+            } => {
+                assert_eq!(input, std::path::PathBuf::from("secret.yvlt"));
+                assert_eq!(envelope, std::path::PathBuf::from("owner-envelope.json"));
+                assert_eq!(output, std::path::PathBuf::from("restored.bin"));
+                assert_eq!(data_dir, None);
+            }
+            _ => return Err("expected vault decrypt".into()),
+        }
+
+        let rewrap = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "rewrap",
+            "--envelope",
+            "owner-envelope.json",
+            "--recipient-public-key",
+            "bob-vault-pub.json",
+            "--expected-recipient-fingerprint",
+            "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+            "--output",
+            "bob-envelope.json",
+        ])?;
+        match rewrap.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Rewrap {
+                        envelope,
+                        recipient_public_key,
+                        expected_recipient_fingerprint,
+                        output,
+                        ..
+                    },
+            } => {
+                assert_eq!(envelope, std::path::PathBuf::from("owner-envelope.json"));
+                assert_eq!(
+                    recipient_public_key,
+                    std::path::PathBuf::from("bob-vault-pub.json")
+                );
+                assert_eq!(
+                    expected_recipient_fingerprint,
+                    "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+                );
+                assert_eq!(output, std::path::PathBuf::from("bob-envelope.json"));
+            }
+            _ => return Err("expected vault rewrap".into()),
+        }
+
+        // rewrap 必须显式给出经可信渠道核实的接收方指纹，不能省略后静默信任下载公钥。
+        assert!(Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "rewrap",
+            "--envelope",
+            "owner-envelope.json",
+            "--recipient-public-key",
+            "bob-vault-pub.json",
+            "--output",
+            "bob-envelope.json",
+        ])
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vault_output_helpers_publish_atomically_and_never_clobber_a_racing_file(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempfile::tempdir()?;
+        let output = dir.path().join("result.json");
+        write_new_cli_output(&output, b"first")?;
+        assert_eq!(std::fs::read(&output)?, b"first");
+        assert!(write_new_cli_output(&output, b"second").is_err());
+        assert_eq!(std::fs::read(&output)?, b"first");
+
+        // 模拟“检查目标不存在之后、发布之前”另一个进程写入最终路径：不得覆盖。
+        let raced = dir.path().join("raced.json");
+        let staged = staging_path_for(&raced, "test")?;
+        write_raw_private_new(&staged, b"ours")?;
+        std::fs::write(&raced, b"theirs")?;
+        assert!(publish_new_file_no_clobber(&staged, &raced).is_err());
+        assert_eq!(std::fs::read(&raced)?, b"theirs");
+        assert!(!staged.exists());
+        assert!(dir
+            .path()
+            .read_dir()?
+            .filter_map(std::result::Result::ok)
+            .all(|entry| !entry.file_name().to_string_lossy().ends_with(".staged")));
         Ok(())
     }
 }

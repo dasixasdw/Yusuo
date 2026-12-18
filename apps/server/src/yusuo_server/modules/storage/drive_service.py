@@ -352,8 +352,9 @@ class DriveService:
         async with self._quota_locks.for_user(user_id):
             await self._ensure_parent_folder(user_id=user_id, parent_id=payload.parent_id)
             user = await self._lock_user(user_id)
-            # SECURITY: 保险箱密文 AAD 绑定服务端生成的 file_id，禁止秒传复用旧密文；
-            # 每个保险箱文件必须使用独立对象 Key，避免同 SHA 覆盖已有密文。
+            # SECURITY: 客户端保险箱密文 AAD 绑定客户端生成的 vault_id（信封内认证），
+            # 因此服务端 file_id 不能充当 AAD；但保险箱仍禁止秒传复用旧密文，且每个
+            # 保险箱文件必须使用独立对象 Key，避免同 SHA 覆盖已有密文。
             object_key = (
                 f"users/{user_id}/vault/{new_uuid7()}/blobs/{payload.sha256}"
                 if payload.is_vault

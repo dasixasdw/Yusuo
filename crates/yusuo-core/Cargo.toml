@@ -25,6 +25,8 @@ thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "fs", "net", "signal"] }
 tracing = "0.1"
 uuid = { version = "1", features = ["v7", "serde"] }
+zeroize = "1"
+yusuo-platform = { path = "../yusuo-platform" }
 
 axum = { version = "0.7", optional = true }
 dirs = { version = "5", optional = true }
