@@ -6,7 +6,8 @@
 #   1. 镜像内不包含任何 OpenAI Key / COS 凭据 / 数据库口令，容器运行时不得挂载 Docker Socket；
 #   2. 以非 root 用户 1000:1000 运行，根文件系统只读（--read-only），/workspace 数据卷独占可写；
 #   3. 内置 sshd 仅监听 Unix Socket/容器内回环，由服务端 WSS 隧道转发，不映射任何宿主机端口。
-FROM debian:bookworm-slim
+ARG BASE_IMAGE=debian:bookworm-slim
+FROM ${BASE_IMAGE}
 
 ENV DEBIAN_FRONTEND=noninteractive \
     LANG=C.UTF-8 \
