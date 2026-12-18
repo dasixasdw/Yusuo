@@ -27,6 +27,7 @@ from yusuo_server.core.config import Settings
 from yusuo_server.core.errors import AppError, ErrorCode
 from yusuo_server.core.ids import new_uuid7
 from yusuo_server.modules.auth.dependencies import AuthContext
+from yusuo_server.modules.auth.service import AuthService
 from yusuo_server.modules.chat.models import (
     Conversation,
     ConversationMember,
@@ -94,11 +95,13 @@ class SandboxService:
         settings: Settings,
         storage_gateway: StorageGateway,
         runner: SandboxRunner,
+        auth_service: AuthService | None = None,
     ) -> None:
         self._session = session
         self._settings = settings
         self._storage = storage_gateway
         self._runner = runner
+        self._auth_service = auth_service
 
     async def _load_group_and_member(
         self, group_id: uuid.UUID, user_id: uuid.UUID
@@ -591,6 +594,64 @@ class SandboxService:
             raise AppError(
                 code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
             )
+
+    async def reset_workspace(
+        self,
+        group_id: uuid.UUID,
+        auth: AuthContext,
+        *,
+        action_proof: Any,
+        reason: str = "group_owner_reset",
+    ) -> SandboxStatusResponse:
+        """群主经 ML-DSA-65 二次签名后清空工作区并休眠沙箱。"""
+        _, member = await self._load_group_and_member(group_id, auth.user.id)
+        if member.role != MemberRole.OWNER.value:
+            raise AppError(
+                code=ErrorCode.FORBIDDEN, message="仅群主可重置群组沙箱工作区", status_code=403
+            )
+        if self._auth_service is None:
+            raise AppError(
+                code=ErrorCode.INTERNAL_ERROR, message="二次签名校验服务不可用", status_code=500
+            )
+        await self._auth_service.verify_and_audit_high_risk_action(
+            actor_user=auth.user,
+            actor_device=auth.device,
+            action="sandbox_reset",
+            target_type="group_sandbox",
+            target_id=str(group_id),
+            params={"reason": reason},
+            action_proof=action_proof,
+            tls_group=auth.tls_group,
+            client_ip=auth.client_ip,
+        )
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
+            )
+        if record.status == SandboxStatus.RUNNING.value or record.container_id:
+            container_id = await self._ensure_running(record)
+            with suppress(SandboxRunnerError):
+                await self._runner.exec(
+                    container_id,
+                    "find /workspace -mindepth 1 -maxdepth 1 ! -name lost+found "
+                    "-exec rm -rf -- {} +",
+                    timeout_seconds=30,
+                )
+        if record.container_id:
+            with suppress(SandboxRunnerError):
+                await self._runner.stop(record.container_id)
+        now = _utc_now()
+        record.container_id = None
+        record.status = SandboxStatus.SLEEPING.value
+        record.snapshot_key = None
+        record.used_bytes = 0
+        record.reserved_bytes = 0
+        record.updated_at = now
+        await self._session.commit()
+        return self._record_to_status(
+            record, runner_available=await self._runner.is_available()
+        )
 
     async def admin_list(self) -> SandboxAdminListResponse:
         """超管列出全部群组沙箱状态。"""

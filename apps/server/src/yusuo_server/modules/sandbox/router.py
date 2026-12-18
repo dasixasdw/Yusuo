@@ -20,9 +20,11 @@ from yusuo_server.core.db import get_db_session
 from yusuo_server.core.errors import AppError, ErrorCode
 from yusuo_server.modules.auth.dependencies import (
     AuthContext,
+    get_auth_service,
     require_active_auth,
     require_super_admin,
 )
+from yusuo_server.modules.auth.service import AuthService
 from yusuo_server.modules.sandbox.models import GroupSandbox
 from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore
 from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunner
@@ -37,6 +39,7 @@ from yusuo_server.modules.sandbox.schemas import (
     SandboxPreflightResponse,
     SandboxPtyTicketRequest,
     SandboxPtyTicketResponse,
+    SandboxResetRequest,
     SandboxStatusResponse,
 )
 from yusuo_server.modules.sandbox.service import SandboxService
@@ -58,6 +61,7 @@ def get_sandbox_service(
     request: Request,
     session: Annotated[AsyncSession, Depends(get_db_session)],
     runner: Annotated[SandboxRunner, Depends(get_sandbox_runner)],
+    auth_service: Annotated[AuthService, Depends(get_auth_service)],
 ) -> SandboxService:
     """构造请求作用域的 SandboxService 实例。"""
     return SandboxService(
@@ -65,6 +69,7 @@ def get_sandbox_service(
         settings=request.app.state.settings,
         storage_gateway=request.app.state.storage_gateway,
         runner=runner,
+        auth_service=auth_service,
     )
 
 
@@ -260,6 +265,22 @@ async def sandbox_pty_ticket(
         websocket_path=f"/v1/groups/{group_id}/sandbox/pty",
         mode=payload.mode,
         session=payload.session,
+    )
+
+
+@router.post(
+    "/v1/groups/{group_id}/sandbox/reset",
+    response_model=SandboxStatusResponse,
+)
+async def sandbox_reset(
+    group_id: uuid.UUID,
+    payload: SandboxResetRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxStatusResponse:
+    """群主重置工作区（强制 Ed25519 + ML-DSA-65 二次签名并写入安全审计）。"""
+    return await service.reset_workspace(
+        group_id, auth, action_proof=payload.action_proof, reason=payload.payload.reason
     )
 
 

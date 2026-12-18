@@ -12,6 +12,8 @@ from datetime import datetime
 
 from pydantic import BaseModel, Field
 
+from yusuo_server.modules.auth.schemas import ActionProofSchema
+
 
 class SandboxPreflightMetrics(BaseModel):
     """三维容量预检的只读数值指标。"""
@@ -133,3 +135,16 @@ class SandboxPtyTicketResponse(BaseModel):
     websocket_path: str
     mode: str
     session: str
+
+
+class SandboxResetPayload(BaseModel):
+    """重置工作区业务参数。"""
+
+    reason: str = Field(default="group_owner_reset", max_length=128)
+
+
+class SandboxResetRequest(BaseModel):
+    """群主重置沙箱工作区高危请求体（必须附带 Ed25519 + ML-DSA-65 二次签名）。"""
+
+    payload: SandboxResetPayload = Field(default_factory=SandboxResetPayload)
+    action_proof: ActionProofSchema
