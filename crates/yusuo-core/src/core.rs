@@ -1366,11 +1366,38 @@ impl YusuoCore {
 
         // 2) 若持有有效云端令牌则上送云端；离线模式保留 sent(local) 或 failed 供稍后重发
         if let Some(token) = token_opt {
+            let mut target_cloud_conv_id = conversation_id.to_string();
+            if Uuid::parse_str(&target_cloud_conv_id).is_err() {
+                // WHY: 离线首屏预置的 `self-memo` 会话不是 UUID；发往云端前自动解析为真实个人备忘 UUID，
+                // 避免云端 FastAPI 返回 422 COMMON_VALIDATION_ERROR。
+                if conversation_id == "self-memo" {
+                    if let Ok(self_conv) = self.cloud.get_self_conversation(&token).await {
+                        if let Some(real_id) = self_conv.get("id").and_then(Value::as_str) {
+                            target_cloud_conv_id = real_id.to_string();
+                        }
+                    }
+                }
+                if Uuid::parse_str(&target_cloud_conv_id).is_err() {
+                    let _ = self.store.transition_local_message_status(
+                        conversation_id,
+                        &client_msg_id,
+                        LocalSendStatus::Sent,
+                        None,
+                        None,
+                    );
+                    local_msg.local_status = LocalSendStatus::Sent.as_str().to_string();
+                    self.emit_local_event(
+                        "message.new",
+                        serde_json::to_value(&local_msg).unwrap_or(Value::Null),
+                    );
+                    return Ok(local_msg);
+                }
+            }
             match self
                 .cloud
                 .send_message(
                     &token,
-                    conversation_id,
+                    &target_cloud_conv_id,
                     &client_msg_id,
                     trimmed,
                     normalized_mentions.as_deref(),

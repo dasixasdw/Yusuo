@@ -610,6 +610,9 @@ export class YusuoAppShell {
       this.showLoginScreen = true;
       this.render();
     }
+    // 移动端系统返回键钩子：优先逐级关闭浮层/返回上一级页面，仅在顶层返回 false 退至后台。
+    (window as unknown as { __yusuoHandleBack?: () => boolean }).__yusuoHandleBack = () =>
+      this.handleMobileBack();
     // 移动端：消费冷启动缓存的 yusuo:// 深度链接，并订阅热启动原生事件。
     if (this.bridge.isTauriRuntime) {
       try {
@@ -623,6 +626,89 @@ export class YusuoAppShell {
         if (document.visibilityState === "visible") void this.syncFromForeground();
       });
     }
+  }
+
+  private handleMobileBack(): boolean {
+    // 1) 关闭最顶层已打开的原生 <dialog>
+    const openDialogs = Array.from(this.root.querySelectorAll<HTMLDialogElement>("dialog[open]"));
+    if (openDialogs.length > 0) {
+      const top = openDialogs[openDialogs.length - 1];
+      top?.close("cancel");
+      return true;
+    }
+    // 2) 关闭消息操作菜单 / 转发 / 删除 / 面板浮层
+    if (this.messageActionId) {
+      this.closeMessageActions();
+      return true;
+    }
+    if (this.pendingConversationAction) {
+      this.pendingConversationAction = null;
+      this.render();
+      return true;
+    }
+    if (this.managedConvId) {
+      this.managedConvId = null;
+      this.render();
+      return true;
+    }
+    if (this.forwardSourceIds) {
+      this.forwardSourceIds = null;
+      this.forwardTargetIds.clear();
+      this.render();
+      return true;
+    }
+    if (this.pendingDeleteIds) {
+      this.pendingDeleteIds = null;
+      this.render();
+      return true;
+    }
+    if (this.openBundle) {
+      this.openBundle = null;
+      this.render();
+      return true;
+    }
+    if (this.showAttachMenu || this.showStickerPanel || this.showMentionStrip) {
+      this.showAttachMenu = false;
+      this.showStickerPanel = false;
+      this.showMentionStrip = false;
+      this.render();
+      return true;
+    }
+    if (this.selectionMode) {
+      this.selectionMode = false;
+      this.selectedMessageIds.clear();
+      this.render();
+      return true;
+    }
+    if (this.sandboxOpen) {
+      this.sandboxOpen = false;
+      this.render();
+      return true;
+    }
+    // 3) 会话详情页 → 返回会话列表
+    if (this.mobileInThread) {
+      this.mobileInThread = false;
+      this.render();
+      return true;
+    }
+    // 4) 设置页 → 返回「我的」页；其他二级 Tab → 返回「消息」首页
+    if (this.activeTab === "settings") {
+      this.activeTab = "me";
+      this.render();
+      return true;
+    }
+    if (this.activeTab === "favorites") {
+      this.activeTab = "me";
+      this.render();
+      return true;
+    }
+    if (this.activeTab !== "chat") {
+      this.activeTab = "chat";
+      this.render();
+      return true;
+    }
+    // 5) 已在顶层首页：交由原生退至后台
+    return false;
   }
 
   private showToast(text: string): void {
@@ -3557,7 +3643,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.3")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.4")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3819,7 +3905,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.3")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.4")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>

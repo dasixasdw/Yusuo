@@ -22,7 +22,7 @@ def export_openapi(output_path: Path) -> Path:
     dummy_key = base64.b64encode(b"0" * 32).decode("ascii")
     settings = Settings(
         env="development",
-        app_version="1.1.3",
+        app_version="1.1.4",
         database_url="sqlite+aiosqlite:///:memory:",
         master_key=SecretStr(dummy_key),
         storage_enable_scheduler=False,

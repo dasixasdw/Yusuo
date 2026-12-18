@@ -11,7 +11,7 @@
 #![allow(unsafe_code)]
 
 use std::ptr;
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use windows_sys::Win32::Security::Cryptography::{
     BCryptCloseAlgorithmProvider, BCryptDecrypt, BCryptDestroyKey, BCryptEncrypt, BCryptGenRandom,
@@ -37,6 +37,8 @@ const NONCE_LEN: usize = 12;
 const TAG_LEN: usize = 16;
 
 static TPM2_AVAILABLE: OnceLock<bool> = OnceLock::new();
+/// 硬件 TPM 2.0 单次仅能串行处理有限命令，使用进程内互斥锁避免并发 `NTE_DEVICE_NOT_READY` / `TPM_RC_RETRY`。
+static TPM2_HW_LOCK: Mutex<()> = Mutex::new(());
 
 fn to_wide_null(text: &str) -> Vec<u16> {
     text.encode_utf16().chain(std::iter::once(0)).collect()
@@ -216,7 +218,10 @@ fn probe_tpm2() -> bool {
 
 /// 探测当前 Windows 主机是否可用硬件 TPM 2.0 平台加密提供程序（结果进程内缓存）。
 pub(crate) fn is_available() -> bool {
-    *TPM2_AVAILABLE.get_or_init(probe_tpm2)
+    *TPM2_AVAILABLE.get_or_init(|| {
+        let _guard = TPM2_HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        probe_tpm2()
+    })
 }
 
 /// 判断密文是否带有 Windows TPM 2.0 魔数头。
@@ -534,6 +539,7 @@ pub(crate) fn protect(name: &str, plaintext: &[u8]) -> Result<Vec<u8>, PlatformE
             "当前 Windows 主机未检测到可用的硬件 TPM 2.0 提供程序",
         ));
     }
+    let _guard = TPM2_HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let provider = open_tpm_provider()?;
     let kek = open_or_create_tpm_kek(&provider, true)?;
 
@@ -593,6 +599,7 @@ pub(crate) fn unprotect(name: &str, blob: &[u8]) -> Result<Vec<u8>, PlatformErro
     tag.copy_from_slice(&rest[2 + wrapped_len + NONCE_LEN..payload_offset]);
     let ciphertext = &rest[payload_offset..];
 
+    let _guard = TPM2_HW_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let provider = open_tpm_provider()?;
     let kek = open_or_create_tpm_kek(&provider, false)?;
     let mut dek = unwrap_dek_with_tpm(&kek, wrapped_dek)?;

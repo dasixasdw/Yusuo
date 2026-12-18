@@ -365,6 +365,14 @@ impl CloudApiClient {
         Ok(serde_json::from_value(val)?)
     }
 
+    /// 获取或懒初始化个人备忘 / 文件传输助手云端会话（返回真实 UUID）。
+    pub async fn get_self_conversation(&self, access_token: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/conversations/self", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
     /// 向云端发送消息（携带幂等键 client_msg_id）。
     pub async fn send_message(
         &self,
