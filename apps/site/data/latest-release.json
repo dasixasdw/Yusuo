@@ -1,21 +1,21 @@
 {
   "repository": "dasixasdw/Yusuo",
   "source": "github_release",
-  "synced_at": "2026-12-19T04:26:22+08:00",
+  "synced_at": "2026-12-19T04:40:24+08:00",
   "has_release": true,
-  "tag_name": "v1.1.3",
-  "release_name": "Yusuo v1.1.3（Android 正式签名 / Windows 清单抗量子签名）",
-  "published_at": "2026-12-18T20:12:47Z",
+  "tag_name": "v1.1.5",
+  "release_name": "Yusuo v1.1.5（Android 正式签名 / Windows 清单抗量子签名）",
+  "published_at": "2026-12-18T20:35:43Z",
   "prerelease": false,
-  "html_url": "https://github.com/dasixasdw/Yusuo/releases/tag/v1.1.3",
+  "html_url": "https://github.com/dasixasdw/Yusuo/releases/tag/v1.1.5",
   "tags_url": "https://github.com/dasixasdw/Yusuo/tags",
-  "body": "# 语梭 Yusuo v1.1.3\n\n> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK 已通过 apksigner 校验（不再发布 .aab，需要 Play Store 包请从源码构建）；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。\n\n## 下载与校验\n\n| 平台 | 附件 | 大小 | SHA-256 |\n| :--- | :--- | :--- | :--- |\n| Windows 10/11 x64 | `Yusuo_1.1.3_x64-setup.exe` | 5014863 B | `04fe017fa01c1238b4f8356913d3fcd21f1686f317be90dd5e26f708a325fc80` |\n| Android | `Yusuo_1.1.3_android-arm64-release.apk` | 22144516 B | `b81cfe0630a77ac1794be5c4fde1d182b5f2a5ebac4cb4c93245655e9b056331` |\n\n`SHA256SUMS` 与抗量子混合签名 `SHA256SUMS.yusuo-sig.json`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 `release_sign verify` 离线验真。",
+  "body": "# 语梭 Yusuo v1.1.5\n\n> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK 已通过 apksigner 校验（不再发布 .aab，需要 Play Store 包请从源码构建）；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。\n\n## 下载与校验\n\n| 平台 | 附件 | 大小 | SHA-256 |\n| :--- | :--- | :--- | :--- |\n| Windows 10/11 x64 | `Yusuo_1.1.5_x64-setup.exe` | 5045054 B | `468adaf20dac38be14157403b3b239f709f72b076b318d469e013c374a8e46a5` |\n| Android | `Yusuo_1.1.5_android-arm64-release.apk` | 22441034 B | `2d72adb973c38d608bc05b5379c8cb28cdb77dce19b4137fc3bdade56c8eea94` |\n\n`SHA256SUMS` 与抗量子混合签名 `SHA256SUMS.yusuo-sig.json`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 `release_sign verify` 离线验真。",
   "checksum_asset": {
     "name": "SHA256SUMS",
     "size": 196,
-    "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS",
-    "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS",
-    "digest": "sha256:dc3027efb5534ddc3442ee4dadfbae4f0794b7c28632df98215645616e04f728",
+    "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS",
+    "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS",
+    "digest": "sha256:f69f02a2c9ee577f50c52d0e62b95085d351428fd73fd4cc88993dd561a6ba02",
     "platform": null
   },
   "recent_tags": [
@@ -57,19 +57,19 @@
   ],
   "platforms": {
     "windows": {
-      "name": "Yusuo_1.1.3_x64-setup.exe",
-      "size": 5014863,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_x64-setup.exe",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_x64-setup.exe",
-      "digest": "sha256:04fe017fa01c1238b4f8356913d3fcd21f1686f317be90dd5e26f708a325fc80",
+      "name": "Yusuo_1.1.5_x64-setup.exe",
+      "size": 5045054,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_x64-setup.exe",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_x64-setup.exe",
+      "digest": "sha256:468adaf20dac38be14157403b3b239f709f72b076b318d469e013c374a8e46a5",
       "platform": "windows"
     },
     "android": {
-      "name": "Yusuo_1.1.3_android-arm64-release.apk",
-      "size": 22144516,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_android-arm64-release.apk",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_android-arm64-release.apk",
-      "digest": "sha256:b81cfe0630a77ac1794be5c4fde1d182b5f2a5ebac4cb4c93245655e9b056331",
+      "name": "Yusuo_1.1.5_android-arm64-release.apk",
+      "size": 22441034,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_android-arm64-release.apk",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_android-arm64-release.apk",
+      "digest": "sha256:2d72adb973c38d608bc05b5379c8cb28cdb77dce19b4137fc3bdade56c8eea94",
       "platform": "android"
     }
   },
@@ -77,33 +77,33 @@
     {
       "name": "SHA256SUMS",
       "size": 196,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS",
-      "digest": "sha256:dc3027efb5534ddc3442ee4dadfbae4f0794b7c28632df98215645616e04f728",
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS",
+      "digest": "sha256:f69f02a2c9ee577f50c52d0e62b95085d351428fd73fd4cc88993dd561a6ba02",
       "platform": null
     },
     {
       "name": "SHA256SUMS.yusuo-sig.json",
       "size": 4742,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS.yusuo-sig.json",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/SHA256SUMS.yusuo-sig.json",
-      "digest": "sha256:6df922489b2cc7277a0c5b153d0e8fe0c36a52ffeec5321c87d67a2a72a47ac9",
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS.yusuo-sig.json",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/SHA256SUMS.yusuo-sig.json",
+      "digest": "sha256:123d61b263bb4330862f3fd28f94e4884197a2009d74c9eb57fa8f4e93a53883",
       "platform": null
     },
     {
-      "name": "Yusuo_1.1.3_android-arm64-release.apk",
-      "size": 22144516,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_android-arm64-release.apk",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_android-arm64-release.apk",
-      "digest": "sha256:b81cfe0630a77ac1794be5c4fde1d182b5f2a5ebac4cb4c93245655e9b056331",
+      "name": "Yusuo_1.1.5_android-arm64-release.apk",
+      "size": 22441034,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_android-arm64-release.apk",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_android-arm64-release.apk",
+      "digest": "sha256:2d72adb973c38d608bc05b5379c8cb28cdb77dce19b4137fc3bdade56c8eea94",
       "platform": "android"
     },
     {
-      "name": "Yusuo_1.1.3_x64-setup.exe",
-      "size": 5014863,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_x64-setup.exe",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.3/Yusuo_1.1.3_x64-setup.exe",
-      "digest": "sha256:04fe017fa01c1238b4f8356913d3fcd21f1686f317be90dd5e26f708a325fc80",
+      "name": "Yusuo_1.1.5_x64-setup.exe",
+      "size": 5045054,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_x64-setup.exe",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.5/Yusuo_1.1.5_x64-setup.exe",
+      "digest": "sha256:468adaf20dac38be14157403b3b239f709f72b076b318d469e013c374a8e46a5",
       "platform": "windows"
     }
   ]
