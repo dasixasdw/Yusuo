@@ -101,13 +101,36 @@ status() {
   echo "== loop mounts =="; mount | grep "$SANDBOX_ROOT" || true
 }
 
+install_systemd() {
+  local unit=/etc/systemd/system/yusuo-sandbox-firewall.service
+  cat > "$unit" <<EOF
+[Unit]
+Description=Yusuo sandbox DOCKER-USER firewall rules
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/bin/bash $REPO_DIR/scripts/sandbox_host_setup.sh firewall
+RemainAfterExit=yes
+
+[Install]
+WantedBy=multi-user.target
+EOF
+  systemctl daemon-reload
+  systemctl enable --now yusuo-sandbox-firewall.service
+  echo "[ok] installed and started yusuo-sandbox-firewall.service"
+}
+
 case "${1:-}" in
   install)
     ensure_network
     ensure_image
     apply_firewall
+    install_systemd
     ;;
   firewall) apply_firewall ;;
+  install-systemd) install_systemd ;;
   prepare) prepare_workspace "${2:?group_id required}" ;;
   teardown) teardown_workspace "${2:?group_id required}" ;;
   status) status ;;

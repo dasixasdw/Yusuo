@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import os
 import posixpath
 import shlex
 import time
@@ -25,6 +26,8 @@ SANDBOX_BASE_IMAGE = "yusuo-sandbox:base"
 SANDBOX_MAX_OUTPUT_BYTES = 1024 * 1024
 SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS = 60
 SANDBOX_WORKSPACE_ROOT = "/workspace"
+#: Linux 宿主机沙箱环回镜像数据根目录（每个群一个 5 GiB 稀疏 ext4 镜像 + loop 挂载点）。
+SANDBOX_HOST_WORKSPACE_ROOT = "/var/lib/yusuo/sandboxes"
 
 #: 沙箱网段必须被 DOCKER-USER / nftables 强制 DROP 的目标网段（允许公网出网）。
 BLOCKED_EGRESS_CIDRS: tuple[str, ...] = (
@@ -115,11 +118,20 @@ def build_container_name(group_id: str) -> str:
     return f"yusuo-sbx-{safe[:12]}"
 
 
+def workspace_host_path(group_id: str, root: str = SANDBOX_HOST_WORKSPACE_ROOT) -> str:
+    """返回某群 5 GiB ext4 环回镜像在宿主机上的挂载目录。"""
+    safe = "".join(ch for ch in group_id if ch.isalnum())
+    if not safe:
+        raise ValueError("group_id 不合法")
+    return f"{root.rstrip('/')}/{safe[:12]}/workspace"
+
+
 def build_docker_run_args(
     *,
     group_id: str,
     image_tag: str = SANDBOX_BASE_IMAGE,
     network: str = SANDBOX_NETWORK,
+    workspace_path: str | None = None,
 ) -> list[str]:
     """构造硬隔离 ``docker run`` 参数列表（纯函数便于安全验收回归）。
 
@@ -132,7 +144,7 @@ def build_docker_run_args(
         ``docker`` 可执行文件后的完整参数列表。
     """
     name = build_container_name(group_id)
-    volume = f"yusuo-ws-{name.removeprefix('yusuo-sbx-')}"
+    mount_source = workspace_path or workspace_host_path(group_id)
     return [
         "run",
         "-d",
@@ -154,7 +166,7 @@ def build_docker_run_args(
         "--network",
         network,
         "--mount",
-        f"type=volume,source={volume},target={SANDBOX_WORKSPACE_ROOT}",
+        f"type=bind,source={mount_source},target={SANDBOX_WORKSPACE_ROOT}",
         "--workdir",
         SANDBOX_WORKSPACE_ROOT,
         "--label",
@@ -227,10 +239,44 @@ class DockerSandboxRunner:
         docker_binary: str = "docker",
         network: str = SANDBOX_NETWORK,
         max_output_bytes: int = SANDBOX_MAX_OUTPUT_BYTES,
+        workspace_root: str | None = None,
+        host_setup_script: str | None = None,
     ) -> None:
         self._docker_binary = docker_binary
         self._network = network
         self._max_output_bytes = max_output_bytes
+        self._workspace_root = (
+            workspace_root
+            or os.environ.get("YUSUO_SANDBOX_ROOT")
+            or SANDBOX_HOST_WORKSPACE_ROOT
+        )
+        self._host_setup_script = host_setup_script or os.environ.get(
+            "YUSUO_SANDBOX_HOST_SCRIPT"
+        )
+
+    async def _run_host_setup(self, action: str, group_id: str) -> None:
+        """调用 root 授权的宿主 helper 准备/卸载 5 GiB ext4 环回镜像挂载。"""
+        if not self._host_setup_script:
+            return
+        try:
+            process = await asyncio.create_subprocess_exec(
+                "sudo",
+                "-n",
+                "bash",
+                self._host_setup_script,
+                action,
+                group_id,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            stdout, stderr = await asyncio.wait_for(process.communicate(), timeout=30)
+        except FileNotFoundError as exc:
+            raise SandboxRunnerError("宿主沙箱存储 helper 不可用") from exc
+        except TimeoutError as exc:
+            raise SandboxRunnerError("宿主沙箱存储 helper 超时") from exc
+        if int(process.returncode or 0) != 0:
+            reason = (stderr or stdout)[:300].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"宿主存储 {action} 失败：{reason}")
 
     async def _invoke(
         self,
@@ -269,7 +315,13 @@ class DockerSandboxRunner:
 
     async def run(self, *, group_id: str, image_tag: str = SANDBOX_BASE_IMAGE) -> str:
         """创建并启动隔离容器，返回容器 ID（失败抛出 SandboxRunnerError）。"""
-        args = build_docker_run_args(group_id=group_id, image_tag=image_tag, network=self._network)
+        await self._run_host_setup("prepare", group_id)
+        args = build_docker_run_args(
+            group_id=group_id,
+            image_tag=image_tag,
+            network=self._network,
+            workspace_path=workspace_host_path(group_id, self._workspace_root),
+        )
         code, stdout, stderr = await self._invoke(args, timeout_seconds=45)
         if code != 0:
             reason = stderr[:400].decode("utf-8", errors="replace").strip()
@@ -281,9 +333,27 @@ class DockerSandboxRunner:
 
     async def stop(self, container_id: str) -> None:
         """强制停止并移除容器（不存在时静默忽略）。"""
+        group_id = ""
+        try:
+            inspect_code, inspect_out, _ = await self._invoke(
+                [
+                    "inspect",
+                    "-f",
+                    '{{index .Config.Labels "yusuo.group_id"}}',
+                    container_id,
+                ],
+                timeout_seconds=10,
+            )
+            if inspect_code == 0:
+                group_id = inspect_out.decode("utf-8", errors="replace").strip()
+        except SandboxRunnerError:
+            group_id = ""
         code, _, stderr = await self._invoke(["rm", "-f", container_id], timeout_seconds=30)
         if code != 0 and b"No such container" not in stderr:
             raise SandboxRunnerError("停止沙箱容器失败")
+        if group_id:
+            # 容器移除后卸载并回收该群的 ext4 环回镜像挂载（数据仍保存在 workspace.img）。
+            await self._run_host_setup("teardown", group_id)
 
     async def exec(
         self,
