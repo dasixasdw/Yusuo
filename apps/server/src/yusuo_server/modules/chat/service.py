@@ -88,6 +88,7 @@ from yusuo_server.modules.chat.schemas import (
     UpdateGroupRequest,
 )
 from yusuo_server.modules.realtime.ws_manager import RealtimeHub
+from yusuo_server.modules.sandbox.service import SandboxService, split_terminal_command
 from yusuo_server.modules.storage.models import AttachmentStatus, ChatAttachment
 from yusuo_server.modules.sync.service import SyncService
 from yusuo_server.modules.users.models import User, UserStatus
@@ -138,6 +139,7 @@ class ChatService:
         link_preview_fetcher: SafeLinkPreviewFetcher,
         content_moderator: ContentModerator,
         auth_service: AuthService,
+        sandbox_service: SandboxService | None = None,
     ) -> None:
         """初始化聊天业务服务。"""
         self._session = session
@@ -147,6 +149,7 @@ class ChatService:
         self._link_preview = link_preview_fetcher
         self._moderator = content_moderator
         self._auth_service = auth_service
+        self._sandbox_service = sandbox_service
 
     # -------------------- 内部公共校验与投影辅助 --------------------
 
@@ -1448,6 +1451,30 @@ class ChatService:
         ):
             raise AppError(
                 code=ErrorCode.BAD_REQUEST, message="文本消息内容不能为空", status_code=400
+            )
+
+        terminal_command = (
+            split_terminal_command(payload.content)
+            if payload.msg_type == MessageType.TEXT and conv_preview_check.type == "group"
+            else None
+        )
+        if terminal_command is not None:
+            if self._sandbox_service is None:
+                raise AppError(
+                    code=ErrorCode.SERVICE_UNAVAILABLE,
+                    message="沙箱终端服务暂不可用，请稍后重试。",
+                    status_code=503,
+                )
+            return await self._sandbox_service.send_terminal_command(
+                group_id=conversation_id,
+                sender_id=sender_id,
+                command=terminal_command,
+                client_msg_id=payload.client_msg_id,
+                mentions={
+                    "user_ids": [str(uid) for uid in payload.mentions.user_ids],
+                    "mention_all": payload.mentions.mention_all,
+                },
+                reply_to_msg_id=payload.reply_to_msg_id,
             )
 
         link_preview_data: dict[str, Any] | None = None

@@ -160,7 +160,10 @@ def create_app(
                 await asyncio.sleep(300)
                 try:
                     hibernated = await hibernate_idle_sandboxes(
-                        session_factory, app_instance.state.sandbox_runner
+                        session_factory,
+                        app_instance.state.sandbox_runner,
+                        storage_gateway=resolved_storage,
+                        settings=resolved_settings,
                     )
                     if hibernated:
                         _LOGGER.info("sandbox_hibernated", count=hibernated)

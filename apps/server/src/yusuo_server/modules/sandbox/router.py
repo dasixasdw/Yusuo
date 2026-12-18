@@ -13,7 +13,16 @@ import uuid
 from contextlib import suppress
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, Response, WebSocket, WebSocketDisconnect
+from fastapi import (
+    APIRouter,
+    Depends,
+    Path,
+    Query,
+    Request,
+    Response,
+    WebSocket,
+    WebSocketDisconnect,
+)
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.db import get_db_session
@@ -30,10 +39,14 @@ from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore
 from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunner
 from yusuo_server.modules.sandbox.schemas import (
     SandboxAdminListResponse,
+    SandboxDownloadUrlResponse,
     SandboxEgressPolicyRequest,
     SandboxExecRequest,
     SandboxExecResponse,
+    SandboxFileCompleteRequest,
     SandboxFileListResponse,
+    SandboxFilePresignRequest,
+    SandboxFilePresignResponse,
     SandboxFileUploadRequest,
     SandboxFileUploadResponse,
     SandboxPreflightResponse,
@@ -41,6 +54,10 @@ from yusuo_server.modules.sandbox.schemas import (
     SandboxPtyTicketResponse,
     SandboxResetRequest,
     SandboxStatusResponse,
+    SandboxUploadPartResponse,
+    SandboxUploadStatusResponse,
+    SaveAttachmentToSandboxRequest,
+    SaveAttachmentToSandboxResponse,
 )
 from yusuo_server.modules.sandbox.service import SandboxService
 
@@ -70,6 +87,8 @@ def get_sandbox_service(
         storage_gateway=request.app.state.storage_gateway,
         runner=runner,
         auth_service=auth_service,
+        realtime_hub=request.app.state.realtime_hub,
+        seq_locks=request.app.state.conversation_seq_locks,
     )
 
 
@@ -165,6 +184,135 @@ async def sandbox_upload_file(
 ) -> SandboxFileUploadResponse:
     """上传 BASE64 文件到工作区（需 write/exec 权限，≤8 MiB）。"""
     return await service.upload_file(group_id, auth, payload.path, payload.content_base64)
+
+
+@router.post(
+    "/v1/groups/{group_id}/sandbox/files/presign",
+    response_model=SandboxFilePresignResponse,
+    status_code=201,
+)
+async def sandbox_presign_file_upload(
+    group_id: uuid.UUID,
+    payload: SandboxFilePresignRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxFilePresignResponse:
+    """申请工作区文件单次/分片上传会话并事务预占 5 GB 配额。"""
+    return await service.presign_file_upload(group_id, auth, payload)
+
+
+@router.put(
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/content",
+    response_model=SandboxFileUploadResponse,
+)
+async def sandbox_upload_file_content(
+    group_id: uuid.UUID,
+    file_id: uuid.UUID,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxFileUploadResponse:
+    """服务端代理单次上传工作区文件（实时计数、哈希验真并原子落盘）。"""
+    return await service.upload_file_content_stream(group_id, auth, file_id, request.stream())
+
+
+@router.put(
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/parts/{part_number}",
+    response_model=SandboxUploadPartResponse,
+)
+async def sandbox_upload_file_part(
+    group_id: uuid.UUID,
+    file_id: uuid.UUID,
+    part_number: Annotated[int, Path(ge=1, le=10000)],
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxUploadPartResponse:
+    """服务端代理上传工作区文件分片（支持断点续传）。"""
+    return await service.upload_file_part_stream(
+        group_id, auth, file_id, part_number, request.stream()
+    )
+
+
+@router.get(
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/upload-status",
+    response_model=SandboxUploadStatusResponse,
+)
+async def sandbox_upload_status(
+    group_id: uuid.UUID,
+    file_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxUploadStatusResponse:
+    """查询工作区文件分片上传的断点续传进度。"""
+    return await service.get_upload_status(group_id, auth, file_id)
+
+
+@router.post(
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/complete",
+    response_model=SandboxFileUploadResponse,
+)
+async def sandbox_complete_file_upload(
+    group_id: uuid.UUID,
+    file_id: uuid.UUID,
+    payload: SandboxFileCompleteRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxFileUploadResponse:
+    """合并/校验分片并通过内网流式物化到沙箱 /workspace。"""
+    return await service.complete_file_upload(group_id, auth, file_id, payload)
+
+
+@router.get(
+    "/v1/groups/{group_id}/sandbox/files/download-url",
+    response_model=SandboxDownloadUrlResponse,
+)
+async def sandbox_create_download_url(
+    group_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    path: Annotated[str, Query(min_length=1, max_length=512)],
+) -> SandboxDownloadUrlResponse:
+    """签发 15 分钟短效工作区单文件下载地址。"""
+    return await service.create_download_url(group_id, auth, path)
+
+
+@router.get("/v1/groups/{group_id}/sandbox/files/signed-download")
+async def sandbox_signed_download(
+    group_id: uuid.UUID,
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    path: Annotated[str, Query(min_length=1, max_length=512)],
+    expires: Annotated[int, Query(ge=1)],
+    signature: Annotated[str, Query(min_length=64, max_length=64)],
+) -> Response:
+    """校验短效 HMAC 签名后下载工作区文件（不依赖长期 Bearer 令牌）。"""
+    filename, data = await service.download_file_signed(group_id, path, expires, signature)
+    safe_name = filename.replace('"', "").replace("\\", "_").replace("\r", "").replace("\n", "")
+    return Response(
+        content=data,
+        media_type="application/octet-stream",
+        headers={
+            "Content-Disposition": f'attachment; filename="{safe_name}"',
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "private, no-store",
+        },
+    )
+
+
+@router.post(
+    "/v1/chat/attachments/{attachment_id}/save-to-sandbox",
+    response_model=SaveAttachmentToSandboxResponse,
+    status_code=201,
+)
+async def save_chat_attachment_to_sandbox(
+    attachment_id: uuid.UUID,
+    payload: SaveAttachmentToSandboxRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+    group_id: Annotated[uuid.UUID | None, Query()] = None,
+) -> SaveAttachmentToSandboxResponse:
+    """经同地域内网 CopyObject 将群聊附件转存到当前群沙箱工作区。"""
+    return await service.save_attachment_to_sandbox(auth, attachment_id, payload, group_id=group_id)
 
 
 @router.get("/v1/groups/{group_id}/sandbox/files/download")
@@ -309,7 +457,7 @@ async def sandbox_pty_websocket(
             sandbox = await session.get(GroupSandbox, group_id)
             if sandbox is None:
                 raise AppError(code=ErrorCode.NOT_FOUND, message="沙箱不存在", status_code=404)
-            container_id = await service._ensure_running(sandbox)
+            container_id = await service.ensure_running(sandbox)
     except AppError as exc:
         await websocket.close(code=4403, reason=exc.code.value[:100])
         return

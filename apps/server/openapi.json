@@ -3565,6 +3565,46 @@
         "title": "SandboxAdminListResponse",
         "type": "object"
       },
+      "SandboxDownloadUrlResponse": {
+        "description": "15 分钟短效签名下载地址（不暴露 COS 桶名、端点或凭据）。",
+        "properties": {
+          "download_url": {
+            "title": "Download Url",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "expires_in_seconds": {
+            "title": "Expires In Seconds",
+            "type": "integer"
+          },
+          "filename": {
+            "title": "Filename",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "url",
+          "download_url",
+          "expires_in_seconds",
+          "expires_at",
+          "path",
+          "filename"
+        ],
+        "title": "SandboxDownloadUrlResponse",
+        "type": "object"
+      },
       "SandboxEgressPolicyRequest": {
         "description": "超管一键切换群组沙箱出网策略（public 公网 / blocked 禁止出网）。",
         "properties": {
@@ -3664,6 +3704,28 @@
         "title": "SandboxExecResponse",
         "type": "object"
       },
+      "SandboxFileCompleteRequest": {
+        "description": "完成工作区上传；直传模式下必须携带已上传分片 ETag 列表。",
+        "properties": {
+          "parts": {
+            "anyOf": [
+              {
+                "items": {
+                  "$ref": "#/components/schemas/SandboxUploadedPart"
+                },
+                "maxItems": 10000,
+                "type": "array"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Parts"
+          }
+        },
+        "title": "SandboxFileCompleteRequest",
+        "type": "object"
+      },
       "SandboxFileEntryResponse": {
         "description": "工作区目录项元数据。",
         "properties": {
@@ -3715,6 +3777,167 @@
         "title": "SandboxFileListResponse",
         "type": "object"
       },
+      "SandboxFilePresignRequest": {
+        "description": "申请工作区文件单次/分片上传会话并事务预占 5 GB 配额。",
+        "properties": {
+          "mime_type": {
+            "default": "application/octet-stream",
+            "maxLength": 128,
+            "title": "Mime Type",
+            "type": "string"
+          },
+          "path": {
+            "maxLength": 512,
+            "minLength": 1,
+            "title": "Path",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "maxLength": 64,
+                "minLength": 64,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "size_bytes": {
+            "description": "单文件上限 2 GiB",
+            "maximum": 2147483648.0,
+            "minimum": 1.0,
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "use_multipart": {
+            "anyOf": [
+              {
+                "type": "boolean"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "留空则超过 8 MiB 自动启用分片上传",
+            "title": "Use Multipart"
+          }
+        },
+        "required": [
+          "path",
+          "size_bytes"
+        ],
+        "title": "SandboxFilePresignRequest",
+        "type": "object"
+      },
+      "SandboxFilePresignResponse": {
+        "description": "工作区上传预占会话响应（server_proxy 模式只返回同源相对 API 路径）。",
+        "properties": {
+          "access_mode": {
+            "title": "Access Mode",
+            "type": "string"
+          },
+          "complete_endpoint": {
+            "title": "Complete Endpoint",
+            "type": "string"
+          },
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "expires_in_seconds": {
+            "title": "Expires In Seconds",
+            "type": "integer"
+          },
+          "fid": {
+            "format": "uuid",
+            "title": "Fid",
+            "type": "string"
+          },
+          "file_id": {
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          },
+          "group_id": {
+            "format": "uuid",
+            "title": "Group Id",
+            "type": "string"
+          },
+          "part_size_bytes": {
+            "title": "Part Size Bytes",
+            "type": "integer"
+          },
+          "parts": {
+            "items": {
+              "$ref": "#/components/schemas/SandboxUploadPartUrl"
+            },
+            "title": "Parts",
+            "type": "array"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "sha256": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Sha256"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "status": {
+            "default": "pending",
+            "title": "Status",
+            "type": "string"
+          },
+          "upload_strategy": {
+            "enum": [
+              "single",
+              "multipart"
+            ],
+            "title": "Upload Strategy",
+            "type": "string"
+          },
+          "upload_url": {
+            "anyOf": [
+              {
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Upload Url"
+          }
+        },
+        "required": [
+          "file_id",
+          "fid",
+          "group_id",
+          "path",
+          "size_bytes",
+          "access_mode",
+          "upload_strategy",
+          "part_size_bytes",
+          "complete_endpoint",
+          "expires_in_seconds",
+          "expires_at"
+        ],
+        "title": "SandboxFilePresignResponse",
+        "type": "object"
+      },
       "SandboxFileUploadRequest": {
         "description": "工作区文件上传请求（Base64 内容，上限 8 MiB）。",
         "properties": {
@@ -3740,6 +3963,18 @@
       "SandboxFileUploadResponse": {
         "description": "工作区文件上传成功响应。",
         "properties": {
+          "file_id": {
+            "anyOf": [
+              {
+                "format": "uuid",
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "File Id"
+          },
           "path": {
             "title": "Path",
             "type": "string"
@@ -4044,6 +4279,157 @@
         "title": "SandboxStatusResponse",
         "type": "object"
       },
+      "SandboxUploadPartResponse": {
+        "description": "服务端代理分片上传成功响应。",
+        "properties": {
+          "etag": {
+            "title": "Etag",
+            "type": "string"
+          },
+          "file_id": {
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          },
+          "part_number": {
+            "title": "Part Number",
+            "type": "integer"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "total_uploaded_bytes": {
+            "title": "Total Uploaded Bytes",
+            "type": "integer"
+          },
+          "uploaded_parts": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Uploaded Parts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "file_id",
+          "part_number",
+          "size_bytes",
+          "etag",
+          "uploaded_parts",
+          "total_uploaded_bytes"
+        ],
+        "title": "SandboxUploadPartResponse",
+        "type": "object"
+      },
+      "SandboxUploadPartUrl": {
+        "description": "单个分片的预签名/服务端代传 URL。",
+        "properties": {
+          "headers": {
+            "additionalProperties": {
+              "type": "string"
+            },
+            "title": "Headers",
+            "type": "object"
+          },
+          "method": {
+            "default": "PUT",
+            "title": "Method",
+            "type": "string"
+          },
+          "part_number": {
+            "title": "Part Number",
+            "type": "integer"
+          },
+          "url": {
+            "title": "Url",
+            "type": "string"
+          }
+        },
+        "required": [
+          "part_number",
+          "url"
+        ],
+        "title": "SandboxUploadPartUrl",
+        "type": "object"
+      },
+      "SandboxUploadStatusResponse": {
+        "description": "工作区分片断点续传进度。",
+        "properties": {
+          "expires_at": {
+            "format": "date-time",
+            "title": "Expires At",
+            "type": "string"
+          },
+          "file_id": {
+            "format": "uuid",
+            "title": "File Id",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          },
+          "status": {
+            "title": "Status",
+            "type": "string"
+          },
+          "total_uploaded_bytes": {
+            "title": "Total Uploaded Bytes",
+            "type": "integer"
+          },
+          "upload_strategy": {
+            "title": "Upload Strategy",
+            "type": "string"
+          },
+          "uploaded_parts": {
+            "items": {
+              "type": "integer"
+            },
+            "title": "Uploaded Parts",
+            "type": "array"
+          }
+        },
+        "required": [
+          "file_id",
+          "status",
+          "path",
+          "upload_strategy",
+          "size_bytes",
+          "uploaded_parts",
+          "total_uploaded_bytes",
+          "expires_at"
+        ],
+        "title": "SandboxUploadStatusResponse",
+        "type": "object"
+      },
+      "SandboxUploadedPart": {
+        "description": "客户端直传成功后回报的分片序号与 ETag。",
+        "properties": {
+          "etag": {
+            "maxLength": 256,
+            "minLength": 1,
+            "title": "Etag",
+            "type": "string"
+          },
+          "part_number": {
+            "maximum": 10000.0,
+            "minimum": 1.0,
+            "title": "Part Number",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "part_number",
+          "etag"
+        ],
+        "title": "SandboxUploadedPart",
+        "type": "object"
+      },
       "SaveAttachmentToDriveRequest": {
         "description": "经同地域免费内网 CopyObject 将聊天附件一键转存至个人 5 GB 云盘请求。",
         "properties": {
@@ -4073,6 +4459,64 @@
           }
         },
         "title": "SaveAttachmentToDriveRequest",
+        "type": "object"
+      },
+      "SaveAttachmentToSandboxRequest": {
+        "description": "将群聊附件经内网 CopyObject 转存进当前群工作区。",
+        "properties": {
+          "name": {
+            "anyOf": [
+              {
+                "maxLength": 255,
+                "minLength": 1,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "title": "Name"
+          },
+          "path": {
+            "anyOf": [
+              {
+                "maxLength": 512,
+                "type": "string"
+              },
+              {
+                "type": "null"
+              }
+            ],
+            "description": "目标工作区相对文件路径；留空使用附件原名放在工作区根目录",
+            "title": "Path"
+          }
+        },
+        "title": "SaveAttachmentToSandboxRequest",
+        "type": "object"
+      },
+      "SaveAttachmentToSandboxResponse": {
+        "description": "聊天附件转存工作区成功响应。",
+        "properties": {
+          "attachment_id": {
+            "format": "uuid",
+            "title": "Attachment Id",
+            "type": "string"
+          },
+          "path": {
+            "title": "Path",
+            "type": "string"
+          },
+          "size_bytes": {
+            "title": "Size Bytes",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "path",
+          "size_bytes",
+          "attachment_id"
+        ],
+        "title": "SaveAttachmentToSandboxResponse",
         "type": "object"
       },
       "SendMessageRequest": {
@@ -6802,6 +7246,93 @@
         "summary": "Save Chat Attachment To Drive",
         "tags": [
           "storage"
+        ]
+      }
+    },
+    "/v1/chat/attachments/{attachment_id}/save-to-sandbox": {
+      "post": {
+        "description": "经同地域内网 CopyObject 将群聊附件转存到当前群沙箱工作区。",
+        "operationId": "save_chat_attachment_to_sandbox_v1_chat_attachments__attachment_id__save_to_sandbox_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "attachment_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Attachment Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "group_id",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "format": "uuid",
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Group Id"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SaveAttachmentToSandboxRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SaveAttachmentToSandboxResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Save Chat Attachment To Sandbox",
+        "tags": [
+          "sandbox"
         ]
       }
     },
@@ -9819,6 +10350,522 @@
           }
         },
         "summary": "Sandbox Download File",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/download-url": {
+      "get": {
+        "description": "签发 15 分钟短效工作区单文件下载地址。",
+        "operationId": "sandbox_create_download_url_v1_groups__group_id__sandbox_files_download_url_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxDownloadUrlResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Create Download Url",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/presign": {
+      "post": {
+        "description": "申请工作区文件单次/分片上传会话并事务预占 5 GB 配额。",
+        "operationId": "sandbox_presign_file_upload_v1_groups__group_id__sandbox_files_presign_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxFilePresignRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "201": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxFilePresignResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Presign File Upload",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/signed-download": {
+      "get": {
+        "description": "校验短效 HMAC 签名后下载工作区文件（不依赖长期 Bearer 令牌）。",
+        "operationId": "sandbox_signed_download_v1_groups__group_id__sandbox_files_signed_download_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "path",
+            "required": true,
+            "schema": {
+              "maxLength": 512,
+              "minLength": 1,
+              "title": "Path",
+              "type": "string"
+            }
+          },
+          {
+            "in": "query",
+            "name": "expires",
+            "required": true,
+            "schema": {
+              "minimum": 1,
+              "title": "Expires",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "query",
+            "name": "signature",
+            "required": true,
+            "schema": {
+              "maxLength": 64,
+              "minLength": 64,
+              "title": "Signature",
+              "type": "string"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {}
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Signed Download",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/complete": {
+      "post": {
+        "description": "合并/校验分片并通过内网流式物化到沙箱 /workspace。",
+        "operationId": "sandbox_complete_file_upload_v1_groups__group_id__sandbox_files__file_id__complete_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxFileCompleteRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxFileUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Complete File Upload",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/content": {
+      "put": {
+        "description": "服务端代理单次上传工作区文件（实时计数、哈希验真并原子落盘）。",
+        "operationId": "sandbox_upload_file_content_v1_groups__group_id__sandbox_files__file_id__content_put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxFileUploadResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Upload File Content",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/parts/{part_number}": {
+      "put": {
+        "description": "服务端代理上传工作区文件分片（支持断点续传）。",
+        "operationId": "sandbox_upload_file_part_v1_groups__group_id__sandbox_files__file_id__parts__part_number__put",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "part_number",
+            "required": true,
+            "schema": {
+              "maximum": 10000,
+              "minimum": 1,
+              "title": "Part Number",
+              "type": "integer"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxUploadPartResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Upload File Part",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/files/{file_id}/upload-status": {
+      "get": {
+        "description": "查询工作区文件分片上传的断点续传进度。",
+        "operationId": "sandbox_upload_status_v1_groups__group_id__sandbox_files__file_id__upload_status_get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "path",
+            "name": "file_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "File Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxUploadStatusResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Upload Status",
         "tags": [
           "sandbox"
         ]

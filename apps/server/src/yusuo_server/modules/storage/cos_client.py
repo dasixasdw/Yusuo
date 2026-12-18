@@ -273,6 +273,18 @@ class StorageGateway(Protocol):
         """在同桶内执行零外网流量服务端 CopyObject。"""
         ...
 
+    async def generate_presigned_url(
+        self,
+        object_key: str,
+        *,
+        method: str = "GET",
+        expires_seconds: int = 900,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> str:
+        """生成仅限单一对象 Key 的短效预签名 URL（仅 presigned_direct 模式使用）。"""
+        ...
+
     async def delete_object(self, object_key: str) -> None:
         """幂等物理删除私有桶单个对象。"""
         ...
@@ -668,6 +680,45 @@ class TencentCosStorageGateway:
             content_type=meta.content_type,
         )
 
+    async def generate_presigned_url(
+        self,
+        object_key: str,
+        *,
+        method: str = "GET",
+        expires_seconds: int = 900,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> str:
+        """调用 COS SDK 生成短效预签名 URL；同步 SDK 始终在 worker 线程中执行。"""
+        safe_key = sanitize_object_key(object_key)
+        http_method = method.upper()
+        if http_method not in {"GET", "PUT", "HEAD"}:
+            raise AppError(
+                code=ErrorCode.BAD_REQUEST,
+                message="不支持的预签名请求方法",
+                status_code=400,
+            )
+        expires = max(1, min(int(expires_seconds), 7 * 24 * 3600))
+        sign_params = dict(params or {})
+        sign_headers = dict(headers or {})
+
+        def _sign() -> str:
+            return str(
+                self._client.get_presigned_url(
+                    Bucket=self._bucket,
+                    Key=safe_key,
+                    Method=http_method,
+                    Expired=expires,
+                    Params=sign_params,
+                    Headers=sign_headers,
+                )
+            )
+
+        try:
+            return await asyncio.to_thread(_sign)
+        except (CosServiceError, CosClientError) as exc:
+            raise self._handle_cos_error("generate_presigned_url", exc) from exc
+
     async def delete_object(self, object_key: str) -> None:
         """幂等删除私有桶对象。"""
         safe_key = sanitize_object_key(object_key)
@@ -1056,6 +1107,23 @@ class LocalDiskStorageGateway:
             )
 
         return await asyncio.to_thread(_copy)
+
+    async def generate_presigned_url(
+        self,
+        object_key: str,
+        *,
+        method: str = "GET",
+        expires_seconds: int = 900,
+        params: dict[str, str] | None = None,
+        headers: dict[str, str] | None = None,
+    ) -> str:
+        """本地开发网关无公网直传端点，显式拒绝以免误暴露本地文件。"""
+        _ = (object_key, method, expires_seconds, params, headers)
+        raise AppError(
+            code=ErrorCode.BAD_REQUEST,
+            message="本地对象存储不支持预签名直传，请使用 server_proxy 模式",
+            status_code=400,
+        )
 
     async def delete_object(self, object_key: str) -> None:
         """幂等删除本地模拟桶对象。"""

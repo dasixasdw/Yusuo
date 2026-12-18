@@ -15,12 +15,16 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import codecs
 import os
 import posixpath
 import shlex
 import time
+import uuid
+from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
+from pathlib import Path
 from typing import Protocol
 
 SANDBOX_NETWORK = "yusuo-sandbox-net"
@@ -62,6 +66,9 @@ class SandboxExecResult:
     truncated: bool
 
 
+SandboxChunkHandler = Callable[[str, str], Awaitable[None] | None]
+
+
 @dataclass(frozen=True)
 class SandboxFileEntry:
     """工作区目录项（只读元数据）。"""
@@ -90,9 +97,22 @@ class SandboxRunner(Protocol):
         ...
 
     async def exec(
-        self, container_id: str, command: str, timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS
+        self,
+        container_id: str,
+        command: str,
+        timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
     ) -> SandboxExecResult:
         """在运行中的容器内执行非交互式命令。"""
+        ...
+
+    async def exec_stream(
+        self,
+        container_id: str,
+        command: str,
+        timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+        on_chunk: SandboxChunkHandler | None = None,
+    ) -> SandboxExecResult:
+        """流式执行非交互式命令，把 stdout/stderr 增量块回调给调用方。"""
         ...
 
     async def list_files(self, container_id: str, directory: str) -> list[SandboxFileEntry]:
@@ -109,6 +129,24 @@ class SandboxRunner(Protocol):
 
     async def delete_file(self, container_id: str, target_path: str) -> None:
         """删除工作区内的文件或目录（工作区根目录受保护）。"""
+        ...
+
+    async def put_file_from_path(
+        self, container_id: str, target_path: str, source_path: Path
+    ) -> None:
+        """从宿主机临时文件原子写入工作区文件。"""
+        ...
+
+    async def export_snapshot(self, container_id: str, destination_path: Path) -> int:
+        """将 /workspace 打包为 tar.zst 并写入宿主机临时文件，返回字节数。"""
+        ...
+
+    async def restore_snapshot(self, *, group_id: str, image_tag: str, source_path: Path) -> None:
+        """把 tar.zst 快照解压回该群新建的 5 GiB 工作区（应在 run 之前调用）。"""
+        ...
+
+    async def workspace_usage_bytes(self, container_id: str) -> int:
+        """统计 /workspace 内普通文件的实际字节总数。"""
         ...
 
 
@@ -201,7 +239,12 @@ def sanitize_workspace_path(raw_path: str) -> str:
     stripped = raw_path.strip()
     if len(stripped) >= 2 and stripped[1] == ":":
         raise ValueError("工作区路径不得包含驱动器盘符")
-    stripped = stripped.lstrip("/")
+    # WHY: 目录浏览/上传响应返回容器绝对路径 /workspace/...，客户端原样回传时必须可幂等规范化，
+    # 不能把 /workspace 前缀再次拼成 /workspace/workspace/...。
+    if stripped == SANDBOX_WORKSPACE_ROOT or stripped.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
+        stripped = stripped[len(SANDBOX_WORKSPACE_ROOT) :].lstrip("/")
+    else:
+        stripped = stripped.lstrip("/")
     if stripped in ("", "."):
         return SANDBOX_WORKSPACE_ROOT
     parts = stripped.split("/")
@@ -248,13 +291,9 @@ class DockerSandboxRunner:
         self._network = network
         self._max_output_bytes = max_output_bytes
         self._workspace_root = (
-            workspace_root
-            or os.environ.get("YUSUO_SANDBOX_ROOT")
-            or SANDBOX_HOST_WORKSPACE_ROOT
+            workspace_root or os.environ.get("YUSUO_SANDBOX_ROOT") or SANDBOX_HOST_WORKSPACE_ROOT
         )
-        self._host_setup_script = host_setup_script or os.environ.get(
-            "YUSUO_SANDBOX_HOST_SCRIPT"
-        )
+        self._host_setup_script = host_setup_script or os.environ.get("YUSUO_SANDBOX_HOST_SCRIPT")
 
     async def _run_host_setup(self, action: str, group_id: str) -> None:
         """调用 root 授权的宿主 helper 准备/卸载 5 GiB ext4 环回镜像挂载。"""
@@ -310,7 +349,9 @@ class DockerSandboxRunner:
     async def is_available(self) -> bool:
         """探测 Docker 守护进程是否就绪（5 秒超时，不抛异常）。"""
         try:
-            code, _, _ = await self._invoke(["info", "--format", "{{.ServerVersion}}"], timeout_seconds=5)
+            code, _, _ = await self._invoke(
+                ["info", "--format", "{{.ServerVersion}}"], timeout_seconds=5
+            )
         except SandboxRunnerError:
             return False
         return code == 0
@@ -320,9 +361,7 @@ class DockerSandboxRunner:
         await self._run_host_setup("prepare", group_id)
         # 清理异常退出后遗留的同名容器，避免 docker run 名称冲突导致沙箱无法恢复。
         with suppress(SandboxRunnerError):
-            await self._invoke(
-                ["rm", "-f", build_container_name(group_id)], timeout_seconds=20
-            )
+            await self._invoke(["rm", "-f", build_container_name(group_id)], timeout_seconds=20)
         args = build_docker_run_args(
             group_id=group_id,
             image_tag=image_tag,
@@ -369,6 +408,16 @@ class DockerSandboxRunner:
         timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
     ) -> SandboxExecResult:
         """在容器内以非特权用户执行命令，带超时与 1 MiB 输出截断。"""
+        return await self.exec_stream(container_id, command, timeout_seconds, None)
+
+    async def exec_stream(
+        self,
+        container_id: str,
+        command: str,
+        timeout_seconds: int = SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+        on_chunk: SandboxChunkHandler | None = None,
+    ) -> SandboxExecResult:
+        """实时读取子进程 stdout/stderr 并逐块回调，同时保留原有超时与截断语义。"""
         started = time.monotonic()
         args = [
             "exec",
@@ -382,31 +431,90 @@ class DockerSandboxRunner:
             command,
         ]
         try:
-            code, stdout_raw, stderr_raw = await self._invoke(args, timeout_seconds=timeout_seconds)
-        except SandboxRunnerError as exc:
-            if "超时" in str(exc):
-                duration_ms = int((time.monotonic() - started) * 1000)
-                return SandboxExecResult(
-                    exit_code=124,
-                    stdout="",
-                    stderr=f"命令执行超时（{timeout_seconds}s）已被终止",
-                    duration_ms=duration_ms,
-                    truncated=False,
-                )
-            raise
-        stdout, out_truncated = _decode_clipped(stdout_raw, self._max_output_bytes)
-        stderr, err_truncated = _decode_clipped(stderr_raw, self._max_output_bytes)
+            process = await asyncio.create_subprocess_exec(
+                self._docker_binary,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise SandboxRunnerError("Docker Engine 不可用（未安装或守护进程未启动）") from exc
+
+        buffers: dict[str, bytearray] = {"stdout": bytearray(), "stderr": bytearray()}
+        truncated_flag = {"value": False}
+
+        async def _emit(stream_name: str, text: str) -> None:
+            if not text or on_chunk is None:
+                return
+            try:
+                maybe = on_chunk(stream_name, text)
+                if maybe is not None:
+                    await maybe
+            except Exception:  # noqa: S110
+                # 实时卡片推送失败不应中断沙箱内命令，最终结果仍会落库。
+                pass
+
+        async def _pump(stream: asyncio.StreamReader | None, stream_name: str) -> None:
+            if stream is None:
+                return
+            decoder = codecs.getincrementaldecoder("utf-8")(errors="replace")
+            buf = buffers[stream_name]
+            while True:
+                chunk = await stream.read(4096)
+                if not chunk:
+                    break
+                remaining = self._max_output_bytes - len(buf)
+                if remaining <= 0:
+                    truncated_flag["value"] = True
+                    continue
+                piece = chunk[:remaining]
+                if len(piece) < len(chunk):
+                    truncated_flag["value"] = True
+                buf.extend(piece)
+                await _emit(stream_name, decoder.decode(piece, final=False))
+            await _emit(stream_name, decoder.decode(b"", final=True))
+
+        stdout_task = asyncio.create_task(_pump(process.stdout, "stdout"))
+        stderr_task = asyncio.create_task(_pump(process.stderr, "stderr"))
+        timed_out = False
+        try:
+            async with asyncio.timeout(timeout_seconds):
+                await asyncio.gather(stdout_task, stderr_task)
+                await process.wait()
+        except TimeoutError:
+            timed_out = True
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            for task in (stdout_task, stderr_task):
+                task.cancel()
+            await asyncio.gather(stdout_task, stderr_task, return_exceptions=True)
+        code = int(process.returncode or 0)
+        if timed_out:
+            code = 124
+            timeout_message = f"命令执行超时（{timeout_seconds}s）已被终止"
+            err_buf = buffers["stderr"]
+            remaining = max(self._max_output_bytes - len(err_buf), 0)
+            piece = timeout_message.encode("utf-8")[:remaining]
+            err_buf.extend(piece)
+            await _emit("stderr", timeout_message[: len(piece.decode("utf-8", errors="ignore"))])
+
+        stdout = bytes(buffers["stdout"]).decode("utf-8", errors="replace")
+        stderr = bytes(buffers["stderr"]).decode("utf-8", errors="replace")
         return SandboxExecResult(
             exit_code=code,
             stdout=stdout,
             stderr=stderr,
             duration_ms=int((time.monotonic() - started) * 1000),
-            truncated=out_truncated or err_truncated,
+            truncated=truncated_flag["value"],
         )
 
     async def list_files(self, container_id: str, directory: str) -> list[SandboxFileEntry]:
         """通过容器内 GNU find 列出目录子项（仅限 /workspace 根内路径）。"""
-        if not directory.startswith(f"{SANDBOX_WORKSPACE_ROOT}/") and directory != SANDBOX_WORKSPACE_ROOT:
+        if (
+            not directory.startswith(f"{SANDBOX_WORKSPACE_ROOT}/")
+            and directory != SANDBOX_WORKSPACE_ROOT
+        ):
             raise SandboxRunnerError("工作区路径越界")
         script = (
             f"find {shlex.quote(directory)} -mindepth 1 -maxdepth 1 "
@@ -448,13 +556,16 @@ class DockerSandboxRunner:
         return sorted(entries, key=lambda item: (not item.is_dir, item.name))
 
     async def put_file(self, container_id: str, target_path: str, data: bytes) -> None:
-        """把字节写入容器工作区文件。
+        """把字节原子写入容器工作区文件。
 
         WHY: 不使用 ``docker exec -i`` 的 stdin 管道（在部分 Docker CLI 版本上会等待 EOF 挂起），
-        改为按 96 KiB Base64 分块作为参数传给容器内 ``base64 -d`` 追加写入。
+        改为按 96 KiB Base64 分块作为参数传给容器内 ``base64 -d`` 追加写入临时文件，最后 rename。
         """
         if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
             raise SandboxRunnerError("工作区目标路径越界")
+        temp_path = posixpath.join(
+            posixpath.dirname(target_path), f".yusuo-upload-{uuid.uuid4().hex}.part"
+        )
         code, _, stderr = await self._invoke(
             [
                 "exec",
@@ -465,22 +576,42 @@ class DockerSandboxRunner:
                 container_id,
                 "/bin/sh",
                 "-c",
-                'mkdir -p "$(dirname "$1")" && : > "$1"',
+                'mkdir -p "$(dirname "$1")" && : > "$2" && chmod 600 "$2"',
                 "sh",
                 target_path,
+                temp_path,
             ],
             timeout_seconds=20,
         )
         if code != 0:
             reason = stderr[:200].decode("utf-8", errors="replace").strip()
             raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
-        if not data:
-            return
-        encoded = base64.b64encode(data).decode("ascii")
-        chunk_size = 96 * 1024  # 必须为 4 的倍数，保证每块可独立 base64 解码
-        for offset in range(0, len(encoded), chunk_size):
-            chunk = encoded[offset : offset + chunk_size]
-            append_code, _, append_err = await self._invoke(
+        try:
+            encoded = base64.b64encode(data).decode("ascii")
+            chunk_size = 96 * 1024  # 必须为 4 的倍数，保证每块可独立 base64 解码
+            for offset in range(0, len(encoded), chunk_size):
+                chunk = encoded[offset : offset + chunk_size]
+                append_code, _, append_err = await self._invoke(
+                    [
+                        "exec",
+                        "--user",
+                        "1000:1000",
+                        "--workdir",
+                        SANDBOX_WORKSPACE_ROOT,
+                        container_id,
+                        "/bin/sh",
+                        "-c",
+                        'printf %s "$1" | base64 -d >> "$2"',
+                        "sh",
+                        chunk,
+                        temp_path,
+                    ],
+                    timeout_seconds=20,
+                )
+                if append_code != 0:
+                    reason = append_err[:200].decode("utf-8", errors="replace").strip()
+                    raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+            move_code, _, move_err = await self._invoke(
                 [
                     "exec",
                     "--user",
@@ -488,18 +619,129 @@ class DockerSandboxRunner:
                     "--workdir",
                     SANDBOX_WORKSPACE_ROOT,
                     container_id,
-                    "/bin/sh",
-                    "-c",
-                    'printf %s "$1" | base64 -d >> "$2"',
-                    "sh",
-                    chunk,
+                    "mv",
+                    "-f",
+                    "--",
+                    temp_path,
                     target_path,
                 ],
                 timeout_seconds=20,
             )
-            if append_code != 0:
-                reason = append_err[:200].decode("utf-8", errors="replace").strip()
-                raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+            if move_code != 0:
+                reason = move_err[:200].decode("utf-8", errors="replace").strip()
+                raise SandboxRunnerError(f"原子落盘失败：{reason}")
+        except Exception:
+            with suppress(Exception):
+                await self._invoke(
+                    [
+                        "exec",
+                        "--user",
+                        "1000:1000",
+                        "--workdir",
+                        SANDBOX_WORKSPACE_ROOT,
+                        container_id,
+                        "rm",
+                        "-f",
+                        "--",
+                        temp_path,
+                    ],
+                    timeout_seconds=10,
+                )
+            raise
+
+    async def put_file_from_path(
+        self, container_id: str, target_path: str, source_path: Path
+    ) -> None:
+        """从宿主机临时文件分块写入容器工作区，避免将 GB 级对象整体读入内存。"""
+        if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
+            raise SandboxRunnerError("工作区目标路径越界")
+        temp_path = posixpath.join(
+            posixpath.dirname(target_path), f".yusuo-upload-{uuid.uuid4().hex}.part"
+        )
+        code, _, stderr = await self._invoke(
+            [
+                "exec",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "/bin/sh",
+                "-c",
+                'mkdir -p "$(dirname "$1")" && : > "$2" && chmod 600 "$2"',
+                "sh",
+                target_path,
+                temp_path,
+            ],
+            timeout_seconds=20,
+        )
+        if code != 0:
+            reason = stderr[:200].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+        try:
+            with source_path.open("rb") as fp:
+                while True:
+                    raw = await asyncio.to_thread(fp.read, 72 * 1024)
+                    if not raw:
+                        break
+                    chunk = base64.b64encode(raw).decode("ascii")
+                    append_code, _, append_err = await self._invoke(
+                        [
+                            "exec",
+                            "--user",
+                            "1000:1000",
+                            "--workdir",
+                            SANDBOX_WORKSPACE_ROOT,
+                            container_id,
+                            "/bin/sh",
+                            "-c",
+                            'printf %s "$1" | base64 -d >> "$2"',
+                            "sh",
+                            chunk,
+                            temp_path,
+                        ],
+                        timeout_seconds=30,
+                    )
+                    if append_code != 0:
+                        reason = append_err[:200].decode("utf-8", errors="replace").strip()
+                        raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+            move_code, _, move_err = await self._invoke(
+                [
+                    "exec",
+                    "--user",
+                    "1000:1000",
+                    "--workdir",
+                    SANDBOX_WORKSPACE_ROOT,
+                    container_id,
+                    "mv",
+                    "-f",
+                    "--",
+                    temp_path,
+                    target_path,
+                ],
+                timeout_seconds=20,
+            )
+            if move_code != 0:
+                reason = move_err[:200].decode("utf-8", errors="replace").strip()
+                raise SandboxRunnerError(f"原子落盘失败：{reason}")
+        except Exception:
+            with suppress(Exception):
+                await self._invoke(
+                    [
+                        "exec",
+                        "--user",
+                        "1000:1000",
+                        "--workdir",
+                        SANDBOX_WORKSPACE_ROOT,
+                        container_id,
+                        "rm",
+                        "-f",
+                        "--",
+                        temp_path,
+                    ],
+                    timeout_seconds=10,
+                )
+            raise
 
     async def read_file(self, container_id: str, target_path: str) -> bytes:
         """读取工作区文件原始字节。"""
@@ -525,7 +767,10 @@ class DockerSandboxRunner:
 
     async def delete_file(self, container_id: str, target_path: str) -> None:
         """删除工作区文件或目录；SECURITY: 绝不允许删除 /workspace 根目录。"""
-        if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/") or target_path == SANDBOX_WORKSPACE_ROOT:
+        if (
+            not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/")
+            or target_path == SANDBOX_WORKSPACE_ROOT
+        ):
             raise SandboxRunnerError("受保护的工作区路径不可删除")
         code, _, stderr = await self._invoke(
             [
@@ -545,3 +790,157 @@ class DockerSandboxRunner:
         if code != 0:
             reason = stderr[:200].decode("utf-8", errors="replace").strip()
             raise SandboxRunnerError(f"删除工作区文件失败：{reason}")
+
+    async def workspace_usage_bytes(self, container_id: str) -> int:
+        """通过容器内 find 汇总 /workspace 实际文件字节数（排除 lost+found 目录）。"""
+        script = (
+            "find /workspace -mindepth 1 -path /workspace/lost+found -prune -o "
+            "-type f -printf '%s\\n' 2>/dev/null | awk '{s+=$1} END {print s+0}'"
+        )
+        code, stdout, _ = await self._invoke(
+            [
+                "exec",
+                "--user",
+                "1000:1000",
+                "--workdir",
+                SANDBOX_WORKSPACE_ROOT,
+                container_id,
+                "/bin/sh",
+                "-lc",
+                script,
+            ],
+            timeout_seconds=20,
+        )
+        if code != 0:
+            return 0
+        try:
+            return max(int(stdout.decode("utf-8", errors="replace").strip().splitlines()[-1]), 0)
+        except (ValueError, IndexError):
+            return 0
+
+    async def export_snapshot(self, container_id: str, destination_path: Path) -> int:
+        """在容器内用 tar+zstd 流式导出 /workspace；归档只经进程管道，不进入内存。"""
+        args = [
+            "exec",
+            "--user",
+            "1000:1000",
+            "--workdir",
+            SANDBOX_WORKSPACE_ROOT,
+            container_id,
+            "/bin/sh",
+            "-lc",
+            "tar --exclude=./lost+found -cf - . | zstd -T0 -3 -q -c",
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self._docker_binary,
+                *args,
+                stdout=asyncio.subprocess.PIPE,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise SandboxRunnerError("Docker Engine 不可用") from exc
+
+        async def _drain_stderr() -> bytes:
+            if process.stderr is None:
+                return b""
+            return await process.stderr.read()
+
+        stderr_task = asyncio.create_task(_drain_stderr())
+        try:
+            async with asyncio.timeout(300):
+                fp = await asyncio.to_thread(destination_path.open, "wb")
+                try:
+                    while process.stdout is not None:
+                        chunk = await process.stdout.read(64 * 1024)
+                        if not chunk:
+                            break
+                        await asyncio.to_thread(fp.write, chunk)
+                finally:
+                    await asyncio.to_thread(fp.close)
+                code = await process.wait()
+                stderr = await stderr_task
+        except TimeoutError as exc:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            stderr_task.cancel()
+            raise SandboxRunnerError("导出工作区快照超时") from exc
+        if code != 0:
+            reason = stderr[:400].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"导出工作区快照失败：{reason or 'docker exec 返回非零'}")
+        size = (await asyncio.to_thread(destination_path.stat)).st_size
+        if size <= 0:
+            raise SandboxRunnerError("导出工作区快照失败：归档为空")
+        return size
+
+    async def restore_snapshot(self, *, group_id: str, image_tag: str, source_path: Path) -> None:
+        """准备并挂载群工作区后，用受限一次性容器把快照解压回 /workspace。"""
+        await self._run_host_setup("prepare", group_id)
+        mount_source = workspace_host_path(group_id, self._workspace_root)
+        args = [
+            "run",
+            "--rm",
+            "-i",
+            "--user",
+            "1000:1000",
+            "--read-only",
+            "--cap-drop=ALL",
+            "--security-opt=no-new-privileges:true",
+            "--network",
+            "none",
+            "--pids-limit=64",
+            "--memory=512m",
+            "--mount",
+            f"type=bind,source={mount_source},target={SANDBOX_WORKSPACE_ROOT}",
+            "--workdir",
+            SANDBOX_WORKSPACE_ROOT,
+            image_tag,
+            "/bin/sh",
+            "-lc",
+            "find /workspace -mindepth 1 -maxdepth 1 ! -name lost+found -exec rm -rf -- {} + "
+            "&& zstd -d -q -c | tar -C /workspace --no-same-owner --no-same-permissions -xf -",
+        ]
+        try:
+            process = await asyncio.create_subprocess_exec(
+                self._docker_binary,
+                *args,
+                stdin=asyncio.subprocess.PIPE,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+        except (FileNotFoundError, PermissionError) as exc:
+            raise SandboxRunnerError("Docker Engine 不可用") from exc
+
+        async def _drain_stderr() -> bytes:
+            if process.stderr is None:
+                return b""
+            return await process.stderr.read()
+
+        stderr_task = asyncio.create_task(_drain_stderr())
+        try:
+            async with asyncio.timeout(300):
+                with source_path.open("rb") as fp:
+                    while True:
+                        chunk = await asyncio.to_thread(fp.read, 64 * 1024)
+                        if not chunk:
+                            break
+                        if process.stdin is None:
+                            break
+                        process.stdin.write(chunk)
+                        await process.stdin.drain()
+                if process.stdin is not None:
+                    process.stdin.close()
+                    with suppress(Exception):
+                        await process.stdin.wait_closed()
+                code = await process.wait()
+                stderr = await stderr_task
+        except TimeoutError as exc:
+            with suppress(ProcessLookupError):
+                process.kill()
+            await process.wait()
+            stderr_task.cancel()
+            raise SandboxRunnerError("恢复工作区快照超时") from exc
+        if code != 0:
+            reason = stderr[:400].decode("utf-8", errors="replace").strip()
+            raise SandboxRunnerError(f"恢复工作区快照失败：{reason or 'docker run 返回非零'}")

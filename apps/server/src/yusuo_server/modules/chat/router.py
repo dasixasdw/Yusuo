@@ -59,6 +59,8 @@ from yusuo_server.modules.chat.schemas import (
     UpdateGroupRequest,
 )
 from yusuo_server.modules.chat.service import ChatService
+from yusuo_server.modules.sandbox.router import get_sandbox_runner
+from yusuo_server.modules.sandbox.service import SandboxService
 
 router = APIRouter(tags=["chat"])
 
@@ -76,6 +78,15 @@ def get_chat_service(
         link_preview_fetcher=request.app.state.link_preview_fetcher,
         content_moderator=request.app.state.content_moderator,
         auth_service=auth_service,
+        sandbox_service=SandboxService(
+            session=session,
+            settings=request.app.state.settings,
+            storage_gateway=request.app.state.storage_gateway,
+            runner=get_sandbox_runner(request),
+            auth_service=auth_service,
+            realtime_hub=request.app.state.realtime_hub,
+            seq_locks=request.app.state.conversation_seq_locks,
+        ),
     )
 
 

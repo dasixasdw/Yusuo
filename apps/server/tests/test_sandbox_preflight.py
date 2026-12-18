@@ -132,7 +132,13 @@ def test_docker_run_args_enforce_all_hard_isolation_redlines() -> None:
     assert not any(arg.startswith("-p") or arg.startswith("--publish") for arg in args)
     assert build_container_name("0196a3f0-1234-7000-8000-abcdef") == "yusuo-sbx-0196a3f01234"
     # 宿主机防火墙需要阻断的网段覆盖回环、云元数据与 RFC1918。
-    for cidr in ("127.0.0.0/8", "169.254.169.254/32", "10.0.0.0/8", "172.16.0.0/12", "192.168.0.0/16"):
+    for cidr in (
+        "127.0.0.0/8",
+        "169.254.169.254/32",
+        "10.0.0.0/8",
+        "172.16.0.0/12",
+        "192.168.0.0/16",
+    ):
         assert cidr in BLOCKED_EGRESS_CIDRS
 
 

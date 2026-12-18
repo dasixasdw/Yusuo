@@ -26,7 +26,9 @@ def upgrade() -> None:
         "group_sandboxes",
         sa.Column("group_id", sa.Uuid(as_uuid=True), nullable=False),
         sa.Column("status", sa.String(length=16), nullable=False, server_default="disabled"),
-        sa.Column("image_tag", sa.String(length=128), nullable=False, server_default="yusuo-sandbox:base"),
+        sa.Column(
+            "image_tag", sa.String(length=128), nullable=False, server_default="yusuo-sandbox:base"
+        ),
         sa.Column("quota_bytes", sa.BigInteger(), nullable=False, server_default=str(_QUOTA_BYTES)),
         sa.Column("used_bytes", sa.BigInteger(), nullable=False, server_default="0"),
         sa.Column("reserved_bytes", sa.BigInteger(), nullable=False, server_default="0"),
@@ -34,8 +36,12 @@ def upgrade() -> None:
         sa.Column("container_id", sa.String(length=128), nullable=True),
         sa.Column("snapshot_key", sa.Text(), nullable=True),
         sa.Column("last_active_at", sa.DateTime(timezone=True), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.Column("updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
+        sa.Column(
+            "updated_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
+        ),
         sa.CheckConstraint(
             "status IN ('disabled', 'sleeping', 'starting', 'running', 'suspended')",
             name="ck_group_sandboxes_group_sandbox_status_valid",
@@ -53,7 +59,10 @@ def upgrade() -> None:
             name="ck_group_sandboxes_group_sandbox_quota_within_limit",
         ),
         sa.ForeignKeyConstraint(
-            ["group_id"], ["conversations.id"], name="fk_group_sandboxes_group_id_conversations", ondelete="CASCADE"
+            ["group_id"],
+            ["conversations.id"],
+            name="fk_group_sandboxes_group_id_conversations",
+            ondelete="CASCADE",
         ),
         sa.PrimaryKeyConstraint("group_id", name="pk_group_sandboxes"),
     )
@@ -68,15 +77,26 @@ def upgrade() -> None:
         sa.Column("command", sa.Text(), nullable=False),
         sa.Column("exit_code", sa.Integer(), nullable=True),
         sa.Column("duration_ms", sa.Integer(), nullable=True),
-        sa.Column("created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()),
-        sa.ForeignKeyConstraint(
-            ["group_id"], ["conversations.id"], name="fk_sandbox_exec_logs_group_id_conversations", ondelete="CASCADE"
+        sa.Column(
+            "created_at", sa.DateTime(timezone=True), nullable=False, server_default=sa.func.now()
         ),
         sa.ForeignKeyConstraint(
-            ["actor_user_id"], ["users.id"], name="fk_sandbox_exec_logs_actor_user_id_users", ondelete="CASCADE"
+            ["group_id"],
+            ["conversations.id"],
+            name="fk_sandbox_exec_logs_group_id_conversations",
+            ondelete="CASCADE",
         ),
         sa.ForeignKeyConstraint(
-            ["message_id"], ["messages.id"], name="fk_sandbox_exec_logs_message_id_messages", ondelete="SET NULL"
+            ["actor_user_id"],
+            ["users.id"],
+            name="fk_sandbox_exec_logs_actor_user_id_users",
+            ondelete="CASCADE",
+        ),
+        sa.ForeignKeyConstraint(
+            ["message_id"],
+            ["messages.id"],
+            name="fk_sandbox_exec_logs_message_id_messages",
+            ondelete="SET NULL",
         ),
         sa.PrimaryKeyConstraint("id", name="pk_sandbox_exec_logs"),
     )

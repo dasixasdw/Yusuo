@@ -12,8 +12,10 @@ from __future__ import annotations
 import uuid
 from datetime import UTC, datetime
 from enum import StrEnum
+from typing import Any
 
 from sqlalchemy import (
+    JSON,
     BigInteger,
     CheckConstraint,
     DateTime,
@@ -24,10 +26,14 @@ from sqlalchemy import (
     Text,
     Uuid,
 )
+from sqlalchemy.dialects import postgresql
 from sqlalchemy.orm import Mapped, mapped_column
 
 from yusuo_server.core.db import Base
 from yusuo_server.core.ids import new_uuid7
+
+# WHY: 生产 PostgreSQL 使用原生 JSONB，SQLite 单元测试自动回退标准 JSON。
+_JSONB_COMPAT = JSON().with_variant(postgresql.JSONB(), "postgresql")
 
 #: 单群沙箱默认磁盘配额（5 GiB 稀疏 ext4 硬封顶）。
 SANDBOX_QUOTA_BYTES: int = 5 * 1024 * 1024 * 1024
@@ -55,6 +61,15 @@ class SandboxEgressPolicy(StrEnum):
 
     PUBLIC = "public"
     BLOCKED = "blocked"
+
+
+class SandboxUploadStatus(StrEnum):
+    """工作区分片上传会话状态机。"""
+
+    PENDING = "pending"
+    COMPLETED = "completed"
+    FAILED = "failed"
+    EXPIRED = "expired"
 
 
 class GroupSandbox(Base):
@@ -89,9 +104,7 @@ class GroupSandbox(Base):
     status: Mapped[str] = mapped_column(
         String(16), nullable=False, default=SandboxStatus.DISABLED.value
     )
-    image_tag: Mapped[str] = mapped_column(
-        String(128), nullable=False, default=SANDBOX_BASE_IMAGE
-    )
+    image_tag: Mapped[str] = mapped_column(String(128), nullable=False, default=SANDBOX_BASE_IMAGE)
     quota_bytes: Mapped[int] = mapped_column(
         BigInteger, nullable=False, default=SANDBOX_QUOTA_BYTES
     )
@@ -102,9 +115,7 @@ class GroupSandbox(Base):
     )
     container_id: Mapped[str | None] = mapped_column(String(128), nullable=True)
     snapshot_key: Mapped[str | None] = mapped_column(Text, nullable=True)
-    last_active_at: Mapped[datetime | None] = mapped_column(
-        DateTime(timezone=True), nullable=True
-    )
+    last_active_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
     )
@@ -117,13 +128,9 @@ class SandboxExecLog(Base):
     """`/terminal` 指令执行留痕（退出码、耗时与创建时间）。"""
 
     __tablename__ = "sandbox_exec_logs"
-    __table_args__ = (
-        Index("idx_sandbox_exec_logs_group_created", "group_id", "created_at"),
-    )
+    __table_args__ = (Index("idx_sandbox_exec_logs_group_created", "group_id", "created_at"),)
 
-    id: Mapped[uuid.UUID] = mapped_column(
-        Uuid(as_uuid=True), primary_key=True, default=new_uuid7
-    )
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=new_uuid7)
     group_id: Mapped[uuid.UUID] = mapped_column(
         Uuid(as_uuid=True),
         ForeignKey("conversations.id", ondelete="CASCADE"),
@@ -140,4 +147,56 @@ class SandboxExecLog(Base):
     duration_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+
+
+class SandboxUpload(Base):
+    """工作区分片/单次上传会话（记录预占、已完成分片与 staging 对象 Key）。"""
+
+    __tablename__ = "sandbox_uploads"
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('pending', 'completed', 'failed', 'expired')",
+            name="sandbox_upload_status_valid",
+        ),
+        CheckConstraint(
+            "upload_strategy IN ('single', 'multipart')",
+            name="sandbox_upload_strategy_valid",
+        ),
+        CheckConstraint("size_bytes > 0", name="sandbox_upload_size_positive"),
+        Index("idx_sandbox_uploads_group_created", "group_id", "created_at"),
+        Index("idx_sandbox_uploads_actor_created", "actor_user_id", "created_at"),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=new_uuid7)
+    group_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    actor_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True), ForeignKey("users.id", ondelete="CASCADE"), nullable=False
+    )
+    target_path: Mapped[str] = mapped_column(Text, nullable=False)
+    object_key: Mapped[str] = mapped_column(Text, nullable=False)
+    size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    sha256: Mapped[str | None] = mapped_column(String(64), nullable=True)
+    mime_type: Mapped[str] = mapped_column(
+        String(128), nullable=False, default="application/octet-stream"
+    )
+    upload_strategy: Mapped[str] = mapped_column(String(16), nullable=False)
+    part_size_bytes: Mapped[int] = mapped_column(Integer, nullable=False)
+    upload_id: Mapped[str | None] = mapped_column(Text, nullable=True)
+    uploaded_parts_json: Mapped[dict[str, Any]] = mapped_column(
+        _JSONB_COMPAT, nullable=False, default=dict
+    )
+    status: Mapped[str] = mapped_column(
+        String(16), nullable=False, default=SandboxUploadStatus.PENDING.value
+    )
+    expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True), nullable=False, default=_utc_now, onupdate=_utc_now
     )

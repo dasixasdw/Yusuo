@@ -262,6 +262,105 @@ class RealtimeHub:
             }
             await self._send_to_user(ev.user_id, frame)
 
+    async def broadcast_sandbox_exec_chunk(
+        self,
+        *,
+        recipient_user_ids: Sequence[uuid.UUID],
+        conversation_id: uuid.UUID,
+        message_id: uuid.UUID,
+        stream: str,
+        chunk: str,
+        sequence: int,
+        sandbox_status: str = "running",
+    ) -> None:
+        """向群成员所有在线设备推送 ``sandbox.exec_chunk`` 增量输出帧。"""
+        if not recipient_user_ids or not chunk:
+            return
+        frame: dict[str, Any] = {
+            "type": "sandbox.exec_chunk",
+            "event_id": None,
+            "ts_ms": int(time.time() * 1000),
+            "data": {
+                "conversation_id": str(conversation_id),
+                "group_id": str(conversation_id),
+                "message_id": str(message_id),
+                "stream": stream,
+                "chunk": chunk,
+                "sequence": sequence,
+                "sandbox_status": sandbox_status,
+            },
+        }
+        for user_id in recipient_user_ids:
+            await self._send_to_user(user_id, frame)
+
+    async def broadcast_sandbox_exec_done(
+        self,
+        *,
+        recipient_user_ids: Sequence[uuid.UUID],
+        conversation_id: uuid.UUID,
+        message_id: uuid.UUID,
+        exit_code: int,
+        duration_ms: int,
+        truncated: bool,
+        sandbox_status: str = "running",
+        stdout: str = "",
+        stderr: str = "",
+        status: str = "completed",
+        content: str | None = None,
+        log_id: uuid.UUID | None = None,
+    ) -> None:
+        """推送 ``sandbox.exec_done`` 终态帧，供在线卡片收敛为最终退出码与耗时。"""
+        if not recipient_user_ids:
+            return
+        frame: dict[str, Any] = {
+            "type": "sandbox.exec_done",
+            "event_id": None,
+            "ts_ms": int(time.time() * 1000),
+            "data": {
+                "conversation_id": str(conversation_id),
+                "group_id": str(conversation_id),
+                "message_id": str(message_id),
+                "exit_code": exit_code,
+                "duration_ms": duration_ms,
+                "truncated": truncated,
+                "sandbox_status": sandbox_status,
+                "stdout": stdout,
+                "stderr": stderr,
+                "status": status,
+                "content": content,
+                "log_id": str(log_id) if log_id is not None else None,
+            },
+        }
+        for user_id in recipient_user_ids:
+            await self._send_to_user(user_id, frame)
+
+    async def broadcast_sandbox_state_changed(
+        self,
+        *,
+        recipient_user_ids: Sequence[uuid.UUID],
+        conversation_id: uuid.UUID,
+        sandbox_status: str,
+        used_bytes: int | None = None,
+        reason: str | None = None,
+    ) -> None:
+        """推送沙箱生命周期变化（唤醒、休眠或出网治理），绝不落库。"""
+        if not recipient_user_ids:
+            return
+        frame: dict[str, Any] = {
+            "type": "sandbox.state_changed",
+            "event_id": None,
+            "ts_ms": int(time.time() * 1000),
+            "data": {
+                "conversation_id": str(conversation_id),
+                "group_id": str(conversation_id),
+                "sandbox_status": sandbox_status,
+                "used_bytes": used_bytes,
+                "reason": reason,
+            },
+        }
+        for user_id in recipient_user_ids:
+            await self._send_to_user(user_id, frame)
+
     async def broadcast_typing(
         self,
         *,
