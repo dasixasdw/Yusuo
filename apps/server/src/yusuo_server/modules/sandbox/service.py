@@ -855,20 +855,12 @@ class SandboxService:
             record = await self._session.get(GroupSandbox, group_id)
             assert record is not None  # noqa: S101
             container_id = await self.ensure_running(record)
-            exec_stream = getattr(self._runner, "exec_stream", None)
-            if callable(exec_stream):
-                result = await exec_stream(
-                    container_id,
-                    normalized,
-                    timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
-                    on_chunk=_on_chunk if self._hub is not None else None,
-                )
-            else:
-                result = await self._runner.exec(
-                    container_id,
-                    normalized,
-                    timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
-                )
+            result = await self._runner.exec_stream(
+                container_id,
+                normalized,
+                timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+                on_chunk=_on_chunk if self._hub is not None else None,
+            )
             if result.exit_code == 124:
                 status = "timeout"
             elif result.exit_code != 0:
