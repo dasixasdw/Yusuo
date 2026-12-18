@@ -20,8 +20,8 @@
 ```mermaid
 flowchart LR
     subgraph Clients["通信客户端"]
-        Desktop["桌面端 (Win / macOS + 本地 CLI / Remote-SSH)"]
-        Mobile["移动端 (iOS / Android)"]
+        Desktop["桌面端 (Windows + 本地 CLI / Remote-SSH)"]
+        Mobile["移动端 (Android)"]
     end
 
     subgraph Edge["边缘与双抗量子接入层"]

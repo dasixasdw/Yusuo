@@ -2,7 +2,7 @@
 
 ## 一、定位与技术栈选型
 
-本模块为 Yusuo 群组提供**真正可用于远程协同办公的隔离 Linux 工作区沙箱**：任意群主均可自助开启（开启前由服务端实时评估存储与算力给出明确反馈），成员既可以在群聊对话框直接敲 `/terminal ls` 等指令协作执行，也可以上传工作区文件，更可以通过**本地终端（PowerShell 7 / macOS Terminal）、`tmux` 结对共享终端或 VS Code / Cursor Remote-SSH**直连远程 5 GB 工作区——全程复用 `:443` / `:8443` 抗量子 TLS 网关，**零额外公网端口**。
+本模块为 Yusuo 群组提供**真正可用于远程协同办公的隔离 Linux 工作区沙箱**：任意群主均可自助开启（开启前由服务端实时评估存储与算力给出明确反馈），成员既可以在群聊对话框直接敲 `/terminal ls` 等指令协作执行，也可以上传工作区文件，更可以通过**本地终端（PowerShell 7；macOS Terminal 支持计划已取消）、`tmux` 结对共享终端或 VS Code / Cursor Remote-SSH**直连远程 5 GB 工作区——全程复用 `:443` / `:8443` 抗量子 TLS 网关，**零额外公网端口**。
 
 | 层次 | 选型 | 说明 |
 | :--- | :--- | :--- |
@@ -121,7 +121,7 @@ flowchart LR
 
 ### 1. 本地终端交互（WebSocket PTY）
 - 服务端提供 `POST /v1/groups/{id}/sandbox/pty-ticket`（30 秒一次性短期票据）与 `WSS /v1/groups/{id}/sandbox/pty?ticket=...`；
-- 本地执行 `yusuo sandbox shell <group_id>`（或桌面端群工具栏一键唤起 Windows Terminal `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"` / macOS Terminal），全双工透传二进制终端流与 JSON `resize` 帧。
+- 本地执行 `yusuo sandbox shell <group_id>`（或 Windows 桌面端群工具栏一键唤起 Windows Terminal `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`；macOS Terminal 支持计划已取消），全双工透传二进制终端流与 JSON `resize` 帧。
 
 ### 2. 进阶协同 A：`tmux` 多人结对与只读围观
 - **独立 Shell（默认）**：`yusuo sandbox shell <group_id>` — 各成员独立终端，共享 `/workspace` 文件；

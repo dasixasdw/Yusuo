@@ -1,5 +1,7 @@
 # 语梭 Yusuo 工程设计文档总索引
 
+> **平台范围决定（2026-12-18）**：已**取消 iOS 与 macOS 支持计划**。后续开发、CI 与验收仅面向 **Windows 桌面端 + Android 移动端**；文档中保留的 iOS/macOS 段落仅作历史架构、兼容代码与既往 CI 记录，不再作为交付承诺。
+
 本目录按**业务域与系统层次**拆分整理了 **语梭 Yusuo** 的完整开发规范。每份文档均包含：**模块定位与边界、技术栈选型、功能需求清单、核心实现细节（DDL / 状态机 / 接口与事件契约）、安全红线以及测试验收标准**，可直接作为编码与联调的单一权威依据。
 
 ---
@@ -53,7 +55,7 @@
 | 文档 | 核心内容 |
 | :--- | :--- |
 | [06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API](./06-client-and-platform/01-rust-core-and-desktop-api.md) | `crates/yusuo-core` Crate 选型与 SQLite FTS5 Schema、Tauri v2 vs Flutter 选型对比、桌面 `127.0.0.1` HTTP API / SSE / `server.json` 发现 / `yusuo` CLI / 内置 MCP Server / 无界面模式与五层本地安全防线 |
-| [06-02 移动端适配、离线推送与静态官网 / CI/CD 运维规范](./06-client-and-platform/02-mobile-push-and-site-ops.md) | iOS/Android 静态链接、腾讯云 TPNS/APNs 无明文推送、`yusuo://` 深度链接与分享扩展、静态官网 `yusuo.online` 量子粒子与 Tag 自动同步、GitHub Actions + 腾讯云 TCR 个人版部署及国内备案清单 |
+| [06-02 移动端适配、离线推送与静态官网 / CI/CD 运维规范](./06-client-and-platform/02-mobile-push-and-site-ops.md) | Android 静态链接（iOS 计划已取消）、腾讯云 TPNS 无明文推送、`yusuo://` 深度链接与 Android 分享入口、静态官网 `yusuo.online` 量子粒子与 Tag 自动同步、GitHub Actions + 腾讯云 TCR 个人版部署及国内备案清单 |
 
 ### 07 · 分阶段路线图与测试验收
 | 文档 | 核心内容 |

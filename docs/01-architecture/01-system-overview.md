@@ -2,7 +2,7 @@
 
 ## 一、定位与核心设计原则
 
-**语梭 Yusuo** 是一款面向 **桌面端（Windows / macOS）** 与 **移动端（iOS / Android）** 的本地优先抗量子安全通信与远程办公平台。网页端（`yusuo.online`）**不承载实时通信会话**，仅作为零依赖静态发布页、安装包分发入口与开发日志站。
+**语梭 Yusuo** 是一款面向 **Windows 桌面端** 与 **Android 移动端** 的本地优先抗量子安全通信与远程办公平台（**iOS 与 macOS 支持计划已于 2026-12-18 取消**；下文历史提及仅作沿革）。网页端（`yusuo.online`）**不承载实时通信会话**，仅作为零依赖静态发布页、安装包分发入口与开发日志站。
 
 ### 四条架构基线原则
 1. **单机轻量化起步、可平滑扩容**：初期仅部署在 **1 台腾讯云轻量应用服务器（2C4G）+ 同地域 100 GB 轻量对象存储**，不盲目引入微服务、Kafka 或独立向量库；代码层采用**模块化单体（Modular Monolith）**，为增长期预留无痛扩容边界（见 [02-growth-evolution.md](./02-growth-evolution.md)）。
@@ -19,7 +19,7 @@ flowchart LR
     Web["浏览器访客 (yusuo.online)"]
     Peer["好友对端设备 (同局域网 / 公网在线)"]
 
-    subgraph Clients["通信客户端 (Win / macOS / iOS / Android)"]
+    subgraph Clients["通信客户端 (Windows / Android)"]
         Core["共享 Rust Core (SQLite + FTS5 / Peer缓存 / ML-DSA / P2P QUIC)"]
         StdTLS["标准 TLS 1.3 栈 (X25519MLKEM768)"]
         PqcTLS["实验 openHiTLS 栈 (X25519 + Polar-LAC)"]
@@ -36,7 +36,7 @@ flowchart LR
     end
 
     LHCOS[("腾讯云 100 GB 轻量对象存储 (同地域免费内网)")]
-    Push["离线推送 (腾讯云 TPNS + APNs)"]
+    Push["离线推送 (腾讯云 TPNS Android)"]
     LLM["唯一云端 OpenAI 兼容大模型 + 腾讯云内容安全"]
 
     Web --> Caddy
@@ -88,7 +88,7 @@ flowchart LR
 | **定时调度** | **APScheduler 4 / AsyncIO 调度器** | 单进程内置执行 15min 沙箱休眠、30min 缓存清理、1h 分片中止、每日桶水位核对与备份 |
 | **对象存储** | **腾讯云 100 GB 轻量对象存储** + `cos-python-sdk-v5` | 同地域内网免流量（`HEAD` 校验、`CopyObject` 零流量转发/转存、沙箱快照与数据库备份） |
 | **远程沙箱运行时** | **Docker Engine（非特权隔离）** + `ext4` 稀疏环回镜像 + `tmux` + 容器内非特权 `sshd` | 2C4G 可控并发、5 GB 内核级硬封顶、接口抽象 `SandboxRunner` 预留切换 gVisor / 独立 Worker |
-| **客户端共享核心** | **Rust 1.83+（`crates/yusuo-core`）** + `rusqlite`（SQLite + FTS5）+ `tokio` + `quinn`（QUIC）+ `axum`（桌面本地 API）+ `openHiTLS` C FFI | 静态链接进 Win/macOS/iOS/Android（合规过 iOS 审核无外部子进程）、极低内存占用、零损耗调用 Polar-LAC / ML-DSA C 库 |
+| **客户端共享核心** | **Rust 1.83+（`crates/yusuo-core`）** + `rusqlite`（SQLite + FTS5）+ `tokio` + `quinn`（QUIC）+ `axum`（桌面本地 API）+ `openHiTLS` C FFI | 静态链接进 Windows 桌面与 Android 移动端（Android 合规无外部子进程、无本地监听）、极低内存占用、零损耗调用 Polar-LAC / ML-DSA C 库；iOS/macOS 计划已取消 |
 | **客户端 UI 框架** | **Tauri v2（Rust + TypeScript UI）** 或 **Flutter + `flutter_rust_bridge`**（编码前最终拍板） | 两者均复用同一份 `crates/yusuo-core`，不绑死底层业务代码 |
 | **静态发布站** | 原生 **HTML5 / CSS3 / ES Modules + Canvas 2D**（`apps/site/`） | 零构建依赖、秒开、移动端适配、内置离散量子粒子图标与 GitHub Tag 自动同步 |
 | **运维与 CI/CD** | **GitHub Actions** + **腾讯云 TCR 个人版** + **Docker Compose** | 推送 `main` / Tag 自动构建镜像推至国内 TCR，轻量服务器一键拉取滚更 |
@@ -119,7 +119,7 @@ Yusuo/
 │   │   │   │   ├── sandbox/            # 群组 5 GB 沙箱、preflight 评估、SandboxRunner、PTY/SSH 隧道
 │   │   │   │   ├── ai/                 # 唯一云端 OpenAI 兼容代理、SSE、腾讯云内容安全
 │   │   │   │   ├── admin/              # 超级管理员接口 (/v1/admin/*)
-│   │   │   │   └── push/               # 腾讯云 TPNS / APNs 离线唤醒推送
+│   │   │   │   └── push/               # 腾讯云 TPNS（Android）离线唤醒推送
 │   │   └── tests/                      # 单元 + testcontainers 集成测试
 │   ├── pqc-gateway/                    # openHiTLS + PQCP :8443 TLS 1.3 Polar-LAC 终结代理
 │   ├── site/                           # yusuo.online 静态发布页与开发日志 (已落地)

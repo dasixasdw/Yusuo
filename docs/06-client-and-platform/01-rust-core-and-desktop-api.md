@@ -1,13 +1,15 @@
 # 06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API
 
+> **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；后续客户端交付与 CI 仅覆盖 **Windows 桌面端 + Android 移动端**。文中保留的 iOS/macOS 兼容 cfg、代码注释与历史选型仅作沿革，不再作为开发/验收目标。
+
 > **实现进展（2026-12-18）**：桌面本地 API 已具备真实 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`）、精确 Scope 强制（含 6 个可委派 Vault Scope；原始路径文件操作、物理核验与信任放宽仅 Owner）、Owner-only 管理 API 与 CLI。签发种子已迁入 `SecureSecretStore`（Windows DPAPI；非 Windows 校验后的 0600 回退），同一 `kid` 跨重启复用，撤销状态持续生效；旧 `server.json` 随机令牌仍为全权限 Owner，Tauri 授权弹窗尚未实现。Vault 已完整接入 `YusuoCore`（加密上传/下载/分享/撤销/peer_cache）、11 条本地 API 路由、11 个 Tauri 命令与云盘 UI；设备身份为真实混合密钥并用于签发 Vault 公钥包。真实 FastAPI+SQLite+本地磁盘端到端通过；仍缺多设备扇出、真实 Tauri 人工点验、远端 COS 验收与非 Windows OS Keystore。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
 
 ## 一、定位与核心设计
 
-为了同时满足 **iOS 禁止拉起外部 Sidecar 子进程** 与 **桌面端提供类 Antigravity 可编程能力（本地 HTTP API / CLI / 内置 MCP Server）** 两个目标，Yusuo 采用**跨四端共享 Rust 本地核心（`crates/yusuo-core`）**架构：
+为了同时满足 **Android 移动端不拉起外部 Sidecar 子进程/不开放本地监听** 与 **Windows 桌面端提供类 Antigravity 可编程能力（本地 HTTP API / CLI / 内置 MCP Server）** 两个目标，Yusuo 采用**Windows 桌面 + Android 移动共享 Rust 本地核心（`crates/yusuo-core`）**架构（iOS/macOS 支持计划已取消）：
 
-- **桌面端（Windows / macOS）**：内嵌共享 Rust Core 并在后台常驻，监听 **`127.0.0.1:<随机端口>`** 对外暴露本地 HTTP API、SSE 事件流与内置 MCP Server；**桌面图形界面本身也是这套本地 API 的客户端**，确保 UI 能做的全部操作都能被脚本和 AI Agent 自动化调用。
-- **移动端（iOS / Android）**：以静态库方式链接完全相同的 `crates/yusuo-core`（无外部子进程、不开放本地监听端口），零重复开发同步、缓存、P2P 与密码学逻辑。
+- **桌面端（Windows）**：内嵌共享 Rust Core 并在后台常驻，监听 **`127.0.0.1:<随机端口>`** 对外暴露本地 HTTP API、SSE 事件流与内置 MCP Server；**桌面图形界面本身也是这套本地 API 的客户端**，确保 UI 能做的全部操作都能被脚本和 AI Agent 自动化调用。
+- **移动端（Android）**：以静态库方式链接完全相同的 `crates/yusuo-core`（无外部子进程、不开放本地监听端口），零重复开发同步、缓存、P2P 与密码学逻辑。
 
 ---
 
@@ -15,7 +17,7 @@
 
 ```mermaid
 flowchart TB
-    subgraph DesktopClients["桌面端入口 (Windows / macOS)"]
+    subgraph DesktopClients["桌面端入口 (Windows)"]
         UI["桌面界面 (含群聊 / 沙箱面板 / 超级管理员控制台)"]
         CLI["yusuo CLI (chat / files / sandbox shell & proxy)"]
         Script["用户自动化脚本 (Python / TS SDK)"]
@@ -29,7 +31,7 @@ flowchart TB
         Local[("本地 SQLite (消息 + FTS5 + 草稿 + Peer 缓存) + 5 GB LRU")]
     end
 
-    subgraph Mobile["移动端 (iOS / Android)"]
+    subgraph Mobile["移动端 (Android)"]
         MUI["移动界面 (Tauri v2 / Flutter)"]
         MCore["共享 Rust 核心 (静态链接): SQLite + FTS5 / Peer 缓存 / ML-DSA / 双 TLS / P2P"]
     end
@@ -70,13 +72,13 @@ flowchart TB
 | **抗量子算法 FFI** | `openhitls-sys`（自建薄 C FFI 绑定） | 调用 `openHiTLS + PQCP` 的 `X25519 + Polar-LAC` TLS、`ML-DSA-65`、`ML-KEM-768`、`SLH-DSA` |
 | **P2P 局域网/公网直连** | `quinn`（QUIC）+ `mdns-sd` | 无服务器局域网高速互通与 STUN 打洞直连 |
 | **桌面本地服务** | `axum` + `tower`（仅桌面编译 feature `desktop-api`） | 提供 `127.0.0.1` HTTP API、SSE 与内置 MCP Server |
-| **系统安全存储** | `yusuo-platform` + `SecureSecretStore`：Windows 当前用户 DPAPI 已实现；Keychain/iOS/Android Keystore 待接入 | 已保护 Vault KEM 主私钥、设备身份 Ed25519+ML-DSA-65 种子、能力签发种子；非 Windows 为经属主/权限/非 symlink 校验的 0600 软件回退 |
+| **系统安全存储** | `yusuo-platform` + `SecureSecretStore`：Windows 当前用户 DPAPI 已实现；Android Keystore 待接入（iOS/macOS 支持计划已取消） | 已保护 Vault KEM 主私钥、设备身份 Ed25519+ML-DSA-65 种子、能力签发种子；Windows 以外当前为经属主/权限/非 symlink 校验的 0600 软件回退，未宣称 Android 硬件安全区验收 |
 
 ### 2. 客户端 UI 框架正式选型（已锁定：**Tauri v2 统一桌面端 + 移动端**）
-- **最终决策**：采用 **Tauri v2（Rust + TypeScript + Vite）** 一体化架构同时支撑桌面端（Windows / macOS / Linux）与移动端（Android / iOS）。
+- **最终决策**：采用 **Tauri v2（Rust + TypeScript + Vite）** 一体化架构支撑 **Windows 桌面端** 与 **Android 移动端**；iOS 与 macOS 支持计划已取消。Linux 仅保留本地/CI 构建兼容，不作为交付平台；历史 `cfg` 中的 iOS/macOS 分支保留但不再验证或发布。
 - **双平台差异化编译护栏**：
-  - **桌面目标**（`cfg(not(any(target_os = "android", target_os = "ios")))`）：启用 `yusuo-core` 的 `desktop-api` feature，自动拉起 `127.0.0.1:<随机端口>` 本地 HTTP API / SSE / MCP Server 并写入受限 `server.json`，本地媒体 LRU 上限默认 **5 GB**；
-  - **移动目标**（`cfg(any(target_os = "android", target_os = "ios"))`）：通过 `#[cfg_attr(mobile, tauri::mobile_entry_point)]` 与 `crate-type = ["staticlib", "cdylib", "rlib"]` 静态链接**不含 `desktop-api`** 的 `yusuo-core`（零子进程、零本地监听端口），本地媒体 LRU 上限默认 **1 GB**，适配 `viewport-fit=cover`、`env(safe-area-inset-*)` 与 44×44 触控目标。
+  - **桌面目标**（现有 `cfg(not(any(target_os = "android", target_os = "ios")))`，交付平台为 Windows）：启用 `yusuo-core` 的 `desktop-api` feature，自动拉起 `127.0.0.1:<随机端口>` 本地 HTTP API / SSE / MCP Server 并写入受限 `server.json`，本地媒体 LRU 上限默认 **5 GB**；
+  - **移动目标**（现有 `cfg(any(target_os = "android", target_os = "ios"))`，交付平台为 Android）：通过 `#[cfg_attr(mobile, tauri::mobile_entry_point)]` 与 `crate-type = ["staticlib", "cdylib", "rlib"]` 静态链接**不含 `desktop-api`** 的 `yusuo-core`（零子进程、零本地监听端口），本地媒体 LRU 上限默认 **1 GB**，适配 Android `viewport-fit=cover`、`env(safe-area-inset-*)` 与 44×44 触控目标。
 
 ---
 
@@ -100,7 +102,7 @@ GET    /v1/events                             # SSE 事件流（新消息/撤回
 - **子进程环境变量**：由 Core 拉起的内置终端/Hooks 自动注入 `YUSUO_API_ADDRESS`、`YUSUO_API_TOKEN`。
 - **运行时发现文件**（权限设为仅当前用户 `0600` / Windows ACL 仅当前用户可读）：
   - Windows：`%APPDATA%\Yusuo\runtime\server.json`
-  - macOS：`~/Library/Application Support/Yusuo/runtime/server.json`
+  - macOS 支持计划已取消；不再提供 macOS 发现文件路径或发布目标。
   - 内容：`{"pid": 12345, "host": "127.0.0.1", "port": 54321, "token": "...", "mcp_endpoint": "http://127.0.0.1:54321/mcp"}`
 - **无界面模式**：`yusuo serve --headless` 仅启动 Rust Core 不弹 GUI；`yusuo` CLI / SDK 在检测到 Core 未运行时可自动以 `--headless` 拉起。
 
@@ -120,7 +122,7 @@ yusuo sandbox proxy <group_id>                 # OpenSSH ProxyCommand (VS Code /
 yusuo serve --headless
 ```
 - **说明**：上面 `files upload --vault` 仍是规划中的 CLI 云端快捷入口；当前在线 Vault 上传/下载/分享由 Tauri 云盘“Stage 9 量子保险箱”面板与本地 API 提供，CLI `vault` 子命令仍是纯离线文件工具（`encrypt` 产物需按 HTTP API 提交或使用桌面 UI）。本地 API 新增 11 条 Vault 路由：`GET /v1/vault/key`、`POST /v1/vault/key/publish`、`GET /v1/vault/peers`、`POST /v1/vault/peers/refresh`、`POST /v1/vault/peers/verify`、`POST /v1/vault/files/upload|download`、`GET/POST /v1/vault/shares`、`DELETE /v1/vault/shares/{id}`、`POST /v1/vault/shares/{id}/download`。其中原始路径上传/下载、物理核验、接受公钥变更与允许未核验分享仅 Owner（`server.json` 随机令牌）可调用；受限能力令牌仅可持有 6 个可委派 Vault Scope（详见进展记录第十三节）。Tauri 命令使用同一 `YusuoCore` 业务方法；离线 CLI 默认数据目录与 Tauri `app_local_data_dir()` 尚未统一，共用密钥库时需显式 `--data-dir`。
-- **桌面端一键唤起本地终端**：桌面界面点击群组「在本地终端打开」，Windows 默认拉起 `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`（无 Windows Terminal 时回退 `pwsh.exe`），macOS 拉起 Terminal.app / iTerm2。
+- **桌面端一键唤起本地终端**：Windows 桌面界面点击群组「在本地终端打开」，默认拉起 `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`（无 Windows Terminal 时回退 `pwsh.exe`）；macOS 支持计划已取消。
 
 ### 4. 内置 MCP Server 工具清单（面向 Antigravity / Cursor 等 AI Agent）
 Rust Core 直接暴露 MCP 端点（Streamable HTTP / stdio 桥接），在用户弹窗授权对应 Scope 后提供标准化 Tool：

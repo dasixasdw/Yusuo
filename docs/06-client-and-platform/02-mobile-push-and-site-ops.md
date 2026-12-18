@@ -1,22 +1,24 @@
 # 06-02 移动端适配、离线推送与静态官网 / CI/CD 运维规范
 
+> **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；移动端仅保留 **Android** 交付与 CI。本文中 iOS/APNs/XCFramework/App Store 等仅作为历史设计记录，不再实施或验收。
+
 ## 一、定位与范围
 
 本文档涵盖两块面向终端分发与稳定运行的基础设施：
-1. **移动端（iOS / Android）专属能力**：静态链接合规、腾讯云 TPNS / APNs 离线唤醒推送、`yusuo://` 深度链接、系统分享扩展、扫码背书桌面端与 1 GB 移动端本地 LRU 缓存护栏。
+1. **移动端（Android）专属能力**：静态链接合规、腾讯云 TPNS 离线唤醒推送、`yusuo://` 深度链接、Android 系统分享、扫码背书桌面端与 1 GB 移动端本地 LRU 缓存护栏。
 2. **静态官网发布页（`yusuo.online`）与 CI/CD 运维体系**：零构建依赖静态站、GitHub Tag/Release 自动同步、服务器原子防缓存更新脚本、腾讯云 TCR 个人版镜像构建一键部署以及国内全量合规备案清单。
 
 ---
 
-## 二、移动端（iOS / Android）技术栈与实现细节
+## 二、移动端（Android）技术栈与实现细节
 
 | 能力 | 选型与实现细节 |
 | :--- | :--- |
-| **共享核心静态链接** | 将 `crates/yusuo-core` 编译为 iOS `XCFramework`（`aarch64-apple-ios`）与 Android `.so`（`arm64-v8a` / `armeabi-v7a`），**无外部子进程、不开放本地监听端口**，完全满足 App Store 与国内安卓商店审核规范 |
-| **离线推送（TPNS + APNs）** | 接入 **腾讯云移动推送 TPNS**（统一聚合 iOS APNs + 华为/小米/OPPO/VIVO/荣耀厂商通道）；**推送负载绝不携带聊天明文正文**，仅下发「您有新消息 / 有人@了您」唤醒指令，点击后前台增量拉取；消息在 60 秒内撤回时下发静默撤回推送撤销通知栏 |
+| **共享核心静态链接** | 将 `crates/yusuo-core` 编译为 Android `.so`（`arm64-v8a` / `armeabi-v7a`），**无外部子进程、不开放本地监听端口**，满足国内安卓商店审核规范；iOS `XCFramework` 计划已取消 |
+| **离线推送（TPNS）** | 接入 **腾讯云移动推送 TPNS**（聚合华为/小米/OPPO/VIVO/荣耀等 Android 厂商通道）；**推送负载绝不携带聊天明文正文**，仅下发「您有新消息 / 有人@了您」唤醒指令，点击后前台增量拉取；消息在 60 秒内撤回时下发静默撤回推送撤销通知栏。APNs/iOS 推送不再实现 |
 | **后台长连接与重连** | 前台维持 25 秒心跳 WebSocket；App 切后台操作系统挂起网络后不强行保活省电；恢复前台第一时间调 1 次 `GET /v1/sync/delta?cursor=...` 瞬间补齐所有会话、撤回与群变动 |
-| **扫码登录与跨端背书** | 移动端扫描桌面端登录二维码 → 校验指纹并弹窗确认 → 使用本机 Keystore/Secure Enclave 内的 **`Ed25519 + ML-DSA-65`** 私钥为桌面端签发背书证书（见 [02-identity-auth-and-mldsa.md](../02-security-and-pqc/02-identity-auth-and-mldsa.md)） |
-| **系统级入口** | 注册 `yusuo://` 深度链接（直达指定会话、群沙箱工作区或邀请码入群）；接入 iOS Share Extension 与 Android `ACTION_SEND` 系统分享菜单，可直接将外部文件发往群聊、个人备忘或 5 GB 群工作区 |
+| **扫码登录与跨端背书** | Android 移动端扫描桌面端登录二维码 → 校验指纹并弹窗确认 → 使用本机 Android Keystore（规划；当前为经校验的 0600 回退）内的 **`Ed25519 + ML-DSA-65`** 私钥为桌面端签发背书证书（见 [02-identity-auth-and-mldsa.md](../02-security-and-pqc/02-identity-auth-and-mldsa.md)）；iOS Secure Enclave 不再实施 |
+| **系统级入口** | 注册 `yusuo://` 深度链接（直达指定会话、群沙箱工作区或邀请码入群）；接入 Android `ACTION_SEND` 系统分享菜单，可直接将外部文件发往群聊、个人备忘或 5 GB 群工作区；iOS Share Extension 不再实施 |
 | **移动存储与流量护栏** | 本地媒体 LRU 缓存默认上限 **1 GB**（可在设置调整与一键清空）；默认只加载 ThumbHash + `thumb.webp` 缩略图，非 Wi-Fi 下大文件需手动点击下载；短语音采用 Opus 编码节省移动流量 |
 
 ---
@@ -60,6 +62,6 @@ flowchart LR
 | :--- | :--- | :--- |
 | **域名 ICP 备案** | `yusuo.online` / `api.yusuo.online` | 已处于备案期，通过后对外公开域名入口 |
 | **公安联网备案** | 官网与业务域名 | ICP 备案下来后 30 日内完成 |
-| **移动端 APP 备案** | iOS App Store / 安卓应用商店 | 移动端正式上架前必须完成（工信部 APP 备案） |
+| **移动端 APP 备案** | 安卓应用商店 | Android 移动端正式上架前必须完成（工信部 APP 备案）；iOS App Store 计划已取消 |
 | **内容安全与敏感词审核** | 公开群聊图片/贴纸/AI 问答 | 接入腾讯云内容安全（TMS/IMS），群主与超管具备举报/处置闭环 |
 | **生成式 AI 服务登记** | 面向国内公众开放云端 AI 对话 | 接入已备案国产大模型（如混元/通义/DeepSeek 等）并按属地网信要求履行登记 |

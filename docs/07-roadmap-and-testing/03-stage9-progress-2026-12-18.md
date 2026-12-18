@@ -1,5 +1,7 @@
 # Stage 9 进展记录：真实混合验签、量子保险箱全链路、签名公钥目录与平台安全区密钥（2026-12-18）
 
+> **平台范围决定（2026-12-18）**：已按用户要求**取消 iOS 与 macOS 支持计划**。后续开发、CI 与验收只面向 **Windows 桌面端 + Android 移动端**；本文中保留的 iOS/macOS CI 记录、兼容 cfg 与安全区规划仅作历史证据，不再作为交付承诺。详细变更见第十三节第 5 小节。
+
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
 > `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备挑战登录/扫码背书全链路、P2P 与其余 Stage 9 交付物仍未完成，详见第五节与第十三节。
@@ -133,12 +135,12 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | `openHiTLS + PQCP` `:8443` 混合 TLS 网关 | **未完成** | 尚无网关部署代码、证书 `inotify` 热重载、共享 Caddy 证书、真实 `X25519 + Polar-LAC` ClientHello 或 Wireshark 验收 |
 | 标准 `:443` X25519MLKEM768 网关实测 | 未完成 | 本轮未部署 Caddy / 未抓包；不能把 TLS1.3 配置档名称当作握手实测 |
 | 客户端双 TLS 栈与安全切换 | 部分骨架 | 未接入真实 Polar-LAC TLS 栈；未验证 3 秒端口探测、降级阻断、旧连接/旧令牌即时失效及一键新信道重登 |
-| ML-DSA-65 设备身份全量激活 | **部分完成（真实密钥与安全区持久化已落地）** | 服务端真实验签、Rust 签名原语完成；第十三节已将 `YusuoCore::ensure_device_identity` 替换为真实 Ed25519 + ML-DSA-65 身份密钥，私钥种子存入 Windows DPAPI / 非 Windows 0600 安全存储，并用于签发 Vault 公钥包。仍未接入无密码设备挑战登录/续期、扫码背书、高危操作二次签名与设备吊销广播；非 Windows 仍为软件回退（非 Keychain/Keystore/TPM）；未使用 openHiTLS |
+| ML-DSA-65 设备身份全量激活 | **部分完成（真实密钥与安全区持久化已落地）** | 服务端真实验签、Rust 签名原语完成；第十三节已将 `YusuoCore::ensure_device_identity` 替换为真实 Ed25519 + ML-DSA-65 身份密钥，私钥种子存入 Windows DPAPI / 非 Windows 0600 安全存储，并用于签发 Vault 公钥包。仍未接入无密码设备挑战登录/续期、扫码背书、高危操作二次签名与设备吊销广播；Windows 以外仍为软件回退（Android Keystore/TPM 待接入；iOS/macOS 支持计划已取消）；未使用 openHiTLS |
 | Release `SHA256SUMS` ML-DSA 签名与更新器验签 | 未完成 | 无发布签名、更新器强制验签或移除伪造签名测试 |
 | #1 量子保险箱与免口令分享 | **部分完成（真实单设备云端/本地 API/Tauri 流程已接通）** | 已实现服务端信封 broker/零拷贝授权、客户端真实密码核心，以及第十三节的签名公钥目录、`peer_cache` 物理核验、真实上传（含分片）/下载解密/重封装分享/撤销全链路、本地 API 与 Tauri 命令/云盘 UI。仍缺：跨设备恢复/多设备信封扇出、二维码图形与自动物理核验、真实 Tauri 桌面运行时人工验收与远端 COS/HTTPS 实网验收；非 Windows 仍为 0600 回退，不计作 #1 完整出口验收 |
 | #3 安全面板 / 量子安全纹 / 握手测速 | 仅旧状态骨架 | 无实际 P2P 路径指标、无真实协商组 UI、无双方公钥指纹与物理核验状态、无并行冷握手测速 |
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
-| #6 本地 API 抗量子能力令牌 | **部分完成（签发密钥已安全区持久化）** | 已实现真实 Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope（含 Vault 精确 scope）、实时撤销、CLI 自验签；第十三节将签发种子迁入 Windows DPAPI / 非 Windows 0600 安全存储，同一 `kid` 跨重启保留有效令牌且撤销持续生效。尚未接入 Tauri 授权弹窗、Keychain/Keystore/TPM 与插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
+| #6 本地 API 抗量子能力令牌 | **部分完成（签发密钥已安全区持久化）** | 已实现真实 Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope（含可委派 Vault scope）、实时撤销、CLI 自验签；第十三节将签发种子迁入 Windows DPAPI / 非 Windows 0600 安全存储，同一 `kid` 跨重启保留有效令牌且撤销持续生效。尚未接入 Tauri 授权弹窗、Android Keystore/TPM 与插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
 | Remote-SSH（VS Code / Cursor） | 未本轮验收 | 仅有既有 `sandbox proxy` 入口；不等同于真实远端产品成功接入 |
 | 可选 E2EE（Sender Keys） | **未交付，但已改为失败关闭** | 客户端加密协议、Sender Keys/KEM 信封/成员轮换仍未实现；已拒绝新建 `e2ee_enabled=true` 群并禁止向历史 E2EE 行发送任何明文或终端命令，沙箱访问也拒绝；详见第十节 |
 | 用户层 `peer_cache` 三级 P2P QUIC | **缓存层完成；P2P 传输未完成** | 第十三节已新增 SQLite `peer_cache`、ML-DSA-65 + Ed25519 签名公钥包、TOFU/物理核验/密钥变更告警/选择逻辑，并用于保险箱分享接收方公钥。仍未实现 mDNS 隐私指纹、STUN 信令、`quinn` 直连握手/文件流、24h 自动吊销刷新或 2 秒服务端降级；无 500 MB 断网秒传验收 |
@@ -537,7 +539,7 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 - Rust workspace：**63 passed**（core **53**、CLI **6**、client **3**、platform **1**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 通过；Android NDK 27 `cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过。WSL Ubuntu 上单独运行 `cargo test -p yusuo-core --features desktop-api` 为 **55 passed**（比 Windows 多 2 个 `cfg(unix)` 测试：Vault 与安全存储权限回退）。
 - 新增测试：`secure_store` 4 个（幂等/损坏失败关闭/并发同一种子/非法名称长度，其中 Unix 权限回退 1 个仅 Linux 运行）；设备身份真实性与缺失种子/配置篡改/旧占位迁移；`vault_trust` 11 个（签名/全字段篡改/索引列篡改/TOFU/物理核验/变更冲突/吊销/选择排序）；`vault_flow` 2 个（服务端缺席设备本地撤销/禁止再选；冲突整批预检不部分写入与显式接受重核验）；能力签发跨重启保留；本地 API 11 路由授权矩阵；DPAPI 测试延续。
 - 服务端：**51 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；Alembic `0009` upgrade→downgrade→upgrade 通过。
-- 前端：`pnpm run build` 通过（TypeScript + Vite；CSS 58.28 kB、JS 213.51 kB）。
+- 前端：`pnpm run build` 通过（TypeScript + Vite；CSS 58.28 kB、JS 213.47 kB）。
 
 #### 2.2 真实 FastAPI + SQLite + 本地磁盘对象存储端到端（非 mock）
 
@@ -560,13 +562,23 @@ cargo run -p yusuo-cli --example stage9_vault_cloud_smoke --offline -- <server_u
 
 以真实独立 `yusuo serve --headless` 进程与隔离数据目录执行：首次启动签发 `kid=fe788d…` 与 `chat:read` 能力，`GET /v1/conversations` 200；强停并重启后 **`kid` 相同、旧令牌仍 200**；Owner 撤销后立即 401；再次强停重启后 **`kid` 仍相同、旧令牌仍 401**；安全区文件头为 `YUSUO-SECURE-SECRET-V1-DPAPI`。测试目录与进程清理完毕。
 
-#### GitHub Actions 远端复核（提交 `<待推送>`）
+#### GitHub Actions 远端复核（提交 `313d5d7` → `4f6e9ff` → `0507dc2`）
 
-待提交推送后补充运行链接。本轮变更覆盖 Server、Rust/Client 与移动端编译路径，需分别核验 Server CI、Client & Rust Core CI、Mobile CI；在真实结果出来前不虚报通过。
+| 工作流 | 提交 | 结果 | 运行链接 |
+| :--- | :--- | :--- | :--- |
+| Server CI (Stage 0 Quality Gate) | `313d5d7` | **success** | [50280078624](https://github.com/dasixasdw/Yusuo/actions/runs/50280078624) |
+| Client & Rust Core CI (Stage 6) | `313d5d7` | **failure**（Linux 新 `secure_store` 损坏测试；见下） | [50280078597](https://github.com/dasixasdw/Yusuo/actions/runs/50280078597) |
+| Client & Rust Core CI (Stage 6) | `4f6e9ff` | **success**（修复后） | [50284137442](https://github.com/dasixasdw/Yusuo/actions/runs/50284137442) |
+| Mobile CI（旧 Android / iOS 工作流） | `4f6e9ff` | **cancelled**（取消 iOS 后旧运行被并发组取消） | [50284137578](https://github.com/dasixasdw/Yusuo/actions/runs/50284137578) |
+| Client & Rust Core CI (Stage 6) | `0507dc2` | **success** | [50285490345](https://github.com/dasixasdw/Yusuo/actions/runs/50285490345) |
+| Mobile CI (Stage 7 Android，仅 Android) | `0507dc2` | **success** | [50285488417](https://github.com/dasixasdw/Yusuo/actions/runs/50285488417) |
+
+- **CI 失败与修复证据**：`313d5d7` 的 Client CI 在 Linux 上失败于 `secure_store::tests::load_or_create_is_idempotent_protected_and_corruption_fails_closed`——Windows DPAPI 能识别密文篡改，而非 Windows 0600 回退当时只保存裸秘密，翻转末字节后长度不变仍被读取。已在 `4f6e9ff` 为非 Windows 回退追加未密钥 SHA-256 完整性校验（仅检测意外损坏，不抗同用户恶意重写）；WSL Ubuntu 复现原失败后复跑 core **55 passed**，随后 `4f6e9ff` 与 `0507dc2` 的 Client CI 均 **success**，确认 Linux 路径修复。`4f6e9ff` 之后 Server 代码未变，因此 Server CI 只记录 `313d5d7` 的成功运行；文档提交不改变运行时代码。
+- **平台范围取消生效**：旧 Mobile CI 在 `4f6e9ff` 上仍等待 macOS runner（iOS job）；提交 `0507dc2` 移除 iOS job 后，同 concurrency 组自动取消旧 run `50284137578`（conclusion **cancelled**），新 `Mobile CI (Stage 7 Android)` run `50285488417` **success**，Android debug APK 构建与上传正常。无 macOS runner 依赖。
 
 ### 3. 仍存在的边界（不得宣称完整 Stage 9）
 
-- **平台安全区仍不完整**：Windows 为当前用户 DPAPI（非 TPM、非硬件不可导出密钥，不隔离同 OS 用户恶意进程）；Linux/macOS/iOS/Android 为经权限/属主校验的 0600 软件文件回退，**不是 Keychain / Secure Enclave / Android Keystore**；其 SHA-256 完整性校验可发现意外损坏，但不能抵抗可写该文件的同用户攻击者重算校验和。`ensure_device_identity` 与能力签发种子尚未使用 TPM/Keychain；同用户可写 `secrets/` 或 `vault/keys/` 的恶意进程不在威胁模型内。
+- **平台安全区仍不完整**：Windows 为当前用户 DPAPI（非 TPM、非硬件不可导出密钥，不隔离同 OS 用户恶意进程）；Android/Linux 当前为经权限/属主校验的 0600 软件文件回退，**不是 Android Keystore / TPM**；其 SHA-256 完整性校验可发现意外损坏，但不能抵抗可写该文件的同用户攻击者重算校验和。`ensure_device_identity` 与能力签发种子尚未使用 TPM/Android Keystore；同用户可写 `secrets/` 或 `vault/keys/` 的恶意进程不在威胁模型内。iOS/macOS 支持计划已取消，不再列出其 Keychain/Secure Enclave 目标。
 - **设备身份只完成密钥与签名接入**：真实设备密钥已用于 Vault 公钥包；无密码设备挑战登录/静默续期、二维码背书链、高危操作二次签名与设备吊销广播尚未接入；旧版占位设备在服务端可能残留旧记录；无设备密钥轮换/迁移仪式。
 - **Vault 分享是单接收设备**：`vault_share_file` 默认选择一位对端设备并生成一个接收方信封；没有向同一用户多设备扇出、跨设备恢复/导出、密钥轮换 UI。`peer_cache` 物理核验是用户确认的本地标志，没有二维码生成/扫码自动核验；首次信任仍依赖服务端设备登记与用户核对指纹。设备吊销/移除仅在显式 `vault_refresh_peer_keys` 时对账并本地置 `revoked`；若从未刷新，旧缓存仍可能被选中（无后台 24h 自动刷新），因此分享前应刷新并检查 `revoked` 状态。
 - **服务端目录信任边界**：服务端验证签名者公钥匹配该用户已登记设备，但客户端首次拉取仍依赖服务端给出的用户↔设备映射；TOFU 锁定后变更需显式重新核验。未做跨设备背书链验证。
@@ -577,6 +589,15 @@ cargo run -p yusuo-cli --example stage9_vault_cloud_smoke --offline -- <server_u
 
 ### 4. 建议的下一增量
 
-1. 将真实设备身份接入 `POST /v1/auth/challenge` + `device/login` 无密码登录/续期与二维码背书/高危操作签名链，随后为 macOS/iOS/Android 接入 Keychain/Keystore（不可用时失败关闭）。
+1. 将真实设备身份接入 `POST /v1/auth/challenge` + `device/login` 无密码登录/续期与二维码背书/高危操作签名链，随后为 Android 接入 Keystore（不可用时失败关闭）；iOS/macOS 不再实施。
 2. 为 Vault 增加多设备信封扇出/跨设备恢复与密钥轮换审计；在客户端 pin `vault_id` + 密文 SHA-256 或签名文件清单以抵抗整文件重放；把离线 CLI 与 Tauri 数据目录统一。
 3. 将 `peer_cache` 扩展到 P2P（mDNS/STUN/QUIC、24h 吊销刷新与 2 秒回退），并推进 openHiTLS + PQCP 网关、E2EE Sender Keys 与真实桌面/远端验收。
+
+### 5. 平台范围变更（2026-12-18）：取消 iOS 与 macOS 支持计划
+
+- **决定**：用户明确要求取消 iOS 与 macOS 计划（原话重复两次：“取消 IOS 和 MacOS 的计划”）。后续开发、CI 与验收只面向 **Windows 桌面端 + Android 移动端**；Linux 仅保留本地开发/CI 构建兼容，不作为交付平台。
+- **CI**：`.github/workflows/mobile-ci.yml` 移除 `ios`（macos-15 runner）作业，工作流更名为 `Mobile CI (Stage 7 Android)`，只保留 Android core 检查 + arm64 debug APK；原先卡在 macOS runner 的旧 Mobile CI run `50284137578` 已为 **cancelled**（新提交触发同 concurrency 组自动取消），Android-only 新 run `50285488417` 为 **success**（Client CI `50285490345` 亦 success）。Android 仍是移动端 CI 与发布目标。
+- **Tauri/配置**：`apps/client/src-tauri/tauri.conf.json` 移除 `bundle.iOS` 最小系统版本块；`capabilities/mobile.json` 平台收窄为 `["android"]`；`capabilities/desktop.json` 收窄为 `["windows", "linux"]`（Linux 仅本地/CI）；`src-tauri/src/lib.rs` 与 `mobile.rs` 顶部说明同步更新。历史 `cfg(target_os = "ios"/"macos")` 分支为兼容保留，不再进行构建验证、发布或验收。
+- **文档与路线图**：`docs/README.md`、`07-01`、`06-01`、`06-02`、`02-02`、`02-03`、`01-01`、`01-02`、`05-01`、`00-01`、`00-02` 与本节均已标注或改写为 Windows + Android 口径；iOS XCFramework、APNs、Secure Enclave/Keychain、Share Extension、iOS App Store 与 macOS Terminal 不再列入计划。历史 CI 成功记录保留作沿革证据，不代表后续承诺。
+- **未删除的运行时代码**：服务端数据库中 `platform IN ('windows','macos','ios','android')` 历史兼容约束与移动/桌面 cfg 分支保留，不构成继续支持 iOS/macOS 的承诺；后续可单独做清理迁移，避免本轮破坏既有数据与 Android 构建。
+- **影响**：取消 macOS runner 依赖后，Mobile CI 不再因等待昂贵/排队中的 macOS runner 阻塞；Android 新提交可独立执行与验收。iOS/macOS 若未来重启，需要重新立项、恢复 CI 与安全区/验收设计，不能沿用本次“已完成”表述。

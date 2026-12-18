@@ -1,6 +1,8 @@
 # 02-03 抗量子特色功能计划（#1/#3/#4/#6）与可选 E2EE
 
-> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已完成**单设备全链路**：服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载）+ 客户端真实密码核心（X25519+ML-KEM-768 1292B 信封、4 MiB 分块 AES-256-GCM、Windows DPAPI 私钥保护、离线 CLI、Python↔Rust 向量）+ **YusuoCore 云端加密上传/下载/重封装分享、本地 API、Tauri 命令与云盘 UI、签名公钥目录/`peer_cache` 物理核验**；真实 FastAPI+SQLite+本地磁盘端到端已通过。仍缺多设备信封扇出/恢复、二维码图形/自动核验、真实 Tauri 桌面人工验收、远端 COS/HTTPS 实网验收；非 Windows 仍为 0600 回退，故 #1 仍为部分完成。设备身份已改为真实 Ed25519 + ML-DSA-65 密钥并由安全区持久化（用于签发 Vault 公钥包）；能力令牌签发种子也已持久化，同一 `kid` 跨重启生效。尚未接入 Tauri 授权弹窗、无密码挑战登录/扫码背书与 Keychain/Keystore/TPM；安全面板与 E2EE 仍未实现；E2EE 已改为**失败关闭**：拒绝新建 E2EE 群、拒绝向历史 E2EE 行发送明文/终端命令并加固沙箱互斥，不能把该加固表述为 E2EE 已交付。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（最新第十三节）。
+> **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；交付与验收范围仅限 **Windows 桌面端 + Android 移动端**。
+
+> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已完成**单设备全链路**：服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载）+ 客户端真实密码核心（X25519+ML-KEM-768 1292B 信封、4 MiB 分块 AES-256-GCM、Windows DPAPI 私钥保护、离线 CLI、Python↔Rust 向量）+ **YusuoCore 云端加密上传/下载/重封装分享、本地 API、Tauri 命令与云盘 UI、签名公钥目录/`peer_cache` 物理核验**；真实 FastAPI+SQLite+本地磁盘端到端已通过。仍缺多设备信封扇出/恢复、二维码图形/自动核验、真实 Tauri 桌面人工验收、远端 COS/HTTPS 实网验收；Windows 以外仍为 0600 回退，故 #1 仍为部分完成。设备身份已改为真实 Ed25519 + ML-DSA-65 密钥并由安全区持久化（用于签发 Vault 公钥包）；能力令牌签发种子也已持久化，同一 `kid` 跨重启生效。尚未接入 Tauri 授权弹窗、无密码挑战登录/扫码背书与 Android Keystore/TPM（iOS/macOS 支持计划已取消）；安全面板与 E2EE 仍未实现；E2EE 已改为**失败关闭**：拒绝新建 E2EE 群、拒绝向历史 E2EE 行发送明文/终端命令并加固沙箱互斥，不能把该加固表述为 E2EE 已交付。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（最新第十三节）。
 
 ## 一、定位与范围
 

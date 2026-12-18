@@ -1,6 +1,8 @@
 # 02-02 身份认证、ML-DSA-65 设备管理与审计体系
 
-> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。`YusuoCore::ensure_device_identity` 已改为真实设备密钥并由 `SecureSecretStore` 持久化（Windows 当前用户 DPAPI；非 Windows 经权限/属主校验的 0600 回退），设备身份现已用于签发 Vault KEM 公钥包。无密码设备挑战登录/续期、扫码背书链、高危二次签名与设备吊销广播尚未接入；非 Windows 仍不是 Keychain/Keystore/TPM，且两者**不是 openHiTLS**。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（第十三节）。
+> **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；交付与验收范围为 **Windows 桌面端 + Android 移动端**。以下包含 macOS/iOS 的条目仅作历史设计或既有数据库兼容值，不再实施/验收。
+
+> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。`YusuoCore::ensure_device_identity` 已改为真实设备密钥并由 `SecureSecretStore` 持久化（Windows 当前用户 DPAPI；非 Windows 经权限/属主校验的 0600 回退），设备身份现已用于签发 Vault KEM 公钥包。无密码设备挑战登录/续期、扫码背书链、高危二次签名与设备吊销广播尚未接入；Windows 以外当前仍不是硬件安全区（Android Keystore 待接入；iOS/macOS 支持计划已取消），且两者**不是 openHiTLS**。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（第十三节）。
 
 ## 一、定位与核心安全原则
 
@@ -19,7 +21,7 @@
 | **混合签名算法** | **`Ed25519`（32B 公钥 / 64B 签名） + `ML-DSA-65`（1,952B 公钥 / 3,309B 签名）** | 均由 **`openHiTLS`** 提供统一实现，服务端通过 Python CFFI/ctypes 绑定（重计算走 `asyncio.to_thread`），客户端由 Rust Core 静态链接 |
 | **对称会话令牌** | 256-bit 随机不透明令牌（`secrets.token_urlsafe(32)`）+ 服务端存 `SHA-256(token)` | 15 分钟 TTL，可按设备/会话毫秒级吊销 |
 | **口令哈希（主账号兜底）** | **Argon2id**（`argon2-cffi`，`time_cost=3, memory_cost=65536, parallelism=2`） | 仅用于首次注册/新设备首次绑定/账号找回 |
-| **客户端私钥安全存储** | Windows **DPAPI / TPM**、macOS **Keychain**、iOS **Secure Enclave / Keychain**、Android **Keystore** | 设备私钥永不以明文落盘，永不上传服务器 |
+| **客户端私钥安全存储** | Windows **DPAPI / TPM**（当前已实现 DPAPI 当前用户）、Android **Keystore**（待接入）；当前 Android/Linux 开发构建为经校验的 0600 软件回退（iOS/macOS 支持计划已取消） | 目标为设备私钥不以明文落盘、永不上传服务器；Windows DPAPI 与非 Windows 0600 回退边界见进展记录第十三节 |
 
 ---
 
@@ -46,7 +48,7 @@
 - **超级管理员一切写操作**（切换 AI 提供商/API Key、冻结用户、吊销他人设备、修改系统全局参数）。
 
 ### 场景 4：客户端发布包防篡改供应链签名
-- GitHub Releases 发布 Windows / macOS / Android 安装包时，项目离线主密钥（`ML-DSA-65/87`）对 `SHA256SUMS` 生成 `SHA256SUMS.mldsa.sig` 一并上传 Release；
+- GitHub Releases 发布 Windows / Android 安装包时，项目离线主密钥（`ML-DSA-65/87`）对 `SHA256SUMS` 生成 `SHA256SUMS.mldsa.sig` 一并上传 Release（macOS/iOS 支持计划已取消，不列入发布目标）；
 - `apps/site/` 发布页同步展示校验摘要与签名下载入口；
 - 客户端内置硬编码的发布根公钥，自动更新器下载安装包后**先验 `ML-DSA` 签名再验 `SHA-256` 哈希**，任一不通过直接拒绝安装。
 
@@ -89,7 +91,7 @@ CREATE TABLE user_devices (
     device_id               UUID PRIMARY KEY,                 -- UUIDv7
     user_id                 UUID NOT NULL REFERENCES users(id),
     platform                VARCHAR(16) NOT NULL
-                            CHECK (platform IN ('windows', 'macos', 'ios', 'android')),
+                            CHECK (platform IN ('windows', 'macos', 'ios', 'android')), -- 保留历史兼容值；iOS/macOS 支持计划已取消
     device_name             VARCHAR(64) NOT NULL,
     ed25519_pub             BYTEA NOT NULL,                   -- 32 B
     mldsa65_pub             BYTEA NOT NULL,                   -- 1952 B

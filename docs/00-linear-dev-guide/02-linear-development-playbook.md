@@ -106,7 +106,7 @@ flowchart LR
 ---
 
 ### Stage 6 · 共享 Rust Core、桌面本地 API / CLI 与 Tauri v2 桌面+移动一体化骨架（预估：7–10 天）
-- **前置依赖**：Stage 5 通过，UI 框架**已正式锁定为 Tauri v2（同时覆盖桌面端 Windows/macOS/Linux 与移动端 Android/iOS）**。
+- **前置依赖**：Stage 5 通过，UI 框架**已正式锁定为 Tauri v2（交付目标：Windows 桌面端 + Android 移动端；iOS/macOS 支持计划已于 2026-12-18 取消，Linux 仅保留本地/CI 构建兼容）**。
 - **锁定技术栈**：`crates/yusuo-core`（`tokio`、`rusqlite` WAL+FTS5、`reqwest`/`rustls`、`axum`）、`apps/cli`、`apps/client`（Tauri v2 + TypeScript + Vite，移动端静态链接零监听端口）。
 - **核心落地内容**：
   1. `crates/yusuo-core`：SQLite 镜像表 + `local_messages_fts`（`trigram` 中文全文检索）+ 本地草稿 + 5 GB 桌面媒体 LRU 缓存 + 客户端 `sending/sent/failed` 状态机 + `local_sync_cursor` 增量追平。
@@ -120,12 +120,12 @@ flowchart LR
 
 ### Stage 7 · 移动端上线、离线推送、富媒体补全与内置 MCP Server（预估：6–8 天）
 - **前置依赖**：Stage 6 通过。
-- **锁定技术栈**：iOS `XCFramework` + Android `.so` 静态链接 `yusuo-core`、腾讯云 TPNS / APNs、`Opus` 短语音编解码、MCP Streamable HTTP / stdio。
+- **锁定技术栈**：Android `.so` 静态链接 `yusuo-core`、腾讯云 TPNS（Android 厂商通道）、`Opus` 短语音编解码、MCP Streamable HTTP / stdio；iOS `XCFramework`/APNs 计划已取消。
 - **核心落地内容**：
-  1. 移动端接入 `crates/yusuo-core`（无子进程、不启本地端口），实现 1 GB 移动 LRU 缓存、`yusuo://` 深度链接、系统分享扩展、TPNS 无明文唤醒与静默撤回推送。
+  1. Android 移动端接入 `crates/yusuo-core`（无子进程、不启本地端口），实现 1 GB 移动 LRU 缓存、`yusuo://` 深度链接、Android `ACTION_SEND` 系统分享、TPNS 无明文唤醒与静默撤回推送。
   2. 补齐聊天体验 #8–#13：群置顶、合并转发与跨端收藏、邀请码/审批/禁言、链接预览卡片、Opus 短语音 + 波形、≤ 50 人小群零写放大已读明细。
   3. 桌面 Rust Core 内置 **MCP Server**（暴露 `yusuo_list_conversations`、`yusuo_search_messages`、`yusuo_send_message` 等工具，支持 Antigravity / Cursor 弹窗授权接入）。
-- **出口验收（Exit Gate）**：Win/macOS/iOS/Android 四端收发文字、图片、文件、Opus 语音、撤回与已读明细完全一致；App 切后台被杀后 TPNS 唤醒不含明文；Antigravity 成功经 MCP 授权检索本地消息。
+- **出口验收（Exit Gate）**：Windows 桌面端与 Android 移动端收发文字、图片、文件、Opus 语音、撤回与已读明细完全一致；App 切后台被杀后 TPNS 唤醒不含明文；Antigravity 成功经 MCP 授权检索本地消息（iOS/macOS 不再列入验收）。
 
 ---
 

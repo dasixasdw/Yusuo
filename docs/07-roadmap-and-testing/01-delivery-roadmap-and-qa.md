@@ -1,5 +1,7 @@
 # 07-01 分阶段开发路线图、依赖拓扑与测试验收矩阵
 
+> **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；后续路线、CI 与验收仅覆盖 **Windows 桌面端 + Android 移动端**。下文出现的历史平台名称仅保留作沿革说明。
+
 ## 一、模块依赖拓扑
 
 ```mermaid
@@ -30,7 +32,7 @@ flowchart LR
   - 腾讯云 100 GB 轻量对象存储接入：**5 GB 个人云盘事务配额闭环**（`SELECT ... FOR UPDATE` + 内网 `HEAD` 验真 + 14 天回收站）、聊天图片/文件分片预签名与 `APScheduler` 定时清理。
 
 ### 阶段 P1：共享 Rust Core、桌面端 MVP 与高频聊天体验
-- **目标**：完成桌面端（Windows / macOS）完整可用闭环与类 Antigravity 本地可编程骨架。
+- **目标**：完成 Windows 桌面端完整可用闭环与类 Antigravity 本地可编程骨架（iOS/macOS 支持计划已取消）。
 - **核心交付**：
   - 拍板客户端 UI 框架（Tauri v2 或 Flutter + `flutter_rust_bridge`）并搭建 `crates/yusuo-core`。
   - 本地 SQLite WAL + **FTS5 中文全文搜索** + 草稿持久化 + 5 GB 桌面媒体 LRU 缓存 + 客户端 `sending/sent/failed` 幂等状态机。
@@ -39,9 +41,9 @@ flowchart LR
   - 桌面端内嵌**超级管理员控制台**（管理唯一 AI 提供商/API Key、全部用户与配额、审计日志）。
 
 ### 阶段 P2：移动端上线、群组 5 GB 远程沙箱与外部 AI MCP 接入
-- **目标**：全四端（Win / macOS / iOS / Android）打通，实现远程办公沙箱与外部 AI Agent 控制。
+- **目标**：Windows 桌面端 + Android 移动端打通，实现远程办公沙箱与外部 AI Agent 控制（iOS/macOS 支持计划已取消）。
 - **核心交付**：
-  - 移动端静态链接 `crates/yusuo-core`、接入腾讯云 TPNS/APNs 无明文推送、1 GB 移动 LRU 缓存、`yusuo://` 深度链接与系统分享。
+  - Android 移动端静态链接 `crates/yusuo-core`、接入腾讯云 TPNS 无明文推送、1 GB 移动 LRU 缓存、`yusuo://` 深度链接与 Android 系统分享。
   - 补全聊天功能 #8–#13：群消息置顶、多选合并转发与跨端收藏、群邀请码/入群审批/全员及单人禁言、SSRF 安全网页链接预览、Opus 短语音与波形、≤ 50 人小群零写放大已读明细。
   - 落地 **`yusuo` CLI** 与桌面**内置 MCP Server**（支持 Antigravity / Cursor 接入）。
   - 落地**群组 5 GB 远程办公沙箱**：三维存储/磁盘/槽位 `preflight` 评估反馈、5 GB 稀疏 ext4 镜像硬封顶、15 分钟空闲休眠回传对象存储、`/terminal` 实时流式卡片、工作区文件上传与聊天附件零流量转存、`yusuo sandbox shell` 本地 PTY 与 `tmux` `--pair` / `--watch` 结对协同、出网内网隔离防火墙与超管沙箱治理。
@@ -59,7 +61,7 @@ flowchart LR
 - **核心交付**：
   - 云端开放 API（PAT / OAuth，签发需 `ML-DSA-65` 二次签名审计）与 Webhook。
   - 社区插件/自动化脚本 `ML-DSA-65` 签名生态校验。
-  - 国内 APP 备案与 iOS App Store / 安卓应用商店上架；视并发指标按 [02-growth-evolution.md](../01-architecture/02-growth-evolution.md) 启用独立沙箱 Worker（gVisor）、Redis 与托管 PostgreSQL（`pgvector`）。
+  - 国内 APP 备案与安卓应用商店上架；视并发指标按 [02-growth-evolution.md](../01-architecture/02-growth-evolution.md) 启用独立沙箱 Worker（gVisor）、Redis 与托管 PostgreSQL（`pgvector`）。
 
 ---
 

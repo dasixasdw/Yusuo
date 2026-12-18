@@ -22,7 +22,7 @@
 | `YUSUO_SANDBOX_MAX_ACTIVE` | 否 | `3` | 否 | 2C4G 宿主机同时活跃群组沙箱上限（超管可热调） |
 | `YUSUO_SANDBOX_IDLE_MINUTES` | 否 | `15` | 否 | 沙箱无交互自动休眠回传时间 |
 | `YUSUO_SANDBOX_NETWORK` | 否 | `yusuo-sandbox-net` | 否 | 隔离网桥名（须配合 `DOCKER-USER` 防火墙规则） |
-| `YUSUO_TPNS_ACCESS_ID` / `SECRET` | P2 | 腾讯云 TPNS 移动推送凭据 | **是** | 聚合 APNs 与华米 OV 荣厂商通道 |
+| `YUSUO_TPNS_ACCESS_ID` / `SECRET` | P2 | 腾讯云 TPNS 移动推送凭据 | **是** | 聚合华为/小米/OPPO/VIVO/荣耀等 Android 厂商通道（iOS/APNs 支持计划已取消） |
 | `YUSUO_TMS_ENABLED` | 否 | `true` | 否 | 腾讯云内容安全（TMS/IMS）开关 |
 | `YUSUO_LOG_LEVEL` | 否 | `INFO` | 否 | 排障可临时调 `DEBUG`，排查完立刻切回 `INFO` |
 
