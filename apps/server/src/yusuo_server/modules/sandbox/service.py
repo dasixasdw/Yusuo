@@ -855,12 +855,20 @@ class SandboxService:
             record = await self._session.get(GroupSandbox, group_id)
             assert record is not None  # noqa: S101
             container_id = await self.ensure_running(record)
-            result = await self._runner.exec_stream(
-                container_id,
-                normalized,
-                timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
-                on_chunk=_on_chunk if self._hub is not None else None,
-            )
+            exec_stream = getattr(self._runner, "exec_stream", None)
+            if callable(exec_stream):
+                result = await exec_stream(
+                    container_id,
+                    normalized,
+                    timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+                    on_chunk=_on_chunk if self._hub is not None else None,
+                )
+            else:
+                result = await self._runner.exec(
+                    container_id,
+                    normalized,
+                    timeout_seconds=SANDBOX_DEFAULT_EXEC_TIMEOUT_SECONDS,
+                )
             if result.exit_code == 124:
                 status = "timeout"
             elif result.exit_code != 0:
@@ -1122,6 +1130,18 @@ class SandboxService:
                 message="单次上传文件不能超过 8 MiB",
                 status_code=400,
             )
+        if record.used_bytes + record.reserved_bytes + len(data) > record.quota_bytes:
+            raise AppError(
+                code=ErrorCode.QUOTA_EXCEEDED,
+                message="群组沙箱 5 GB 工作区配额不足，请清理文件后重试",
+                status_code=403,
+                details={
+                    "quota_bytes": record.quota_bytes,
+                    "used_bytes": record.used_bytes,
+                    "reserved_bytes": record.reserved_bytes,
+                    "requested_bytes": len(data),
+                },
+            )
         container_id = await self.ensure_running(record)
         try:
             await self._runner.put_file(container_id, target, data)
@@ -1275,7 +1295,7 @@ class SandboxService:
         self, group_id: uuid.UUID, auth: AuthContext, payload: SandboxFilePresignRequest
     ) -> SandboxFilePresignResponse:
         """为工作区文件创建单次/分片上传会话并在群沙箱行锁上预占配额。"""
-        member, _ = await self._load_enabled_sandbox(group_id, auth.user.id)
+        member, record = await self._load_enabled_sandbox(group_id, auth.user.id)
         if not self._has_workspace_write_permission(member):
             raise AppError(
                 code=ErrorCode.FORBIDDEN,
@@ -1952,7 +1972,7 @@ class SandboxService:
                 message="未绑定群聊的附件转存工作区时必须指定 group_id",
                 status_code=400,
             )
-        member, _ = await self._load_enabled_sandbox(group_id, auth.user.id)
+        member, record = await self._load_enabled_sandbox(group_id, auth.user.id)
         if not self._has_workspace_write_permission(member):
             raise AppError(
                 code=ErrorCode.FORBIDDEN,
@@ -1966,6 +1986,18 @@ class SandboxService:
                 code=ErrorCode.FORBIDDEN,
                 message="只能将本群聊天附件转存到本群工作区",
                 status_code=403,
+            )
+        if record.used_bytes + record.reserved_bytes + att.size_bytes > record.quota_bytes:
+            raise AppError(
+                code=ErrorCode.QUOTA_EXCEEDED,
+                message="群组沙箱 5 GB 工作区配额不足，无法转存该聊天附件",
+                status_code=403,
+                details={
+                    "quota_bytes": record.quota_bytes,
+                    "used_bytes": record.used_bytes,
+                    "reserved_bytes": record.reserved_bytes,
+                    "requested_bytes": att.size_bytes,
+                },
             )
         clean_name = payload.name.strip() if payload.name else None
         if clean_name is not None and (
