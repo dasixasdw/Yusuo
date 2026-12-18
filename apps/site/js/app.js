@@ -12,7 +12,7 @@ const PLATFORM_LABELS = {
 
 const PLATFORM_PATTERNS = {
   windows: [/\.(msi|exe)$/i, /(win|windows).*\.(zip|msix|7z)$/i],
-  android: [/\.(apk|aab)$/i],
+  android: [/\.apk$/i],
 };
 
 const SANDBOX_DEMOS = {

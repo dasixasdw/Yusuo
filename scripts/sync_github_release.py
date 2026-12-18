@@ -26,7 +26,7 @@ PLATFORM_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
         re.compile(r"(win|windows).*\.(zip|msix|7z)$", re.IGNORECASE),
     ),
     "android": (
-        re.compile(r"\.(apk|aab)$", re.IGNORECASE),
+        re.compile(r"\.apk$", re.IGNORECASE),
     ),
 }
 
@@ -126,12 +126,6 @@ def build_manifest(repo: str, token: str | None, mirror_base_url: str | None) ->
                 current = platforms[plat]
                 if current is None:
                     platforms[plat] = entry
-                elif plat == "android":
-                    # End-user direct downloads must prefer installable .apk over Play Store .aab.
-                    cur_is_apk = current["name"].lower().endswith(".apk")
-                    new_is_apk = name.lower().endswith(".apk")
-                    if new_is_apk and not cur_is_apk:
-                        platforms[plat] = entry
 
         return {
             "repository": repo,

@@ -154,16 +154,13 @@ jobs:
           path: release-assets/*
 
   build-android:
-    name: Android arm64 APK / AAB
+    name: Android arm64 APK
     runs-on: ubuntu-latest
     outputs:
       signed: ${{ steps.sign-mode.outputs.signed }}
       apk_name: ${{ steps.prepare.outputs.apk_name }}
       apk_sha256: ${{ steps.prepare.outputs.apk_sha256 }}
       apk_size_bytes: ${{ steps.prepare.outputs.apk_size_bytes }}
-      aab_name: ${{ steps.prepare.outputs.aab_name }}
-      aab_sha256: ${{ steps.prepare.outputs.aab_sha256 }}
-      aab_size_bytes: ${{ steps.prepare.outputs.aab_size_bytes }}
     steps:
       - name: Checkout repository
         uses: actions/checkout@v4
@@ -248,7 +245,7 @@ jobs:
             echo "::warning::Android release keystore secrets not configured; building DEBUG preview APK."
           fi
 
-      - name: Build Android APK / AAB (arm64)
+      - name: Build Android APK (arm64)
         working-directory: apps/client
         shell: bash
         env:
@@ -258,7 +255,7 @@ jobs:
         run: |
           set -euo pipefail
           if [ "${{ steps.sign-mode.outputs.signed }}" = "true" ]; then
-            pnpm exec tauri android build --apk --aab --target aarch64
+            pnpm exec tauri android build --apk --target aarch64
           else
             pnpm exec tauri android build --debug --target aarch64
           fi
@@ -281,17 +278,6 @@ jobs:
             "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK_SRC"
             APK_NAME="Yusuo_${VERSION}_android-arm64-release.apk"
             cp "$APK_SRC" "release-assets/$APK_NAME"
-
-            AAB_SRC=$(find "$OUT_DIR/bundle" -type f -name "*.aab" | head -n 1 || true)
-            if [ -n "$AAB_SRC" ]; then
-              AAB_NAME="Yusuo_${VERSION}_android-arm64-release.aab"
-              cp "$AAB_SRC" "release-assets/$AAB_NAME"
-              AAB_SHA=$(sha256sum "release-assets/$AAB_NAME" | awk '{print $1}')
-              AAB_SIZE=$(stat -c%s "release-assets/$AAB_NAME")
-              echo "aab_name=$AAB_NAME" >> "$GITHUB_OUTPUT"
-              echo "aab_sha256=$AAB_SHA" >> "$GITHUB_OUTPUT"
-              echo "aab_size_bytes=$AAB_SIZE" >> "$GITHUB_OUTPUT"
-            fi
           else
             APK_SRC=$(find "$OUT_DIR/apk" -type f -name "*universal*debug*.apk" | head -n 1)
             if [ -z "$APK_SRC" ]; then
@@ -354,9 +340,6 @@ jobs:
           APK_NAME="${{ needs.build-android.outputs.apk_name }}"
           APK_SHA="${{ needs.build-android.outputs.apk_sha256 }}"
           APK_SIZE="${{ needs.build-android.outputs.apk_size_bytes }}"
-          AAB_NAME="${{ needs.build-android.outputs.aab_name }}"
-          AAB_SHA="${{ needs.build-android.outputs.aab_sha256 }}"
-          AAB_SIZE="${{ needs.build-android.outputs.aab_size_bytes }}"
 
           (cd dist-all && sha256sum * > SHA256SUMS)
           cat dist-all/SHA256SUMS
@@ -393,16 +376,13 @@ jobs:
           APK_NAME="${{ needs.build-android.outputs.apk_name }}"
           APK_SHA="${{ needs.build-android.outputs.apk_sha256 }}"
           APK_SIZE="${{ needs.build-android.outputs.apk_size_bytes }}"
-          AAB_NAME="${{ needs.build-android.outputs.aab_name }}"
-          AAB_SHA="${{ needs.build-android.outputs.aab_sha256 }}"
-          AAB_SIZE="${{ needs.build-android.outputs.aab_size_bytes }}"
 
           if [ "$WIN_SIGNED" = "true" ] && [ "$ANDROID_SIGNED" = "true" ]; then
             TITLE="Yusuo ${TAG}"
             BANNER="> **正式签名发行版**：Windows NSIS 安装包已通过 Authenticode 校验（Valid），Android release 包已通过 apksigner 校验。"
           elif [ "$ANDROID_SIGNED" = "true" ]; then
             TITLE="Yusuo ${TAG}（Android 正式签名 / Windows 清单抗量子签名）"
-            BANNER="> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK/AAB 已通过 apksigner 校验；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。"
+            BANNER="> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK 已通过 apksigner 校验（不再发布 .aab，需要 Play Store 包请从源码构建）；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。"
           elif [ "$WIN_SIGNED" = "true" ]; then
             TITLE="Yusuo ${TAG}（Windows 正式签名 / Android 预览）"
             BANNER="> **部分签名发行**：Windows NSIS 安装包已正式签名；Android 附件为 debug 预览包。"
@@ -422,9 +402,6 @@ jobs:
             echo "| :--- | :--- | :--- | :--- |"
             echo "| Windows 10/11 x64 | \`${WIN_NAME}\` | ${WIN_SIZE} B | \`${WIN_SHA}\` |"
             echo "| Android | \`${APK_NAME}\` | ${APK_SIZE} B | \`${APK_SHA}\` |"
-            if [ -n "$AAB_NAME" ]; then
-              echo "| Android (Play Bundle) | \`${AAB_NAME}\` | ${AAB_SIZE} B | \`${AAB_SHA}\` |"
-            fi
             echo ""
             if [ "$PQC_SIGNED" = "true" ]; then
               echo "\`SHA256SUMS\` 与抗量子混合签名 \`SHA256SUMS.yusuo-sig.json\`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 \`release_sign verify\` 离线验真。"

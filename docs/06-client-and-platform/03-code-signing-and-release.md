@@ -34,7 +34,8 @@ keytool -genkeypair -v `
 
 配置完成后，推送 `v*` 标签时 `release.yml` 会自动产出并通过 `apksigner verify --verbose` 校验：
 - `Yusuo_<ver>_android-arm64-release.apk`（v1–v4 全方案签名）
-- `Yusuo_<ver>_android-arm64-release.aab`（Play Store / 应用商店包）
+
+> **发布策略（2026-12-19）**：不再构建或发布 Android `.aab`；Release 只提供可直接安装的 `.apk`（以及 Windows 安装包、`SHA256SUMS` 与抗量子签名）。如后续需要上架 Play Store，再单独评估从源码构建 `.aab` 的流程。
 
 *(本地如需打包签名版，可在 `apps/client/src-tauri/gen/android/keystore.properties` 中写入 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`，该文件已被 `.gitignore` 忽略。)*
 
