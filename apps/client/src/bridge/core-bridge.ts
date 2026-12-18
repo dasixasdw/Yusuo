@@ -1426,7 +1426,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public async getSystemStatus(): Promise<SystemStatus> {
     const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
     return {
-      version: "1.1.1",
+      version: "1.1.2",
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
