@@ -107,6 +107,18 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 
 环境说明：Windows 沙箱令牌无法让 pytest 访问自己按 0700 创建的临时目录，因此服务端全量测试与 basedpyright 在用户批准的更高权限单次调用中执行；未改系统 ACL。测试夹具用临时目录均在运行后清理。
 
+### GitHub Actions 远端复核（提交 `54cf665`）
+
+本机 Windows 门禁通过后已推送 `main`，同一提交的三条工作流全部成功：
+
+| 工作流 | 结果 | 运行链接 |
+| :--- | :--- | :--- |
+| Server CI（Ruff / basedpyright / pytest；Dockerfile 构建） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50264922034> |
+| Client & Rust Core CI（Linux rustfmt / strict Clippy / no-default-features / 全量 Rust 测试 / 前端） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50264921936> |
+| Mobile CI（Android arm64 debug APK、iOS aarch64 静态编译检查） | **success** | <https://github.com/dasixasdw/Yusuo/actions/runs/50264922076> |
+
+这补充证明本轮引入的 `aws-lc-rs` 真实 ML-DSA-65 依赖可在 Linux、Android NDK 与 iOS 交叉编译路径通过；不改变“Stage 9 整体未完成”的结论。
+
 ## 四、检查到的既有能力（不重复计作本轮新增）
 
 - `TlsProfile`、`switch_tls_profile` 与本地 SQLite 保留的状态机骨架已存在，但只证明“切换配置档清理内存会话并保留本地数据”，**不证明真实 Polar-LAC 握手**。
