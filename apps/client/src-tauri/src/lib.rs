@@ -72,6 +72,69 @@ fn list_conversations(state: State<'_, ClientAppState>) -> Result<Vec<LocalConve
 }
 
 #[tauri::command]
+async fn list_friends(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state.core.list_friends().await.map_err(map_err)
+}
+
+#[tauri::command]
+async fn send_friend_request(
+    state: State<'_, ClientAppState>,
+    target_user_id: String,
+    note: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .send_friend_request(&target_user_id, note.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn respond_friend_request(
+    state: State<'_, ClientAppState>,
+    request_id: String,
+    action: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .respond_friend_request(&request_id, &action)
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_direct_conversation(
+    state: State<'_, ClientAppState>,
+    target_user_id: String,
+    e2ee_enabled: Option<bool>,
+    display_title: Option<String>,
+) -> Result<LocalConversation, String> {
+    state
+        .core
+        .create_direct_conversation(
+            &target_user_id,
+            e2ee_enabled.unwrap_or(false),
+            display_title.as_deref(),
+        )
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
+async fn create_group_conversation(
+    state: State<'_, ClientAppState>,
+    title: String,
+    member_ids: Vec<String>,
+    e2ee_enabled: Option<bool>,
+) -> Result<LocalConversation, String> {
+    state
+        .core
+        .create_group_conversation(&title, &member_ids, e2ee_enabled.unwrap_or(false))
+        .await
+        .map_err(map_err)
+}
+
+#[tauri::command]
 fn list_messages(
     state: State<'_, ClientAppState>,
     conversation_id: String,
@@ -1058,6 +1121,11 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             get_system_status,
             list_conversations,
+            list_friends,
+            send_friend_request,
+            respond_friend_request,
+            create_direct_conversation,
+            create_group_conversation,
             list_messages,
             send_message,
             toggle_message_reaction,

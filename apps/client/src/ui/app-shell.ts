@@ -16,6 +16,8 @@ import type {
   CoreBridge,
   DriveFileItem,
   ForwardBundle,
+  FriendListItem,
+  IncomingFriendRequest,
   LocalConversation,
   LocalFavorite,
   LocalMessage,
@@ -40,7 +42,7 @@ import type {
 import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
 import { EMOJI_CATEGORIES, quickReactionEmojis } from "../utils/emojis";
 
-type ActiveTab = "chat" | "drive" | "ai" | "admin" | "me" | "settings" | "favorites";
+type ActiveTab = "chat" | "contacts" | "drive" | "ai" | "admin" | "me" | "settings" | "favorites";
 type ThemeChoice = "system" | "light" | "dark";
 type SettingsSection =
   | "account"
@@ -540,6 +542,22 @@ export class YusuoAppShell {
   private quantumFpPeerDeviceId = "";
   private quantumFpError = "";
   private loginServerUrl = "";
+  private friends: FriendListItem[] = [];
+  private incomingFriendRequests: IncomingFriendRequest[] = [];
+  private contactsLoading = false;
+  private contactsError = "";
+  private contactsLoaded = false;
+  private addFriendUserId = "";
+  private addFriendNote = "";
+  private showNewChatDialog = false;
+  private newChatMode: "direct" | "group" = "direct";
+  private newDirectUserId = "";
+  private newDirectE2ee = false;
+  private newGroupTitle = "";
+  private newGroupMemberIds = new Set<string>();
+  private newGroupE2ee = false;
+  private newChatError = "";
+  private newChatBusy = false;
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -677,6 +695,12 @@ export class YusuoAppShell {
     if (this.selectionMode) {
       this.selectionMode = false;
       this.selectedMessageIds.clear();
+      this.render();
+      return true;
+    }
+    if (this.showNewChatDialog) {
+      this.showNewChatDialog = false;
+      this.newChatError = "";
       this.render();
       return true;
     }
@@ -2486,6 +2510,7 @@ export class YusuoAppShell {
           <div class="sidebar-top-row">
             <h2 class="sidebar-title">消息</h2>
             <span class="sidebar-top-actions">
+              <button type="button" class="link-btn" id="btn-open-new-chat" title="发起单聊或创建群聊">＋ 新建</button>
               <button type="button" class="link-btn" id="btn-mark-all-read" ${this.totalUnreadCount() === 0 ? "disabled" : ""}>全部已读</button>
               <span class="conv-meta" title="本地统一增量同步游标 · 右键会话可管理">sync #${this.status?.local_sync_cursor ?? 0}</span>
             </span>
@@ -3643,7 +3668,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.4")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.5")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3905,7 +3930,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.4")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.5")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>
@@ -4217,6 +4242,8 @@ export class YusuoAppShell {
     switch (this.activeTab) {
       case "chat":
         return this.renderChatMain();
+      case "contacts":
+        return this.renderContactsView();
       case "drive":
         return this.renderDriveView();
       case "ai":
@@ -4251,6 +4278,9 @@ export class YusuoAppShell {
             <button type="button" class="nav-btn" data-nav="chat" aria-current="${this.activeTab === "chat" ? "page" : "false"}">
               <span aria-hidden="true">💬</span><span>消息</span>
               ${this.preferences.show_unread_badge && unreadTotal > 0 ? `<span class="nav-badge" aria-label="${unreadTotal} 条未读">${unreadTotal > 99 ? "99+" : unreadTotal}</span>` : ""}
+            </button>
+            <button type="button" class="nav-btn" data-nav="contacts" aria-current="${this.activeTab === "contacts" ? "page" : "false"}">
+              <span aria-hidden="true">👥</span><span>联系人</span>
             </button>
             <button type="button" class="nav-btn" data-nav="drive" aria-current="${this.activeTab === "drive" ? "page" : "false"}">
               <span aria-hidden="true">☁️</span><span>云盘</span>
@@ -4324,6 +4354,7 @@ export class YusuoAppShell {
       ${this.forwardSourceIds ? this.renderForwardDialog() : ""}
       ${this.pendingDeleteIds ? this.renderDeleteMessagesDialog() : ""}
       ${this.openBundle ? this.renderForwardBundleDialog() : ""}
+      ${this.showNewChatDialog ? this.renderNewChatDialog() : ""}
 
       ${this.toastText ? `<div class="toast-banner" role="status">${escapeHtml(this.toastText)}</div>` : ""}
     `;
@@ -4739,6 +4770,9 @@ export class YusuoAppShell {
         this.managedConvId = null;
         this.pendingConversationAction = null;
         this.messageActionId = null;
+        if (nextTab === "contacts" && !this.contactsLoaded && !this.contactsLoading) {
+          void this.refreshContacts();
+        }
         if (nextTab !== "chat") {
           // 离开消息页时退出多选并收起只属于会话上下文的弹层状态。
           this.selectionMode = false;
@@ -4777,6 +4811,7 @@ export class YusuoAppShell {
       void this.loadDrive();
     });
     this.bindVaultEvents();
+    this.bindContactsAndNewChatEvents();
     this.root.querySelector<HTMLButtonElement>("#btn-admin-refresh")?.addEventListener("click", () => {
       void this.loadAdmin();
     });
@@ -4787,7 +4822,13 @@ export class YusuoAppShell {
     // 群聊沙箱面板：状态/工作区缓存/休眠与本地终端入口
     this.root.querySelector<HTMLButtonElement>("#btn-toggle-sandbox")?.addEventListener("click", () => {
       this.sandboxOpen = !this.sandboxOpen;
-      if (this.sandboxOpen) {
+      if (this.showNewChatDialog) {
+      this.showNewChatDialog = false;
+      this.newChatError = "";
+      this.render();
+      return true;
+    }
+    if (this.sandboxOpen) {
         this.sandboxError = "";
         void this.loadSandboxStatus();
       } else {
@@ -5689,6 +5730,382 @@ export class YusuoAppShell {
         }
       </section>
     `;
+  }
+
+  private presenceMeta(presence: string): { label: string; color: string } {
+    switch (presence) {
+      case "online":
+        return { label: "在线", color: "#16a34a" };
+      case "busy":
+        return { label: "忙碌", color: "#d97706" };
+      case "invisible":
+        return { label: "隐身", color: "#64748b" };
+      default:
+        return { label: "离线", color: "#94a3b8" };
+    }
+  }
+
+  private renderPresenceBadge(presence: string): string {
+    const meta = this.presenceMeta(presence);
+    return `<span style="display:inline-flex;align-items:center;gap:0.35rem;font-size:0.78rem;color:${meta.color};font-weight:500;">
+      <span style="inline-size:0.55rem;block-size:0.55rem;border-radius:999px;background:${meta.color};display:inline-block;"></span>
+      ${escapeHtml(meta.label)}
+    </span>`;
+  }
+
+  private async refreshContacts(): Promise<void> {
+    if (!this.status?.logged_in) {
+      this.contactsError = "当前为离线模式，登录后可查看联系人在线状态与添加好友。";
+      this.contactsLoaded = true;
+      this.render();
+      return;
+    }
+    this.contactsLoading = true;
+    this.contactsError = "";
+    this.render();
+    try {
+      const payload = await this.bridge.listFriends();
+      this.friends = payload.friends ?? [];
+      this.incomingFriendRequests = payload.incoming_requests ?? [];
+      this.contactsLoaded = true;
+    } catch (err) {
+      this.contactsError = err instanceof Error ? err.message : String(err);
+    } finally {
+      this.contactsLoading = false;
+      this.render();
+    }
+  }
+
+  private renderContactsView(): string {
+    const loggedIn = Boolean(this.status?.logged_in);
+    const myPresence = loggedIn ? "online" : "offline";
+    const onlineCount = this.friends.filter((f) => f.presence === "online").length;
+
+    const requestsHtml = this.incomingFriendRequests.length
+      ? this.incomingFriendRequests
+          .map(
+            (req) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding:0.65rem 0;border-bottom:1px solid var(--border-subtle);flex-wrap:wrap;">
+            <div>
+              <div><strong>好友申请</strong> · <code class="md-inline-code">${escapeHtml(req.requester_id)}</code></div>
+              ${req.note ? `<div class="settings-hint" style="margin:0.2rem 0 0;">备注：${escapeHtml(req.note)}</div>` : ""}
+            </div>
+            <div style="display:flex;gap:0.45rem;">
+              <button type="button" class="btn-primary" data-friend-respond="accept" data-friend-req-id="${escapeHtml(req.id)}">同意</button>
+              <button type="button" class="btn-secondary" data-friend-respond="reject" data-friend-req-id="${escapeHtml(req.id)}">拒绝</button>
+            </div>
+          </div>`,
+          )
+          .join("")
+      : `<p class="settings-hint">暂无待处理的好友申请</p>`;
+
+    const friendsHtml = this.friends.length
+      ? this.friends
+          .map(
+            (f) => `
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;padding:0.7rem 0;border-bottom:1px solid var(--border-subtle);flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:0.75rem;min-width:0;">
+              <span class="avatar">${escapeHtml(profileInitial(f.display_name || f.username))}</span>
+              <div style="min-width:0;">
+                <div style="display:flex;align-items:center;gap:0.5rem;flex-wrap:wrap;">
+                  <strong>${escapeHtml(f.display_name || f.username)}</strong>
+                  ${this.renderPresenceBadge(f.presence)}
+                </div>
+                <div class="settings-hint" style="margin:0.15rem 0 0;">@${escapeHtml(f.username)} · <code class="md-inline-code">${escapeHtml(f.friend_user_id.slice(0, 8))}…</code></div>
+              </div>
+            </div>
+            <div style="display:flex;gap:0.45rem;flex-wrap:wrap;">
+              <button type="button" class="btn-secondary" data-start-dm="${escapeHtml(f.friend_user_id)}" data-start-dm-name="${escapeHtml(f.display_name || f.username)}" data-start-dm-e2ee="false">发起单聊</button>
+              <button type="button" class="btn-secondary" data-start-dm="${escapeHtml(f.friend_user_id)}" data-start-dm-name="${escapeHtml(f.display_name || f.username)}" data-start-dm-e2ee="true">🔐 私密单聊</button>
+            </div>
+          </div>`,
+          )
+          .join("")
+      : `<p class="settings-hint">${this.contactsLoading ? "正在加载联系人…" : "暂无好友。可在上方输入对方用户 UUID 发送好友申请，或点击右上角「新建」直接发起聊天/群聊。"}</p>`;
+
+    return `
+      <main class="panel-stage" aria-label="联系人与在线状态">
+        <div class="panel-header">
+          <div>
+            <h1>联系人</h1>
+            <p class="settings-hint" style="margin:0.2rem 0 0;">查看自己与好友的实时在线状态，添加联系人并快速发起单聊或群聊。</p>
+          </div>
+          <div style="display:flex;gap:0.5rem;flex-wrap:wrap;">
+            <button type="button" class="btn-primary" id="btn-contacts-new-chat">＋ 新建聊天 / 群聊</button>
+            <button type="button" class="btn-secondary" id="btn-refresh-contacts" ${this.contactsLoading ? "disabled" : ""}>${this.contactsLoading ? "刷新中…" : "刷新状态"}</button>
+          </div>
+        </div>
+
+        <section class="panel-section">
+          <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+            <div style="display:flex;align-items:center;gap:0.75rem;">
+              ${this.renderAvatar("avatar-lg")}
+              <div>
+                <div style="display:flex;align-items:center;gap:0.5rem;">
+                  <strong>${escapeHtml(this.status?.display_name || this.profile.display_name)}</strong>
+                  ${this.renderPresenceBadge(myPresence)}
+                </div>
+                <div class="settings-hint" style="margin:0.2rem 0 0;">
+                  账号：${escapeHtml(this.status?.current_username ?? "未登录")} · 入口：${escapeHtml(this.status?.server_url ?? "本地离线")}
+                </div>
+              </div>
+            </div>
+            <div class="stat-tile" style="min-width:120px;">
+              <span class="stat-label">好友在线</span>
+              <span class="stat-value">${onlineCount} / ${this.friends.length}</span>
+            </div>
+          </div>
+        </section>
+
+        ${this.contactsError ? `<p class="auth-error" role="alert">${escapeHtml(this.contactsError)}</p>` : ""}
+
+        <section class="panel-section">
+          <h2 class="panel-heading">添加联系人</h2>
+          <div style="display:grid;gap:0.5rem;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));">
+            <input id="add-friend-user-id" class="field-control" type="text" value="${escapeHtml(this.addFriendUserId)}" placeholder="对方用户 UUID" />
+            <input id="add-friend-note" class="field-control" type="text" value="${escapeHtml(this.addFriendNote)}" placeholder="验证备注（可选）" />
+            <button type="button" class="btn-primary" id="btn-send-friend-req" ${!loggedIn ? "disabled" : ""}>发送好友申请</button>
+          </div>
+        </section>
+
+        <section class="panel-section">
+          <h2 class="panel-heading">待处理好友申请（${this.incomingFriendRequests.length}）</h2>
+          ${requestsHtml}
+        </section>
+
+        <section class="panel-section">
+          <h2 class="panel-heading">我的好友（${this.friends.length}）</h2>
+          ${friendsHtml}
+        </section>
+      </main>
+    `;
+  }
+
+  private renderNewChatDialog(): string {
+    const isGroup = this.newChatMode === "group";
+    const friendCheckboxes = this.friends.length
+      ? this.friends
+          .map((f) => {
+            const checked = this.newGroupMemberIds.has(f.friend_user_id);
+            return `
+              <label style="display:flex;align-items:center;justify-content:space-between;gap:0.5rem;padding:0.45rem 0.6rem;border:1px solid var(--border-subtle);border-radius:8px;cursor:pointer;">
+                <span style="display:inline-flex;align-items:center;gap:0.5rem;">
+                  <input type="checkbox" data-group-member="${escapeHtml(f.friend_user_id)}" ${checked ? "checked" : ""} />
+                  <span>${escapeHtml(f.display_name || f.username)}</span>
+                </span>
+                ${this.renderPresenceBadge(f.presence)}
+              </label>`;
+          })
+          .join("")
+      : `<p class="settings-hint">暂无可选好友（仍可先创建空群后再邀请成员）。</p>`;
+
+    return `
+      <dialog id="new-chat-dialog" class="modal-dialog" open aria-labelledby="new-chat-title">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:0.75rem;">
+          <h2 id="new-chat-title" style="margin:0;font-size:1.05rem;">新建会话</h2>
+          <button type="button" class="btn-secondary" id="btn-close-new-chat">关闭</button>
+        </div>
+        <div class="segmented-row" role="tablist" style="margin-bottom:0.85rem;">
+          <button type="button" class="seg-btn" data-new-chat-mode="direct" aria-pressed="${!isGroup}">发起单聊</button>
+          <button type="button" class="seg-btn" data-new-chat-mode="group" aria-pressed="${isGroup}">创建群聊</button>
+        </div>
+        ${
+          !isGroup
+            ? `<div style="display:grid;gap:0.65rem;">
+                 <div class="field-row">
+                   <label class="field-label" for="new-dm-user-id">对方用户 UUID</label>
+                   <input id="new-dm-user-id" class="field-control" type="text" value="${escapeHtml(this.newDirectUserId)}" placeholder="输入对方 UUID（或在联系人列表中一键发起）" />
+                 </div>
+                 <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.85rem;cursor:pointer;">
+                   <input id="new-dm-e2ee" type="checkbox" ${this.newDirectE2ee ? "checked" : ""} />
+                   <span>开启端到端加密（E2EE · X25519 + ML-KEM-768）</span>
+                 </label>
+                 ${this.newChatError ? `<p class="auth-error" role="alert">${escapeHtml(this.newChatError)}</p>` : ""}
+                 <button type="button" class="btn-primary" id="btn-submit-new-dm" ${this.newChatBusy ? "disabled" : ""}>${this.newChatBusy ? "正在创建…" : "开始单聊"}</button>
+               </div>`
+            : `<div style="display:grid;gap:0.65rem;">
+                 <div class="field-row">
+                   <label class="field-label" for="new-group-title">群聊名称</label>
+                   <input id="new-group-title" class="field-control" type="text" value="${escapeHtml(this.newGroupTitle)}" placeholder="例如：核心研发讨论群" maxlength="128" />
+                 </div>
+                 <div class="field-row">
+                   <span class="field-label">选择初始成员（已选 ${this.newGroupMemberIds.size} 人）</span>
+                   <div style="display:grid;gap:0.4rem;max-height:180px;overflow:auto;">${friendCheckboxes}</div>
+                 </div>
+                 <label style="display:inline-flex;align-items:center;gap:0.45rem;font-size:0.85rem;cursor:pointer;">
+                   <input id="new-group-e2ee" type="checkbox" ${this.newGroupE2ee ? "checked" : ""} />
+                   <span>开启群组端到端加密（E2EE · SenderKeys，开启后与远程沙箱互斥）</span>
+                 </label>
+                 ${this.newChatError ? `<p class="auth-error" role="alert">${escapeHtml(this.newChatError)}</p>` : ""}
+                 <button type="button" class="btn-primary" id="btn-submit-new-group" ${this.newChatBusy ? "disabled" : ""}>${this.newChatBusy ? "正在创建…" : "创建群聊"}</button>
+               </div>`
+        }
+      </dialog>
+    `;
+  }
+
+  private bindContactsAndNewChatEvents(): void {
+    const openNewChat = (): void => {
+      this.showNewChatDialog = true;
+      this.newChatError = "";
+      this.render();
+      if (!this.contactsLoaded && !this.contactsLoading && this.status?.logged_in) {
+        void this.refreshContacts();
+      }
+    };
+    this.root.querySelector<HTMLButtonElement>("#btn-open-new-chat")?.addEventListener("click", openNewChat);
+    this.root.querySelector<HTMLButtonElement>("#btn-contacts-new-chat")?.addEventListener("click", openNewChat);
+    this.root.querySelector<HTMLButtonElement>("#btn-refresh-contacts")?.addEventListener("click", () => {
+      void this.refreshContacts();
+    });
+    this.root.querySelector<HTMLInputElement>("#add-friend-user-id")?.addEventListener("input", (e) => {
+      this.addFriendUserId = (e.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLInputElement>("#add-friend-note")?.addEventListener("input", (e) => {
+      this.addFriendNote = (e.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-send-friend-req")?.addEventListener("click", async () => {
+      try {
+        await this.bridge.sendFriendRequest(this.addFriendUserId, this.addFriendNote);
+        this.addFriendUserId = "";
+        this.addFriendNote = "";
+        this.showToast("已发送好友申请");
+        await this.refreshContacts();
+      } catch (err) {
+        this.contactsError = err instanceof Error ? err.message : String(err);
+        this.render();
+      }
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-friend-respond]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const reqId = btn.dataset.friendReqId;
+        const action = btn.dataset.friendRespond === "accept" ? "accept" : "reject";
+        if (!reqId) return;
+        try {
+          await this.bridge.respondFriendRequest(reqId, action);
+          this.showToast(action === "accept" ? "已同意好友申请" : "已拒绝好友申请");
+          await this.refreshContacts();
+        } catch (err) {
+          this.contactsError = err instanceof Error ? err.message : String(err);
+          this.render();
+        }
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-start-dm]").forEach((btn) => {
+      btn.addEventListener("click", async () => {
+        const uid = btn.dataset.startDm;
+        const name = btn.dataset.startDmName;
+        const e2ee = btn.dataset.startDmE2ee === "true";
+        if (!uid) return;
+        try {
+          const conv = await this.bridge.createDirectConversation(uid, e2ee, name);
+          await this.refreshAll();
+          this.activeTab = "chat";
+          this.activeConvId = conv.id;
+          this.mobileInThread = true;
+          this.messages = await this.bridge.listMessages(conv.id);
+          this.render();
+        } catch (err) {
+          this.contactsError = err instanceof Error ? err.message : String(err);
+          this.render();
+        }
+      });
+    });
+
+    // 新建会话 / 群聊弹窗事件
+    this.root.querySelector<HTMLButtonElement>("#btn-close-new-chat")?.addEventListener("click", () => {
+      this.showNewChatDialog = false;
+      this.newChatError = "";
+      this.render();
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-new-chat-mode]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        this.newChatMode = btn.dataset.newChatMode === "group" ? "group" : "direct";
+        this.newChatError = "";
+        this.render();
+      });
+    });
+    this.root.querySelector<HTMLInputElement>("#new-dm-user-id")?.addEventListener("input", (e) => {
+      this.newDirectUserId = (e.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLInputElement>("#new-dm-e2ee")?.addEventListener("change", (e) => {
+      this.newDirectE2ee = (e.target as HTMLInputElement).checked;
+    });
+    this.root.querySelector<HTMLInputElement>("#new-group-title")?.addEventListener("input", (e) => {
+      this.newGroupTitle = (e.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLInputElement>("#new-group-e2ee")?.addEventListener("change", (e) => {
+      this.newGroupE2ee = (e.target as HTMLInputElement).checked;
+    });
+    this.root.querySelectorAll<HTMLInputElement>("[data-group-member]").forEach((cb) => {
+      cb.addEventListener("change", () => {
+        const uid = cb.dataset.groupMember;
+        if (!uid) return;
+        if (cb.checked) this.newGroupMemberIds.add(uid);
+        else this.newGroupMemberIds.delete(uid);
+      });
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-submit-new-dm")?.addEventListener("click", async () => {
+      if (this.newChatBusy) return;
+      const uid = this.newDirectUserId.trim();
+      if (!uid) {
+        this.newChatError = "请输入对方用户 UUID";
+        this.render();
+        return;
+      }
+      this.newChatBusy = true;
+      this.newChatError = "";
+      this.render();
+      try {
+        const conv = await this.bridge.createDirectConversation(uid, this.newDirectE2ee);
+        this.showNewChatDialog = false;
+        this.newDirectUserId = "";
+        await this.refreshAll();
+        this.activeTab = "chat";
+        this.activeConvId = conv.id;
+        this.mobileInThread = true;
+        this.messages = await this.bridge.listMessages(conv.id);
+        this.showToast("已打开单聊会话");
+      } catch (err) {
+        this.newChatError = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.newChatBusy = false;
+        this.render();
+      }
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-submit-new-group")?.addEventListener("click", async () => {
+      if (this.newChatBusy) return;
+      const title = this.newGroupTitle.trim();
+      if (!title) {
+        this.newChatError = "请输入群聊名称";
+        this.render();
+        return;
+      }
+      this.newChatBusy = true;
+      this.newChatError = "";
+      this.render();
+      try {
+        const conv = await this.bridge.createGroupConversation(
+          title,
+          Array.from(this.newGroupMemberIds),
+          this.newGroupE2ee,
+        );
+        this.showNewChatDialog = false;
+        this.newGroupTitle = "";
+        this.newGroupMemberIds.clear();
+        await this.refreshAll();
+        this.activeTab = "chat";
+        this.activeConvId = conv.id;
+        this.mobileInThread = true;
+        this.messages = await this.bridge.listMessages(conv.id);
+        this.showToast(`已创建群聊「${conv.title}」`);
+      } catch (err) {
+        this.newChatError = err instanceof Error ? err.message : String(err);
+      } finally {
+        this.newChatBusy = false;
+        this.render();
+      }
+    });
   }
 
   /** Stage 9 量子保险箱：沿用现有逐次渲染后按 data-* 绑定事件的风格。 */

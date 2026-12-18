@@ -373,6 +373,106 @@ impl CloudApiClient {
         Ok(val)
     }
 
+    /// 获取好友列表（含纯内存在线状态）与待处理入站好友申请 `GET /v1/friends`。
+    pub async fn list_friends(&self, access_token: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/friends", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 发起好友申请 `POST /v1/friends/requests`。
+    pub async fn send_friend_request(
+        &self,
+        access_token: &str,
+        target_user_id: &str,
+        note: Option<&str>,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/friends/requests", self.base_url());
+        let mut payload = json!({ "target_user_id": target_user_id.trim() });
+        if let Some(n) = note.map(str::trim).filter(|s| !s.is_empty()) {
+            payload["note"] = json!(n);
+        }
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&payload)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 响应好友申请 `POST /v1/friends/requests/{request_id}/respond`。
+    pub async fn respond_friend_request(
+        &self,
+        access_token: &str,
+        request_id: &str,
+        action: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/friends/requests/{}/respond",
+            self.base_url(),
+            request_id.trim()
+        );
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({ "action": action }))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 创建或复用单聊会话 `POST /v1/conversations/direct`。
+    pub async fn create_direct_conversation(
+        &self,
+        access_token: &str,
+        target_user_id: &str,
+        e2ee_enabled: bool,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/conversations/direct", self.base_url());
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({
+                "target_user_id": target_user_id.trim(),
+                "e2ee_enabled": e2ee_enabled,
+            }))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 创建群聊会话 `POST /v1/conversations/groups`。
+    pub async fn create_group_conversation(
+        &self,
+        access_token: &str,
+        title: &str,
+        member_ids: &[String],
+        e2ee_enabled: bool,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/conversations/groups", self.base_url());
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({
+                "title": title.trim(),
+                "member_ids": member_ids,
+                "e2ee_enabled": e2ee_enabled,
+            }))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
     /// 向云端发送消息（携带幂等键 client_msg_id）。
     pub async fn send_message(
         &self,

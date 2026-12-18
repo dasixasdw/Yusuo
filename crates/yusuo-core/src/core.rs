@@ -1175,6 +1175,135 @@ impl YusuoCore {
         self.store.list_conversations()
     }
 
+    /// 获取当前登录用户的好友列表（含实时在线状态）与待处理申请。
+    pub async fn list_friends(&self) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        self.cloud.list_friends(&token).await
+    }
+
+    /// 发起好友申请。
+    pub async fn send_friend_request(
+        &self,
+        target_user_id: &str,
+        note: Option<&str>,
+    ) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        if target_user_id.trim().is_empty() {
+            return Err(CoreError::Validation("请输入对方用户 UUID".to_string()));
+        }
+        self.cloud
+            .send_friend_request(&token, target_user_id, note)
+            .await
+    }
+
+    /// 同意或拒绝好友申请（`accept` / `reject`）。
+    pub async fn respond_friend_request(
+        &self,
+        request_id: &str,
+        action: &str,
+    ) -> CoreResult<Value> {
+        let token = self.require_active_token()?;
+        if !matches!(action, "accept" | "reject") {
+            return Err(CoreError::Validation(
+                "好友申请操作仅支持 accept 或 reject".to_string(),
+            ));
+        }
+        self.cloud
+            .respond_friend_request(&token, request_id, action)
+            .await
+    }
+
+    /// 创建或打开单聊会话并立即镜像到本地 SQLite。
+    pub async fn create_direct_conversation(
+        &self,
+        target_user_id: &str,
+        e2ee_enabled: bool,
+        display_title: Option<&str>,
+    ) -> CoreResult<LocalConversation> {
+        let token = self.require_active_token()?;
+        let val = self
+            .cloud
+            .create_direct_conversation(&token, target_user_id, e2ee_enabled)
+            .await?;
+        let conv =
+            self.upsert_conversation_from_cloud(&val, display_title.unwrap_or("单聊会话"))?;
+        Ok(conv)
+    }
+
+    /// 创建群聊会话并立即镜像到本地 SQLite。
+    pub async fn create_group_conversation(
+        &self,
+        title: &str,
+        member_ids: &[String],
+        e2ee_enabled: bool,
+    ) -> CoreResult<LocalConversation> {
+        let token = self.require_active_token()?;
+        let clean_title = title.trim();
+        if clean_title.is_empty() {
+            return Err(CoreError::Validation("请输入群聊名称".to_string()));
+        }
+        let val = self
+            .cloud
+            .create_group_conversation(&token, clean_title, member_ids, e2ee_enabled)
+            .await?;
+        let conv = self.upsert_conversation_from_cloud(&val, clean_title)?;
+        Ok(conv)
+    }
+
+    fn upsert_conversation_from_cloud(
+        &self,
+        val: &Value,
+        fallback_title: &str,
+    ) -> CoreResult<LocalConversation> {
+        let id = val
+            .get("id")
+            .and_then(Value::as_str)
+            .ok_or_else(|| CoreError::Validation("云端会话响应缺少 id".to_string()))?
+            .to_string();
+        let conv_type = val
+            .get("type")
+            .and_then(Value::as_str)
+            .unwrap_or("group")
+            .to_string();
+        let title = val
+            .get("title")
+            .and_then(Value::as_str)
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or(fallback_title)
+            .to_string();
+        let now_ms = Utc::now().timestamp_millis();
+        let conv = LocalConversation {
+            id,
+            conv_type,
+            title,
+            is_pinned: val
+                .get("is_pinned")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            muted_until_ms: None,
+            marked_unread: val
+                .get("marked_unread")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+            unread_count: val.get("unread_count").and_then(Value::as_i64).unwrap_or(0),
+            has_mention: false,
+            last_seq: val.get("last_seq").and_then(Value::as_i64).unwrap_or(0),
+            last_read_seq: val
+                .get("last_read_seq")
+                .and_then(Value::as_i64)
+                .unwrap_or(0),
+            last_message_preview: Some("会话已创建，开始聊天吧".to_string()),
+            last_message_at_ms: Some(now_ms),
+            e2ee_enabled: val
+                .get("e2ee_enabled")
+                .and_then(Value::as_bool)
+                .unwrap_or(false),
+        };
+        self.store.upsert_conversation(&conv)?;
+        self.emit_local_event("conversation.updated", serde_json::to_value(&conv)?);
+        Ok(conv)
+    }
+
     /// 拉取指定会话的本地消息列表。
     pub fn list_messages(
         &self,

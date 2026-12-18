@@ -50,6 +50,30 @@ export interface LocalConversation {
   e2ee_enabled: boolean;
 }
 
+export interface FriendListItem {
+  friendship_id: string;
+  friend_user_id: string;
+  username: string;
+  display_name: string;
+  presence: string;
+  created_at: string;
+}
+
+export interface IncomingFriendRequest {
+  id: string;
+  requester_id: string;
+  addressee_id: string;
+  status: string;
+  note: string | null;
+  created_at: string;
+  updated_at: string;
+}
+
+export interface FriendListPayload {
+  friends: FriendListItem[];
+  incoming_requests: IncomingFriendRequest[];
+}
+
 export interface AttachmentMeta {
   kind: "image" | "video" | "file" | string;
   file_name: string;
@@ -556,6 +580,19 @@ export interface CoreBridge {
   getClientPreferences(): Promise<ClientPreferences>;
   saveClientPreferences(preferences: ClientPreferences): Promise<ClientPreferences>;
   listConversations(): Promise<LocalConversation[]>;
+  listFriends(): Promise<FriendListPayload>;
+  sendFriendRequest(targetUserId: string, note?: string): Promise<IncomingFriendRequest>;
+  respondFriendRequest(requestId: string, action: "accept" | "reject"): Promise<IncomingFriendRequest>;
+  createDirectConversation(
+    targetUserId: string,
+    e2eeEnabled?: boolean,
+    displayTitle?: string,
+  ): Promise<LocalConversation>;
+  createGroupConversation(
+    title: string,
+    memberIds: string[],
+    e2eeEnabled?: boolean,
+  ): Promise<LocalConversation>;
   listMessages(conversationId: string, limit?: number): Promise<LocalMessage[]>;
   sendMessage(
     conversationId: string,
@@ -749,6 +786,48 @@ class TauriCoreBridge implements CoreBridge {
 
   public listConversations(): Promise<LocalConversation[]> {
     return invoke<LocalConversation[]>("list_conversations");
+  }
+
+  public listFriends(): Promise<FriendListPayload> {
+    return invoke<FriendListPayload>("list_friends");
+  }
+
+  public sendFriendRequest(targetUserId: string, note?: string): Promise<IncomingFriendRequest> {
+    return invoke<IncomingFriendRequest>("send_friend_request", {
+      targetUserId,
+      note: note ?? null,
+    });
+  }
+
+  public respondFriendRequest(
+    requestId: string,
+    action: "accept" | "reject",
+  ): Promise<IncomingFriendRequest> {
+    return invoke<IncomingFriendRequest>("respond_friend_request", { requestId, action });
+  }
+
+  public createDirectConversation(
+    targetUserId: string,
+    e2eeEnabled = false,
+    displayTitle?: string,
+  ): Promise<LocalConversation> {
+    return invoke<LocalConversation>("create_direct_conversation", {
+      targetUserId,
+      e2eeEnabled,
+      displayTitle: displayTitle ?? null,
+    });
+  }
+
+  public createGroupConversation(
+    title: string,
+    memberIds: string[],
+    e2eeEnabled = false,
+  ): Promise<LocalConversation> {
+    return invoke<LocalConversation>("create_group_conversation", {
+      title,
+      memberIds,
+      e2eeEnabled,
+    });
   }
 
   public listMessages(conversationId: string, limit = 100): Promise<LocalMessage[]> {
@@ -1426,7 +1505,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public async getSystemStatus(): Promise<SystemStatus> {
     const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
     return {
-      version: "1.1.4",
+      version: "1.1.5",
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
@@ -1452,6 +1531,110 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       if (a.is_pinned !== b.is_pinned) return a.is_pinned ? -1 : 1;
       return (b.last_message_at_ms ?? 0) - (a.last_message_at_ms ?? 0);
     });
+  }
+
+  public async listFriends(): Promise<FriendListPayload> {
+    return {
+      friends: [
+        {
+          friendship_id: "mock-fs-1",
+          friend_user_id: "01900000-0000-7000-8000-000000002001",
+          username: "alice",
+          display_name: "Alice（示例）",
+          presence: "online",
+          created_at: new Date().toISOString(),
+        },
+        {
+          friendship_id: "mock-fs-2",
+          friend_user_id: "01900000-0000-7000-8000-000000002002",
+          username: "bob",
+          display_name: "Bob（示例）",
+          presence: "offline",
+          created_at: new Date().toISOString(),
+        },
+      ],
+      incoming_requests: [],
+    };
+  }
+
+  public async sendFriendRequest(
+    targetUserId: string,
+    note?: string,
+  ): Promise<IncomingFriendRequest> {
+    const now = new Date().toISOString();
+    return {
+      id: "mock-req-1",
+      requester_id: "mock-me",
+      addressee_id: targetUserId,
+      status: "pending",
+      note: note ?? null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  public async respondFriendRequest(
+    requestId: string,
+    action: "accept" | "reject",
+  ): Promise<IncomingFriendRequest> {
+    const now = new Date().toISOString();
+    return {
+      id: requestId,
+      requester_id: "mock-other",
+      addressee_id: "mock-me",
+      status: action === "accept" ? "accepted" : "rejected",
+      note: null,
+      created_at: now,
+      updated_at: now,
+    };
+  }
+
+  public async createDirectConversation(
+    targetUserId: string,
+    e2eeEnabled = false,
+    displayTitle?: string,
+  ): Promise<LocalConversation> {
+    const conv: LocalConversation = {
+      id: `mock-dm-${targetUserId}`,
+      type: "direct",
+      title: displayTitle ?? "单聊会话",
+      is_pinned: false,
+      muted_until_ms: null,
+      marked_unread: false,
+      unread_count: 0,
+      has_mention: false,
+      last_seq: 0,
+      last_read_seq: 0,
+      last_message_preview: "会话已创建，开始聊天吧",
+      last_message_at_ms: Date.now(),
+      e2ee_enabled: e2eeEnabled,
+    };
+    this.conversations.unshift(conv);
+    return conv;
+  }
+
+  public async createGroupConversation(
+    title: string,
+    _memberIds: string[],
+    e2eeEnabled = false,
+  ): Promise<LocalConversation> {
+    const conv: LocalConversation = {
+      id: `mock-grp-${Date.now()}`,
+      type: "group",
+      title,
+      is_pinned: false,
+      muted_until_ms: null,
+      marked_unread: false,
+      unread_count: 0,
+      has_mention: false,
+      last_seq: 0,
+      last_read_seq: 0,
+      last_message_preview: "群聊已创建，开始协作吧",
+      last_message_at_ms: Date.now(),
+      e2ee_enabled: e2eeEnabled,
+    };
+    this.conversations.unshift(conv);
+    return conv;
   }
 
   public async listMessages(conversationId: string): Promise<LocalMessage[]> {

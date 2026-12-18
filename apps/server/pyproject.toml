@@ -1,6 +1,6 @@
 [project]
 name = "yusuo-server"
-version = "1.1.4"
+version = "1.1.5"
 description = "语梭 Yusuo 云端模块化单体服务（FastAPI + PostgreSQL 17 + 抗量子身份与远程沙箱底座）"
 readme = "README.md"
 license = { text = "Apache-2.0" }
