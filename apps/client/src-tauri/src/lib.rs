@@ -2,9 +2,9 @@
 //! 关键依赖: tauri v2, yusuo-core, tokio。
 //! 安全不变量:
 //!   1. 桌面端自动在 127.0.0.1:<随机端口> 拉起本地 API/MCP 并写仅当前用户可读 server.json；
-//!   2. 移动端通过条件编译彻底剔除本地 TCP 监听与外部子进程，严格遵循 iOS/Android 商店审核规范。
+//!   2. 移动端（Android）通过条件编译彻底剔除本地 TCP 监听与外部子进程，严格遵循安卓商店审核规范；iOS 计划已取消。
 //!
-//! 运维关联: 支持 `cargo tauri dev` (桌面)、`cargo tauri android dev` 与 `cargo tauri ios dev` 一套代码四端构建。
+//! 运维关联: 支持 `cargo tauri dev` (Windows 桌面) 与 `cargo tauri android dev`；iOS/macOS 支持计划已取消。
 
 pub mod mobile;
 

@@ -1,7 +1,7 @@
 {
   "identifier": "mobile-extra",
-  "description": "语梭移动端（Android / iOS）专属能力集（零本地监听端口，静默安全静态链接）",
-  "platforms": ["android", "iOS"],
+  "description": "语梭移动端（Android）专属能力集（零本地监听端口，静默安全静态链接）",
+  "platforms": ["android"],
   "windows": ["main"],
   "permissions": [
     "core:event:default"

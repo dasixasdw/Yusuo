@@ -1,4 +1,4 @@
-name: Mobile CI (Stage 7 Android / iOS)
+name: Mobile CI (Stage 7 Android)
 
 on:
   workflow_dispatch:
@@ -86,14 +86,3 @@ jobs:
         with:
           name: yusuo-android-debug-apk
           path: apps/client/src-tauri/gen/android/app/build/outputs/apk/**/*.apk
-
-  ios:
-    name: iOS · mobile core static compile check (aarch64-apple-ios)
-    runs-on: macos-15
-    steps:
-      - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: aarch64-apple-ios
-      - name: Verify shared mobile core compiles for iOS without desktop-api
-        run: cargo check -p yusuo-core --no-default-features --target aarch64-apple-ios
