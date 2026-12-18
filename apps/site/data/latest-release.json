@@ -1,7 +1,7 @@
 {
   "repository": "dasixasdw/Yusuo",
   "source": "github_release",
-  "synced_at": "2026-12-19T03:47:34+08:00",
+  "synced_at": "2026-12-19T03:55:19+08:00",
   "has_release": true,
   "tag_name": "v1.1.2",
   "release_name": "Yusuo v1.1.2（Android 正式签名 / Windows 清单抗量子签名）",
@@ -9,7 +9,7 @@
   "prerelease": false,
   "html_url": "https://github.com/dasixasdw/Yusuo/releases/tag/v1.1.2",
   "tags_url": "https://github.com/dasixasdw/Yusuo/tags",
-  "body": "# 语梭 Yusuo v1.1.2\n\n> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK/AAB 已通过 apksigner 校验；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。\n\n## 下载与校验\n\n| 平台 | 附件 | 大小 | SHA-256 |\n| :--- | :--- | :--- | :--- |\n| Windows 10/11 x64 | `Yusuo_1.1.2_x64-setup.exe` | 5015080 B | `698599f2042458c63b8f8c0a65c730b080c41a36569d17416d875bd9fab3fc2d` |\n| Android | `Yusuo_1.1.2_android-arm64-release.apk` | 22152077 B | `b219a85e87645f86132bad86243740588be1d971707dc1c7de15854988189dc9` |\n| Android (Play Bundle) | `Yusuo_1.1.2_android-arm64-release.aab` | 9349284 B | `ad5c4b9048eadd1c9538417c8592cd432789fbb287175c324aa690fc22e07519` |\n\n`SHA256SUMS` 与抗量子混合签名 `SHA256SUMS.yusuo-sig.json`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 `release_sign verify` 离线验真。",
+  "body": "# 语梭 Yusuo v1.1.2\r\n\r\n> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK/AAB 已通过 apksigner 校验；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。\r\n\r\n## 下载与校验\r\n\r\n| 平台 | 附件 | 大小 | SHA-256 |\r\n| :--- | :--- | :--- | :--- |\r\n| Windows 10/11 x64 | `Yusuo_1.1.2_x64-setup.exe` | 5015080 B | `698599f2042458c63b8f8c0a65c730b080c41a36569d17416d875bd9fab3fc2d` |\r\n| Android | `Yusuo_1.1.2_android-arm64-release.apk` | 22152077 B | `b219a85e87645f86132bad86243740588be1d971707dc1c7de15854988189dc9` |\r\n| Android (Play Bundle) | `Yusuo_1.1.2_android-arm64-release.aab` | 9349284 B | `ad5c4b9048eadd1c9538417c8592cd432789fbb287175c324aa690fc22e07519` |\r\n\r\n`SHA256SUMS` 与抗量子混合签名 `SHA256SUMS.yusuo-sig.json`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 `release_sign verify` 离线验真。",
   "checksum_asset": {
     "name": "SHA256SUMS",
     "size": 300,
@@ -74,14 +74,6 @@
       "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.2/SHA256SUMS.yusuo-sig.json",
       "digest": "sha256:54cd55e0f11f30f5a89dace481fa4a6fa5f11b4e41a4e2232a181d00e301577b",
       "platform": null
-    },
-    {
-      "name": "Yusuo_1.1.2_android-arm64-release.aab",
-      "size": 9349284,
-      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.2/Yusuo_1.1.2_android-arm64-release.aab",
-      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.1.2/Yusuo_1.1.2_android-arm64-release.aab",
-      "digest": "sha256:ad5c4b9048eadd1c9538417c8592cd432789fbb287175c324aa690fc22e07519",
-      "platform": "android"
     },
     {
       "name": "Yusuo_1.1.2_android-arm64-release.apk",
