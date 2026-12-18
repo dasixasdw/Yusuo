@@ -115,11 +115,23 @@ def build_manifest(repo: str, token: str | None, mirror_base_url: str | None) ->
             assets_list.append(entry)
 
             if re.search(r"sha256|checksum", name, re.IGNORECASE):
-                checksum_asset = entry
+                is_sig = bool(re.search(r"\.(sig|asc|json)$", name, re.IGNORECASE))
+                if not is_sig:
+                    checksum_asset = entry
+                elif checksum_asset is None:
+                    checksum_asset = entry
 
             plat = entry["platform"]
-            if plat and platforms[plat] is None:
-                platforms[plat] = entry
+            if plat:
+                current = platforms[plat]
+                if current is None:
+                    platforms[plat] = entry
+                elif plat == "android":
+                    # End-user direct downloads must prefer installable .apk over Play Store .aab.
+                    cur_is_apk = current["name"].lower().endswith(".apk")
+                    new_is_apk = name.lower().endswith(".apk")
+                    if new_is_apk and not cur_is_apk:
+                        platforms[plat] = entry
 
         return {
             "repository": repo,
