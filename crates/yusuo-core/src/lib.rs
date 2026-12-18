@@ -285,7 +285,7 @@ mod tests {
         })?;
 
         // 1) 中间件安全验证：伪造浏览器 Origin 必返 403，非法 Host 必返 403，错 Token 必返 401
-        let router = build_local_api_router(core.clone(), "TEST_ONLY_LOCAL_TOK", 0);
+        let router = build_local_api_router(core.clone(), "TEST_ONLY_LOCAL_TOK", 0)?;
 
         let evil_origin_req = Request::builder()
             .uri("/v1/system/status")

@@ -1,0 +1,508 @@
+//! 模块职责: 以真实 Axum 路由验证 Stage 9 本地能力令牌的签发、范围强制、MCP 限制、撤销与旧令牌兼容。
+//! 关键依赖: tower::ServiceExt, axum body, aws-lc-rs 真实混合签名。
+//! 安全不变量: 能力令牌缺 Scope 时必须在业务副作用发生前返回 403，撤销/轮换后下一次请求必须 401。
+
+use std::path::Path;
+use std::sync::Arc;
+
+use axum::body::Body;
+use axum::http::{Request, StatusCode};
+use axum::Router;
+use base64::engine::general_purpose::STANDARD;
+use base64::Engine as _;
+use serde_json::{json, Value};
+use tempfile::tempdir;
+use tower::ServiceExt;
+
+use crate::core::YusuoCore;
+use crate::crypto::HybridPublicKey;
+use crate::desktop_api::capability::{now_unix_ms, verify_capability_token, CAPABILITY_ALGORITHM};
+use crate::desktop_api::server::build_local_api_router;
+use crate::models::{LocalApiCapability, LocalConversation};
+use crate::storage::sqlite::LocalStore;
+use crate::{CoreConfig, CoreResult, PlatformKind};
+
+const OWNER_TOKEN: &str = "TEST_ONLY_STAGE9_OWNER_TOKEN";
+
+fn conversation(id: &str, title: &str) -> LocalConversation {
+    LocalConversation {
+        id: id.to_string(),
+        conv_type: "self".to_string(),
+        title: title.to_string(),
+        is_pinned: false,
+        muted_until_ms: None,
+        marked_unread: false,
+        unread_count: 0,
+        has_mention: false,
+        last_seq: 0,
+        last_read_seq: 0,
+        last_message_preview: None,
+        last_message_at_ms: None,
+        e2ee_enabled: false,
+    }
+}
+
+fn seeded_core(dir: &Path) -> CoreResult<Arc<YusuoCore>> {
+    let core = Arc::new(YusuoCore::init(CoreConfig::new(
+        dir.to_path_buf(),
+        "https://yusuo.online",
+        PlatformKind::Desktop,
+    ))?);
+    core.store()
+        .upsert_conversation(&conversation("conv_a", "会话 A"))?;
+    core.store()
+        .upsert_conversation(&conversation("conv_b", "会话 B"))?;
+    Ok(core)
+}
+
+fn request(
+    method: &str,
+    uri: &str,
+    token: &str,
+    body: Option<Value>,
+) -> Result<Request<Body>, Box<dyn std::error::Error>> {
+    let mut builder = Request::builder()
+        .method(method)
+        .uri(uri)
+        .header("host", "127.0.0.1")
+        .header("x-yusuo-token", token);
+    let body = if let Some(value) = body {
+        builder = builder.header("content-type", "application/json");
+        Body::from(serde_json::to_vec(&value)?)
+    } else {
+        Body::empty()
+    };
+    Ok(builder.body(body)?)
+}
+
+async fn send_json(
+    router: &Router,
+    request: Request<Body>,
+) -> Result<(StatusCode, Value), Box<dyn std::error::Error>> {
+    let response = router.clone().oneshot(request).await?;
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 2 * 1024 * 1024).await?;
+    let value = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes)
+            .unwrap_or_else(|_| Value::String(String::from_utf8_lossy(&bytes).into_owned()))
+    };
+    Ok((status, value))
+}
+
+async fn issue(
+    router: &Router,
+    client_id: &str,
+    scopes: &[&str],
+    ttl_seconds: u64,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let scopes = scopes
+        .iter()
+        .map(|scope| (*scope).to_string())
+        .collect::<Vec<_>>();
+    let (status, body) = send_json(
+        router,
+        request(
+            "POST",
+            "/v1/capabilities",
+            OWNER_TOKEN,
+            Some(json!({
+                "client_id": client_id,
+                "scopes": scopes,
+                "ttl_seconds": ttl_seconds,
+            })),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "issue failed: {body}");
+    Ok(body)
+}
+
+fn token_of(issued: &Value) -> Result<&str, Box<dyn std::error::Error>> {
+    issued["token"]
+        .as_str()
+        .ok_or_else(|| "issuance response missing token".into())
+}
+
+#[tokio::test]
+async fn issues_offline_verifiable_token_and_enforces_exact_scopes_across_http_and_mcp(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let core = seeded_core(dir.path())?;
+    let router = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
+    let issued = issue(
+        &router,
+        "cursor-agent",
+        &["chat:read", "chat:send:conv_a"],
+        3600,
+    )
+    .await?;
+    let token = token_of(&issued)?;
+    let jti = issued["jti"].as_str().ok_or("missing jti")?;
+    assert!(token.starts_with("yscap1."));
+    assert_eq!(issued["issuer"]["alg"], CAPABILITY_ALGORITHM);
+    assert_eq!(
+        issued["expires_at_ms"].as_i64().ok_or("missing exp")?
+            - issued["issued_at_ms"].as_i64().ok_or("missing iat")?,
+        3_600_000
+    );
+
+    // 离线自验签：验证端只需要受信公钥与 kid，不接触私钥或 SQLite。
+    let issuer = &issued["issuer"];
+    let issuer_kid = issuer["kid"].as_str().ok_or("missing kid")?;
+    let issuer_pub = HybridPublicKey::from_raw(
+        &STANDARD
+            .decode(issuer["ed25519_pub"].as_str().ok_or("missing ed pub")?)
+            .map_err(|_| "invalid issuer ed base64")?,
+        &STANDARD
+            .decode(issuer["mldsa65_pub"].as_str().ok_or("missing ml pub")?)
+            .map_err(|_| "invalid issuer ml base64")?,
+    )?;
+    let verified_offline = verify_capability_token(token, &issuer_pub, issuer_kid, now_unix_ms())?;
+    assert_eq!(verified_offline.jti, jti);
+    assert_eq!(verified_offline.client_id, "cursor-agent");
+    assert_eq!(
+        verified_offline.scopes,
+        vec!["chat:read", "chat:send:conv_a"]
+    );
+
+    // 无对应 Scope 的读请求必须被 403 拒绝，并留下无 token 明文的拒绝审计。
+    let (status, body) =
+        send_json(&router, request("GET", "/v1/system/status", token, None)?).await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(body["code"], "AUTH_FORBIDDEN_SCOPE");
+    assert_eq!(body["details"]["required_scope"], "system:status");
+    let (status, audit) = send_json(
+        &router,
+        request("GET", "/v1/audit-logs", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let items = audit["items"].as_array().ok_or("missing audit items")?;
+    assert!(items.iter().any(|item| {
+        item["action"] == "auth.scope_denied"
+            && item["allowed"] == false
+            && item["caller"] == format!("cap:cursor-agent:{jti}")
+    }));
+    assert!(!audit.to_string().contains(token));
+
+    // 精确授权：发到 conv_a 成功；发到 conv_b 在写调用前被 403 拒绝且无消息副作用。
+    let (status, body) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/conversations/conv_a/messages",
+            token,
+            Some(json!({"content": "capability allowed message"})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::CREATED, "send allowed failed: {body}");
+    let (status, denied) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/conversations/conv_b/messages",
+            token,
+            Some(json!({"content": "must not be persisted"})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["details"]["required_scope"], "chat:send:conv_b");
+    assert!(core.list_messages("conv_b", 50)?.is_empty());
+    assert_eq!(core.list_messages("conv_a", 50)?.len(), 1);
+    let (status, _) = send_json(
+        &router,
+        request("GET", "/v1/conversations/conv_b/messages", token, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+
+    // 能力令牌不能签发/列出/撤销其他令牌，也不能读取全量审计或订阅 SSE。
+    for (method, uri, body) in [
+        ("GET", "/v1/capabilities", None),
+        ("GET", "/v1/audit-logs", None),
+        ("GET", "/v1/events", None),
+        (
+            "POST",
+            "/v1/capabilities",
+            Some(json!({"client_id": "escalate", "scopes": ["chat:read"]})),
+        ),
+        ("POST", "/v1/capabilities/not-a-jti/revoke", None),
+    ] {
+        let (status, denied) = send_json(&router, request(method, uri, token, body)?).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {denied}");
+        assert_eq!(denied["code"], "AUTH_FORBIDDEN_SCOPE");
+    }
+
+    // MCP HTTP 与 REST 同权限：initialize/tools/list 可用，但工具调用必须按目标校验。
+    let (status, initialize) = send_json(
+        &router,
+        request(
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize"})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        initialize["result"]["serverInfo"]["name"],
+        "yusuo-local-mcp"
+    );
+    let (_, tools) = send_json(
+        &router,
+        request(
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({"jsonrpc": "2.0", "id": 2, "method": "tools/list"})),
+        )?,
+    )
+    .await?;
+    assert_eq!(tools["result"]["tools"].as_array().map(Vec::len), Some(5));
+    let (_, mcp_allowed) = send_json(
+        &router,
+        request(
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({
+                "jsonrpc": "2.0", "id": 3, "method": "tools/call",
+                "params": {
+                    "name": "yusuo_send_message",
+                    "arguments": {"conversation_id": "conv_a", "content": "mcp allowed"}
+                }
+            })),
+        )?,
+    )
+    .await?;
+    assert!(
+        mcp_allowed["error"].is_null(),
+        "mcp allowed failed: {mcp_allowed}"
+    );
+    assert_eq!(core.list_messages("conv_a", 50)?.len(), 2);
+    let (_, mcp_denied) = send_json(
+        &router,
+        request(
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({
+                "jsonrpc": "2.0", "id": 4, "method": "tools/call",
+                "params": {
+                    "name": "yusuo_send_message",
+                    "arguments": {"conversation_id": "conv_b", "content": "must not persist"}
+                }
+            })),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        mcp_denied["error"]["data"]["error_code"],
+        "AUTH_FORBIDDEN_SCOPE"
+    );
+    assert!(core.list_messages("conv_b", 50)?.is_empty());
+    let (_, mcp_status_denied) = send_json(
+        &router,
+        request(
+            "POST",
+            "/mcp",
+            token,
+            Some(json!({
+                "jsonrpc": "2.0", "id": 5, "method": "tools/call",
+                "params": {"name": "yusuo_system_status", "arguments": {}}
+            })),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        mcp_status_denied["error"]["data"]["error_code"],
+        "AUTH_FORBIDDEN_SCOPE"
+    );
+
+    // 所有者可列出元数据，但列表响应绝不含 token 原文。
+    let (status, capabilities) = send_json(
+        &router,
+        request("GET", "/v1/capabilities", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(capabilities["items"].as_array().map(Vec::len), Some(1));
+    assert!(capabilities["items"][0].get("token").is_none());
+    assert!(!capabilities.to_string().contains(token));
+    Ok(())
+}
+
+#[tokio::test]
+async fn revocation_is_live_and_idempotent_restart_rotates_issuer_and_payload_rejects_escalation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let core = seeded_core(dir.path())?;
+    let router = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
+    let issued = issue(&router, "readonly-agent", &["chat:read"], 3600).await?;
+    let token = token_of(&issued)?;
+    let jti = issued["jti"].as_str().ok_or("missing jti")?;
+
+    let (status, _) = send_json(&router, request("GET", "/v1/conversations", token, None)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    // 能力不能自行撤销（不能把撤销接口当作用户授权面）。
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            &format!("/v1/capabilities/{jti}/revoke"),
+            token,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    let (status, revoked) = send_json(
+        &router,
+        request(
+            "POST",
+            &format!("/v1/capabilities/{jti}/revoke"),
+            OWNER_TOKEN,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "revoke failed: {revoked}");
+    let first_revoked_at = revoked["revoked_at_ms"]
+        .as_i64()
+        .ok_or("missing revoked_at")?;
+    let (status, again) = send_json(
+        &router,
+        request(
+            "POST",
+            &format!("/v1/capabilities/{jti}/revoke"),
+            OWNER_TOKEN,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(again["revoked_at_ms"].as_i64(), Some(first_revoked_at));
+    let (status, denied) =
+        send_json(&router, request("GET", "/v1/conversations", token, None)?).await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(denied["code"], "AUTH_UNAUTHORIZED");
+
+    // 未知标识与非法签发参数失败关闭；把 ML-DSA 签名位翻 1 bit 也必须 401。
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/capabilities/unknown-jti/revoke",
+            OWNER_TOKEN,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::NOT_FOUND);
+    for bad in [
+        json!({"client_id": "agent", "scopes": ["*"]}),
+        json!({"client_id": "agent", "scopes": ["chat:send:*"]}),
+        json!({"client_id": "agent", "scopes": []}),
+        json!({"client_id": "agent", "scopes": ["chat:read"], "ttl_seconds": 59}),
+        json!({"client_id": "agent", "scopes": ["chat:read"], "ttl_seconds": 86_401}),
+        json!({"client_id": "bad:client", "scopes": ["chat:read"]}),
+        json!({"client_id": "agent", "scopes": ["chat:read"], "extra": true}),
+    ] {
+        let (status, _) = send_json(
+            &router,
+            request("POST", "/v1/capabilities", OWNER_TOKEN, Some(bad))?,
+        )
+        .await?;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "invalid issuance returned unexpected status {status}"
+        );
+    }
+    let fresh = issue(&router, "tamper-test", &["chat:read"], 3600).await?;
+    let fresh_token = token_of(&fresh)?;
+    let parts = fresh_token
+        .split('.')
+        .map(ToString::to_string)
+        .collect::<Vec<_>>();
+    let mut signature = base64::engine::general_purpose::URL_SAFE_NO_PAD
+        .decode(parts.get(3).ok_or("missing sig")?)
+        .map_err(|_| "invalid token signature b64")?;
+    signature[0] ^= 1;
+    let tampered = format!(
+        "{}.{}.{}.{}",
+        parts[0],
+        parts[1],
+        parts[2],
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(signature)
+    );
+    let (status, _) = send_json(
+        &router,
+        request("GET", "/v1/conversations", &tampered, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // 模拟桌面进程重启：新进程临时签发密钥轮换，旧签名有效令牌也不再受信。
+    let restarted = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
+    let (status, _) = send_json(
+        &restarted,
+        request("GET", "/v1/conversations", fresh_token, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // 旧所有者随机令牌仍保持兼容并可用。
+    let (status, _) = send_json(
+        &restarted,
+        request("GET", "/v1/conversations", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+#[test]
+fn capability_metadata_storage_enforces_expiry_and_sticky_revocation(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let store = LocalStore::open_in_memory()?;
+    let capability = LocalApiCapability {
+        jti: "cap-jti-1".to_string(),
+        client_id: "storage-test".to_string(),
+        scopes: vec!["chat:read".to_string()],
+        issued_at_ms: 1_000,
+        expires_at_ms: 2_000,
+        revoked_at_ms: None,
+    };
+    store.insert_capability(&capability)?;
+    assert!(!store.is_capability_active("cap-jti-1", 999)?);
+    assert!(store.is_capability_active("cap-jti-1", 1_000)?);
+    assert!(store.is_capability_active("cap-jti-1", 1_999)?);
+    assert!(!store.is_capability_active("cap-jti-1", 2_000)?);
+    assert!(!store.is_capability_active("unknown-jti", 1_500)?);
+    let listed = store.list_capabilities(100)?;
+    assert_eq!(listed, vec![capability]);
+    let revoked = store
+        .revoke_capability("cap-jti-1", 1_500)?
+        .ok_or("missing inserted capability")?;
+    assert_eq!(revoked.revoked_at_ms, Some(1_500));
+    assert!(!store.is_capability_active("cap-jti-1", 1_500)?);
+    let revoked_again = store
+        .revoke_capability("cap-jti-1", 1_700)?
+        .ok_or("missing revoked capability")?;
+    assert_eq!(revoked_again.revoked_at_ms, Some(1_500));
+    assert!(store.revoke_capability("unknown-jti", 1_700)?.is_none());
+    // 原始 DDL/元数据中只保存 jti/scopes，没有 token 或签名列。
+    let persisted = store
+        .get_capability("cap-jti-1")?
+        .ok_or("missing capability")?;
+    assert_eq!(persisted.scopes, vec!["chat:read"]);
+    assert_eq!(persisted.client_id, "storage-test");
+    Ok(())
+}

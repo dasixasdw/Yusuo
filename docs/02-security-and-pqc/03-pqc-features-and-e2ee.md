@@ -1,6 +1,6 @@
 # 02-03 抗量子特色功能计划（#1/#3/#4/#6）与可选 E2EE
 
-> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已追加服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载），但客户端分块加密与真实 KEM 信封尚未实现，故仅为 #1 部分完成。安全面板、能力令牌和 E2EE 仍未实现或未验收。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已追加服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载），但客户端分块加密与真实 KEM 信封尚未实现，故仅为 #1 部分完成。本地 API 能力令牌已追加真实 Ed25519 + ML-DSA-65 签发/离线验签、精确 scope 强制、实时撤销与 CLI，#6 后端部分完成；Tauri 授权弹窗与持久 OS Keystore 未做。安全面板与 E2EE 仍未实现或未验收。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
 
 ## 一、定位与范围
 

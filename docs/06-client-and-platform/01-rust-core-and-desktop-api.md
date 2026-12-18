@@ -1,5 +1,7 @@
 # 06-01 共享 Rust 本地核心、客户端选型与可编程桌面端 API
 
+> **实现进展（2026-12-18）**：桌面本地 API 已新增进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`），精确 scope 在 REST 与 `/mcp` 写/读工具调用前强制校验，Owner-only 管理 API 与 CLI 签发/撤销/离线验证已落地。旧 `server.json` 随机令牌仍为全权限 Owner；Tauri 弹窗和 OS Keystore 持久签发未完成。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+
 ## 一、定位与核心设计
 
 为了同时满足 **iOS 禁止拉起外部 Sidecar 子进程** 与 **桌面端提供类 Antigravity 可编程能力（本地 HTTP API / CLI / 内置 MCP Server）** 两个目标，Yusuo 采用**跨四端共享 Rust 本地核心（`crates/yusuo-core`）**架构：

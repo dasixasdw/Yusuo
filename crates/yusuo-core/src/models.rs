@@ -354,6 +354,23 @@ pub struct LocalAuditEntry {
     pub created_at_ms: i64,
 }
 
+/// 本地 API 能力令牌的非秘密签发/撤销元数据（绝不存令牌原文或私钥）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct LocalApiCapability {
+    /// 唯一令牌 ID（随机 UUIDv7 simple 十六进制，用于实时撤销核验）。
+    pub jti: String,
+    /// 客户端名称标签（仅用于审计，不参与授权决策）。
+    pub client_id: String,
+    /// 已签名的精确 Scope 列表。
+    pub scopes: Vec<String>,
+    /// 签发时间 UTC 毫秒。
+    pub issued_at_ms: i64,
+    /// 过期时间 UTC 毫秒。
+    pub expires_at_ms: i64,
+    /// 首次撤销时间 UTC 毫秒；未撤销为 None。
+    pub revoked_at_ms: Option<i64>,
+}
+
 /// 客户端实时系统状态（对应 `GET /v1/system/status` 与 `yusuo status --json`）。
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SystemStatus {

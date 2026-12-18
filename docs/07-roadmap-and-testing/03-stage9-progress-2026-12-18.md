@@ -3,7 +3,7 @@
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
 > `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备安全区密钥迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
-> 后续已追加 **量子保险箱服务端授权 broker**（第五节表格保留最初审计状态，最新状态以第八节为准）。
+> 后续已追加 **量子保险箱服务端授权 broker** 与 **本地 API 混合签名能力令牌**（第五节表格保留最初审计状态，最新状态以第八、九节为准）。
 
 ## 一、推进背景与审计发现
 
@@ -138,7 +138,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | #1 量子保险箱与免口令分享 | **部分完成** | 后续增量已实现服务端信封回读、好友专属信封 broker、撤销/过期/拉黑/删除闭环与零拷贝 Range 下载；4 MiB 分块 AES-256-GCM、真实客户端 KEM 信封生成/解封与客户端 UI/CLI 仍未实现，不计作 #1 完整验收 |
 | #3 安全面板 / 量子安全纹 / 握手测速 | 仅旧状态骨架 | 无实际 P2P 路径指标、无真实协商组 UI、无双方公钥指纹与物理核验状态、无并行冷握手测速 |
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
-| #6 本地 API 抗量子能力令牌 | 未完成 | 本地 API 仍使用启动随机令牌 `X-Yusuo-Token`；无 ML-DSA 签名 claims、细粒度 scope 校验、离线自验签、可撤销列表与签发弹窗联动；插件签名生态未做 |
+| #6 本地 API 抗量子能力令牌 | **部分完成** | 后续增量已实现进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope 强制、实时撤销、CLI 签发/列表/撤销/离线自验签；尚未接入 Tauri 授权弹窗、平台 Keystore 持久签发密钥、插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
 | Remote-SSH（VS Code / Cursor） | 未本轮验收 | 仅有既有 `sandbox proxy` 入口；不等同于真实远端产品成功接入 |
 | 可选 E2EE（Sender Keys） | 未完成 | 未实现混合 KEM 信封、消息/附件 AES-GCM、成员变动轮换、与群沙箱互斥的服务端强制校验 |
 | 用户层 `peer_cache` 三级 P2P QUIC | **未完成** | 未新增 Rust `peer_cache` Schema/缓存逻辑、mDNS 隐私指纹、STUN 信令端点、`quinn` 直连握手/文件流或 2 秒服务端降级；无 500 MB 断网秒传验收 |
@@ -192,9 +192,43 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
   - 明确撤销幂等立即失效；到期失效；拉黑后撤销且解除拉黑不恢复；软删除撤销、恢复不复活；
   - 缺失/多余/全零/超限信封、非法 TTL/版本、非保险箱来源均失败关闭。
 - 服务端全量回归：**47 passed**（原 44 + 新增 3）；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；Alembic upgrade→downgrade→upgrade 往返通过（表清单新增 `vault_share_grants`）。
+- GitHub Actions：[Server CI run 50267787630](https://github.com/dasixasdw/Yusuo/actions/runs/50267787630) **success**（提交 `f885370`，含 Ruff/basedpyright/pytest 与 Dockerfile 构建）。
 
 ### 3. 仍然缺失的 #1 边界
 
 - 服务端对信封是零知识的：它不能证明信封真的封装了对应 DEK，也不能证明上传字节确为密文；这些只能由可信客户端验证。
 - 客户端 4 MiB 分块 AES-256-GCM、每块 nonce/AAD 规则、真实 X25519 + ML-KEM-768 信封生成/解封、好友混合 KEM 公钥目录与二维码指纹核验、CLI/UI 操作均尚未实现；当前测试使用不透明测试密文/信封，不代表真实保险箱加密已验收。
 - 因此状态为“#1 服务端授权/密文代理部分完成”，不能宣称量子保险箱或免口令加密分享全链路交付。
+
+## 九、后续增量：桌面本地 API 抗量子能力令牌（2026-12-18）
+
+### 1. 已交付
+
+- **真实混合签发/验签**：新增 `desktop_api/capability.rs`，使用 AWS-LC `HybridSigningKey`（Ed25519 + ML-DSA-65）。每进程启动时随机生成临时签发密钥，不持久化种子；进程重启即轮换，旧能力令牌自动失效。
+- **紧凑格式**：`yscap1.<base64url(header)>.<base64url(claims)>.<base64url(3514B Ed25519||ML-DSA-65 signature)>`，最大 16 KiB；签名覆盖 `YUSUO-CAPABILITY-V1|<header>.<claims>`。Header 固定 `v=1`、`typ=yusuo-capability`、`alg=Ed25519+ML-DSA-65`、`kid`；claims 绑定 `jti/sub/iss/aud/scopes/iat/nbf/exp`。
+- **严格验签顺序**：规范 Base64URL → 固定分段/长度 → 外部受信公钥与固定 kid → 双算法真实验签 → 才解析 header/claims → 固定算法/受众/签发者/版本、1–24h TTL、生效/过期边界与精确 scope 白名单。未知字段拒绝；任何一条 Ed25519 或 ML-DSA-65 签名位翻转、改 claims 或换签发者均 401。
+- **精确能力模型**：`LocalApiPrincipal::Owner`（旧随机令牌）与 `Capability`（验签后受限 claims）。能力 Scope 白名单为 `system:status`、`chat:read`、`files:read`、`chat:send:<conv_id>`、`chat:recall:<msg_id>`、`sandbox:status:<group_id>`、`sandbox:files:<group_id>`、`sandbox:exec:<group_id>`、`sandbox:pty:<group_id>`；拒绝 `*`、动作通配、空资源、重复或未知 scope，单令牌至多 32 个。
+- **REST 强制授权**：全部现有本地路由在调用 Core 前校验精确 scope；资源级 Scope 只允许对应单个会话/消息/群组。缺权限返回 `403 AUTH_FORBIDDEN_SCOPE` 并写 `auth.scope_denied` 审计，写操作不产生副作用。能力令牌不可签发/列出/撤销其他令牌、不可读全量审计日志或订阅 SSE；这些仍仅限 Owner。
+- **MCP HTTP 同权限**：`/mcp` `initialize` / `tools/list` 可用，但每次 `tools/call` 前按工具与目标参数校验精确 scope；未授权 send/recall/status 等在工具执行前返回 JSON-RPC 错误 `AUTH_FORBIDDEN_SCOPE` 并落审计。CLI stdio 可信入口 `handle_mcp_request(core, req)` 保持原行为，内部委托 Owner 主体。
+- **可撤销元数据**：本地 SQLite 新增 `local_api_capabilities(jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms)`；只存元数据，绝不存 token 原文/签名/私钥。HTTP 中间件每次认证实时检查签发记录、`issued_at <= now`、`revoked_at IS NULL`、`expires_at > now`，数据库失败默认拒绝；撤销保留首次时间且幂等。
+- **所有者的管理 API**（仅 Owner）：`POST /v1/capabilities`（签发一次返回 token+可信 issuer 公钥）、`GET /v1/capabilities`（不含 token 的元数据）、`POST /v1/capabilities/{jti}/revoke`。`server.json` 新增可选 `capability_issuer`（kid/alg/两把公钥，不含私钥），旧格式缺省仍可读取。所有者旧随机令牌完全兼容。
+- **CLI**：
+  - `yusuo --json capability issue --client-id cursor-agent --scope chat:read --scope files:read --ttl-seconds 600`
+  - `yusuo --json capability list`
+  - `yusuo --json capability revoke <jti>`
+  - `yusuo --json capability verify --token-file token.txt --issuer-file issuer.json [--now-ms <utc-ms>]`
+  最后一条只读本地文件做纯离线验签，明确输出 `offline_only=true`、`revocation_checked=false`。
+
+### 2. 自动化验证
+
+- Rust workspace 全量测试：**31 passed**（core **24**、CLI **4**、client **3**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 全通过。
+- 新增能力令牌相关 6 个 Rust 测试：离线往返、Ed25519/ML-DSA 两半签名位篡改、claims 篡改、错签发者/kid、过期边界 59,999/60,000ms、scope/TTL/client_id 白名单、所有权主体语义、SQLite 未到生效/到期/幂等撤销；Axum 真实路由覆盖 REST 精确 scope、MCP 工具拒绝且无发送副作用、不能越权签发/撤销/读审计/SSE、撤销后下一次请求 401、重启后旧令牌 401、旧 Owner 令牌继续可用。
+- 额外以真实独立 `yusuo serve --headless` 进程和自定义隔离 `server.json` 端到端冒烟（不触碰既有用户运行文件）：CLI 签发 `chat:read,files:read` 成功；离线 `capability verify` 返回 `valid=true`；带能力令牌 `GET /v1/conversations` 200 / `GET /v1/system/status` 403 `AUTH_FORBIDDEN_SCOPE` / 自签发 403 / `/mcp tools/list` 200；Owner CLI 撤销后再请求 401；事后离线验签仍只能报告签名/时间窗有效并明确未检查撤销（符合边界）。测试进程与自定义临时发现文件已清理。
+
+### 3. 边界与仍未完成
+
+- 签发权威仅存在本机进程内存，重启即失效；尚未用 Windows DPAPI/TPM、macOS Keychain 等平台安全区持久签发种子。当前不是设备身份私钥，也未使用 openHiTLS FFI。
+- Owner 启动令牌仍保存在同用户可读的 `server.json`；能力令牌提供最小权限委派、可追溯调用方与即时撤销，但不能隔离已取得同 OS 用户权限、可直接读取 owner token 的恶意进程。
+- 尚未实现 Tauri 首次授权弹窗/设置页管理（当前由 Owner 通过本地管理 API 或 CLI 签发），插件签名生态未做。
+- 离线自验签不能证明令牌尚未被本机撤销；只有持有最新 SQLite 状态的本地 HTTP 中间件实时撤销校验才能。SSE/审计/能力管理接口保持 Owner-only，未为能力令牌开放。
+- 状态为“#6 后端核心与 CLI 部分完成”，不宣称完整 Stage 9 或 UI 验收已完成。

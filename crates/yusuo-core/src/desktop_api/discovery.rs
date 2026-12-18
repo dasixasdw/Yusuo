@@ -8,6 +8,7 @@ use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
 
+use crate::desktop_api::capability::CapabilityIssuerPublic;
 use crate::error::{CoreError, CoreResult};
 
 /// 桌面本地服务发现文件契约（对应 06-01 第四.2 节）。
@@ -23,6 +24,9 @@ pub struct ServerDiscoveryInfo {
     pub token: String,
     /// 内置 MCP Streamable HTTP 端点地址。
     pub mcp_endpoint: String,
+    /// 当前进程临时能力签发公钥（旧版 server.json 可缺省；绝不含私钥）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub capability_issuer: Option<CapabilityIssuerPublic>,
 }
 
 impl ServerDiscoveryInfo {

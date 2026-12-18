@@ -17,6 +17,9 @@ use serde_json::json;
 use sha2::{Digest, Sha256};
 
 use crate::core::YusuoCore;
+use crate::desktop_api::capability::{
+    now_unix_ms, CapabilityAuthority, LocalApiPrincipal, CAPABILITY_TOKEN_PREFIX,
+};
 
 /// 本地 API 允许的极小内嵌 Origin 白名单（仅允许 Tauri 桌面自身 WebView，拒绝所有公网网站）。
 const ALLOWED_ORIGINS: &[&str] = &[
@@ -34,16 +37,24 @@ pub struct LocalApiSecurityState {
     bound_port: u16,
     /// 共享核心引用（用于写入本地审计日志）。
     core: Arc<YusuoCore>,
+    /// 当前进程的能力令牌签发权威（含可信混合公钥；私钥不进入请求扩展）。
+    authority: Arc<CapabilityAuthority>,
 }
 
 impl LocalApiSecurityState {
     /// 构造安全中间件状态。
-    pub fn new(raw_token: &str, bound_port: u16, core: Arc<YusuoCore>) -> Self {
+    pub fn new(
+        raw_token: &str,
+        bound_port: u16,
+        core: Arc<YusuoCore>,
+        authority: Arc<CapabilityAuthority>,
+    ) -> Self {
         let digest: [u8; 32] = Sha256::digest(raw_token.as_bytes()).into();
         Self {
             token_sha256: digest,
             bound_port,
             core,
+            authority,
         }
     }
 
@@ -85,7 +96,7 @@ fn error_response(status: StatusCode, code: &str, message: &str) -> Response {
 /// 桌面本地 API 强制安全守卫中间件（防 CSRF、防 DNS 重绑定、强令牌校验）。
 pub async fn local_api_security_guard(
     State(sec): State<LocalApiSecurityState>,
-    req: Request,
+    mut req: Request,
     next: Next,
 ) -> Response {
     let path = req.uri().path().to_string();
@@ -143,10 +154,28 @@ pub async fn local_api_security_guard(
                 .map(str::trim)
         });
 
-    let token_valid = supplied_token
-        .map(|tok| sec.verify_token_ct(tok))
-        .unwrap_or(false);
-    if !token_valid {
+    // SECURITY: 旧随机令牌继续作为全权限 Owner；能力令牌必须经真实混合验签 + 时效 +
+    // 本机 SQLite 签发/撤销实时核验，任何一步失败均 401，绝不把未验签 claims 传给路由。
+    let principal = supplied_token.and_then(|candidate| {
+        if sec.verify_token_ct(candidate) {
+            return Some(LocalApiPrincipal::Owner);
+        }
+        let looks_like_capability = candidate
+            .strip_prefix(CAPABILITY_TOKEN_PREFIX)
+            .is_some_and(|rest| rest.starts_with('.'));
+        if !looks_like_capability {
+            return None;
+        }
+        let now_ms = now_unix_ms();
+        let verified = sec.authority.verify_token(candidate, now_ms).ok()?;
+        let active = sec
+            .core
+            .store()
+            .is_capability_active(&verified.jti, now_ms)
+            .unwrap_or(false);
+        active.then_some(LocalApiPrincipal::Capability(verified))
+    });
+    let Some(principal) = principal else {
         let _ = sec
             .core
             .store()
@@ -154,9 +183,10 @@ pub async fn local_api_security_guard(
         return error_response(
             StatusCode::UNAUTHORIZED,
             "AUTH_UNAUTHORIZED",
-            "缺少或无效的 X-Yusuo-Token 本地鉴权令牌",
+            "缺少或无效的 X-Yusuo-Token 本地所有者/能力令牌",
         );
-    }
+    };
+    req.extensions_mut().insert(principal);
 
     next.run(req).await
 }

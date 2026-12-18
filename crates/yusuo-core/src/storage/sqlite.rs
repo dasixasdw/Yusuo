@@ -14,9 +14,9 @@ use rusqlite::{params, Connection, OptionalExtension};
 
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
-    ClientPreferences, ConversationDraft, ForwardBundle, LocalAuditEntry, LocalConversation,
-    LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker, SearchHit,
-    SearchQuery, TlsProfile, UserProfile,
+    ClientPreferences, ConversationDraft, ForwardBundle, LocalApiCapability, LocalAuditEntry,
+    LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
+    SearchHit, SearchQuery, TlsProfile, UserProfile,
 };
 
 const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
@@ -67,6 +67,20 @@ fn message_preview_text(message: &LocalMessage) -> String {
         .chars()
         .take(64)
         .collect()
+}
+
+type CapabilityRow = (String, String, String, i64, i64, Option<i64>);
+
+fn capability_from_row(row: CapabilityRow) -> CoreResult<LocalApiCapability> {
+    let (jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms) = row;
+    Ok(LocalApiCapability {
+        jti,
+        client_id,
+        scopes: serde_json::from_str::<Vec<String>>(&scopes_json)?,
+        issued_at_ms,
+        expires_at_ms,
+        revoked_at_ms,
+    })
 }
 
 /// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
@@ -203,6 +217,18 @@ impl LocalStore {
                 granted_at_ms INTEGER NOT NULL,
                 PRIMARY KEY (client_id, scope)
             );
+
+            -- WHY: 能力令牌是短时委派凭据，只保存可撤销元数据，绝不存储 token 原文。
+            CREATE TABLE IF NOT EXISTS local_api_capabilities (
+                jti           TEXT PRIMARY KEY,
+                client_id     TEXT NOT NULL,
+                scopes_json   TEXT NOT NULL,
+                issued_at_ms  INTEGER NOT NULL,
+                expires_at_ms INTEGER NOT NULL,
+                revoked_at_ms INTEGER
+            );
+            CREATE INDEX IF NOT EXISTS idx_local_api_capabilities_expires
+                ON local_api_capabilities(expires_at_ms);
 
             CREATE TABLE IF NOT EXISTS local_api_audit_logs (
                 id            INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -1064,6 +1090,120 @@ impl LocalStore {
             |r| r.get(0),
         )?;
         Ok(count > 0)
+    }
+
+    /// 写入新签发能力令牌的可撤销元数据（调用方保证 jti 随机唯一；绝不保存 token 原文）。
+    pub fn insert_capability(&self, capability: &LocalApiCapability) -> CoreResult<()> {
+        let conn = self.lock()?;
+        conn.execute(
+            "INSERT INTO local_api_capabilities(
+                 jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms
+             ) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+            params![
+                capability.jti,
+                capability.client_id,
+                serde_json::to_string(&capability.scopes)?,
+                capability.issued_at_ms,
+                capability.expires_at_ms,
+                capability.revoked_at_ms,
+            ],
+        )?;
+        Ok(())
+    }
+
+    /// 实时判断能力是否已签发、已生效、未过期且未撤销；任何数据库错误由调用方失败关闭。
+    pub fn is_capability_active(&self, jti: &str, now_ms: i64) -> CoreResult<bool> {
+        let conn = self.lock()?;
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(1) FROM local_api_capabilities
+             WHERE jti = ?1 AND issued_at_ms <= ?2
+               AND revoked_at_ms IS NULL AND expires_at_ms > ?2",
+            params![jti, now_ms],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
+    /// 读取单个能力元数据；未知 jti 返回 None。
+    pub fn get_capability(&self, jti: &str) -> CoreResult<Option<LocalApiCapability>> {
+        let conn = self.lock()?;
+        let row = conn
+            .query_row(
+                "SELECT jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms
+                 FROM local_api_capabilities WHERE jti = ?1",
+                params![jti],
+                |row| {
+                    Ok((
+                        row.get::<_, String>(0)?,
+                        row.get::<_, String>(1)?,
+                        row.get::<_, String>(2)?,
+                        row.get::<_, i64>(3)?,
+                        row.get::<_, i64>(4)?,
+                        row.get::<_, Option<i64>>(5)?,
+                    ))
+                },
+            )
+            .optional()?;
+        row.map(capability_from_row).transpose()
+    }
+
+    /// 幂等撤销能力并保留首次撤销时间；未知 jti 返回 None。
+    pub fn revoke_capability(
+        &self,
+        jti: &str,
+        now_ms: i64,
+    ) -> CoreResult<Option<LocalApiCapability>> {
+        let conn = self.lock()?;
+        let changed = conn.execute(
+            "UPDATE local_api_capabilities
+             SET revoked_at_ms = COALESCE(revoked_at_ms, ?2)
+             WHERE jti = ?1",
+            params![jti, now_ms],
+        )?;
+        if changed == 0 {
+            return Ok(None);
+        }
+        let row = conn.query_row(
+            "SELECT jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms
+             FROM local_api_capabilities WHERE jti = ?1",
+            params![jti],
+            |row| {
+                Ok((
+                    row.get::<_, String>(0)?,
+                    row.get::<_, String>(1)?,
+                    row.get::<_, String>(2)?,
+                    row.get::<_, i64>(3)?,
+                    row.get::<_, i64>(4)?,
+                    row.get::<_, Option<i64>>(5)?,
+                ))
+            },
+        )?;
+        Ok(Some(capability_from_row(row)?))
+    }
+
+    /// 列出最近签发的非秘密能力元数据（绝不返回 token）。
+    pub fn list_capabilities(&self, limit: usize) -> CoreResult<Vec<LocalApiCapability>> {
+        let conn = self.lock()?;
+        let capped = limit.clamp(1, 200) as i64;
+        let mut statement = conn.prepare(
+            "SELECT jti, client_id, scopes_json, issued_at_ms, expires_at_ms, revoked_at_ms
+             FROM local_api_capabilities ORDER BY issued_at_ms DESC, jti ASC LIMIT ?1",
+        )?;
+        let rows = statement.query_map(params![capped], |row| {
+            Ok((
+                row.get::<_, String>(0)?,
+                row.get::<_, String>(1)?,
+                row.get::<_, String>(2)?,
+                row.get::<_, i64>(3)?,
+                row.get::<_, i64>(4)?,
+                row.get::<_, Option<i64>>(5)?,
+            ))
+        })?;
+        let mut capabilities = Vec::new();
+        for row in rows {
+            capabilities.push(capability_from_row(row?)?);
+        }
+        Ok(capabilities)
     }
 
     /// 写入本地 API / MCP 审计日志。

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::core::YusuoCore;
+use crate::desktop_api::capability::LocalApiPrincipal;
 use crate::models::SearchQuery;
 
 /// MCP JSON-RPC 2.0 请求结构。
@@ -44,6 +45,18 @@ pub struct McpJsonRpcResponse {
 pub async fn handle_mcp_request(
     core: Arc<YusuoCore>,
     req: McpJsonRpcRequest,
+) -> McpJsonRpcResponse {
+    handle_mcp_request_with_principal(core, req, &LocalApiPrincipal::Owner).await
+}
+
+/// 供本地 HTTP `/mcp` 使用的受限分发入口：每次 `tools/call` 前严格校验精确 Scope。
+///
+/// WHY: CLI stdio `yusuo mcp` 是同一 OS 用户直接启动的可信入口，保留 `handle_mcp_request` 兼容；
+/// HTTP 入口则必须按能力主体拒绝未授权工具调用并记录拒绝审计，不能先执行后判断。
+pub async fn handle_mcp_request_with_principal(
+    core: Arc<YusuoCore>,
+    req: McpJsonRpcRequest,
+    principal: &LocalApiPrincipal,
 ) -> McpJsonRpcResponse {
     let id = req.id.unwrap_or(Value::Null);
     match req.method.as_str() {
@@ -128,11 +141,40 @@ pub async fn handle_mcp_request(
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
+            let caller = principal.audit_caller("mcp");
+            let required_scope = required_tool_scope(tool_name, &args);
+            let scope_allowed = required_scope
+                .as_deref()
+                .is_some_and(|scope| principal.allows_scope(scope));
+            if !scope_allowed && !(principal.is_owner() && required_scope.is_none()) {
+                let audit_target = required_scope.as_deref().unwrap_or(tool_name);
+                let _ = core.store().append_audit_log(
+                    &caller,
+                    "auth.scope_denied",
+                    audit_target,
+                    false,
+                );
+                return McpJsonRpcResponse {
+                    jsonrpc: "2.0",
+                    id,
+                    result: None,
+                    error: Some(json!({
+                        "code": -32003,
+                        "message": "本地能力令牌缺少调用该工具所需的权限",
+                        "data": {
+                            "error_code": "AUTH_FORBIDDEN_SCOPE",
+                            "required_scope": required_scope,
+                        }
+                    })),
+                };
+            }
 
             let call_res = execute_tool(core.clone(), tool_name, args).await;
             match call_res {
                 Ok(data) => {
-                    let _ = core.store().append_audit_log("mcp", tool_name, "ok", true);
+                    let _ = core
+                        .store()
+                        .append_audit_log(&caller, tool_name, "ok", true);
                     let text_repr = serde_json::to_string_pretty(&data).unwrap_or_default();
                     McpJsonRpcResponse {
                         jsonrpc: "2.0",
@@ -147,7 +189,7 @@ pub async fn handle_mcp_request(
                 Err(err) => {
                     let _ =
                         core.store()
-                            .append_audit_log("mcp", tool_name, err.error_code(), false);
+                            .append_audit_log(&caller, tool_name, err.error_code(), false);
                     McpJsonRpcResponse {
                         jsonrpc: "2.0",
                         id,
@@ -170,6 +212,24 @@ pub async fn handle_mcp_request(
                 "message": format!("未知的 MCP 方法: {other}"),
             })),
         },
+    }
+}
+
+fn required_tool_scope(tool_name: &str, args: &Value) -> Option<String> {
+    match tool_name {
+        "yusuo_list_conversations" | "yusuo_search_messages" => Some("chat:read".to_string()),
+        "yusuo_send_message" => args
+            .get("conversation_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("chat:send:{value}")),
+        "yusuo_recall_message" => args
+            .get("message_id")
+            .and_then(Value::as_str)
+            .filter(|value| !value.is_empty())
+            .map(|value| format!("chat:recall:{value}")),
+        "yusuo_system_status" => Some("system:status".to_string()),
+        _ => None,
     }
 }
 

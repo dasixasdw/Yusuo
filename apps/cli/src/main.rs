@@ -13,6 +13,9 @@ use futures_util::{SinkExt, StreamExt};
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::Message;
+use yusuo_core::desktop_api::capability::{
+    now_unix_ms, verify_capability_with_issuer_info, CapabilityIssuerPublic,
+};
 use yusuo_core::desktop_api::discovery::{
     default_discovery_path, read_discovery_file, ServerDiscoveryInfo,
 };
@@ -66,6 +69,11 @@ enum Commands {
     Proof {
         #[command(subcommand)]
         action: ProofAction,
+    },
+    /// 管理或离线验证桌面本地 API 的 ML-DSA-65 + Ed25519 受限能力令牌。
+    Capability {
+        #[command(subcommand)]
+        action: CapabilityAction,
     },
     /// 远程办公沙箱：本地全双工 PTY 终端、tmux 结对/围观与 SSH 隧道入口。
     Sandbox {
@@ -121,6 +129,42 @@ enum ProofAction {
         /// 可选原始附件文件，必须与存证内 attachment_sha256 一致。
         #[arg(long)]
         attachment: Option<PathBuf>,
+    },
+}
+
+/// 本地能力令牌的签发、撤销、元数据列表与离线自验签。
+#[derive(Debug, Subcommand)]
+enum CapabilityAction {
+    /// 由桌面核心签发短时最小权限令牌（需读取本机 server.json 所有者凭据）。
+    Issue {
+        /// 客户端名称标签（1–64 位字母、数字或 -_. 字符，仅用于归属审计）。
+        #[arg(long)]
+        client_id: String,
+        /// 精确 Scope，可重复传入（例如 chat:read 或 chat:send:conv_a）；不接受通配符。
+        #[arg(long = "scope", required = true)]
+        scopes: Vec<String>,
+        /// 有效期秒数（60–86400）。
+        #[arg(long, default_value_t = 3600)]
+        ttl_seconds: u64,
+    },
+    /// 列出当前进程签发的非秘密能力元数据（不返回 token）。
+    List,
+    /// 立即撤销指定 jti；后续受限请求下一次即返回 401。
+    Revoke {
+        /// 令牌唯一 ID（签发响应的 jti，非 token 原文）。
+        jti: String,
+    },
+    /// 只凭 token 文件和可信签发者公钥 JSON 做离线自验签，不读取 server.json、不联网。
+    Verify {
+        /// 仅含 `yscap1...` 文本的令牌文件（避免在命令行参数暴露 token）。
+        #[arg(long)]
+        token_file: PathBuf,
+        /// 受信签发者公钥 JSON（签发响应的 issuer 对象或 server.json 的 capability_issuer）。
+        #[arg(long)]
+        issuer_file: PathBuf,
+        /// 可选显式 UTC 毫秒时间戳用于时间边界测试；省略则取当前时间。
+        #[arg(long)]
+        now_ms: Option<i64>,
     },
 }
 
@@ -453,6 +497,89 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 print_output(&serde_json::to_value(report)?, cli.json)?;
             }
         },
+        Commands::Capability { action } => match action {
+            CapabilityAction::Issue {
+                client_id,
+                scopes,
+                ttl_seconds,
+            } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let resp = client
+                    .post(format!("{}/v1/capabilities", disc.base_url()))
+                    .header("X-Yusuo-Token", &disc.token)
+                    .json(&json!({
+                        "client_id": client_id,
+                        "scopes": scopes,
+                        "ttl_seconds": ttl_seconds,
+                    }))
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    return Err(format!("签发本地能力令牌失败（{status}）：{text}").into());
+                }
+                let value: Value = serde_json::from_str(&text)?;
+                print_output(&value, cli.json)?;
+            }
+            CapabilityAction::List => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let resp = client
+                    .get(format!("{}/v1/capabilities", disc.base_url()))
+                    .header("X-Yusuo-Token", &disc.token)
+                    .send()
+                    .await?
+                    .error_for_status()?
+                    .json::<Value>()
+                    .await?;
+                print_output(&resp, cli.json)?;
+            }
+            CapabilityAction::Revoke { jti } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let resp = client
+                    .post(format!(
+                        "{}/v1/capabilities/{}/revoke",
+                        disc.base_url(),
+                        encode_query_component(&jti)
+                    ))
+                    .header("X-Yusuo-Token", &disc.token)
+                    .send()
+                    .await?;
+                let status = resp.status();
+                let text = resp.text().await?;
+                if !status.is_success() {
+                    return Err(format!("撤销本地能力令牌失败（{status}）：{text}").into());
+                }
+                let value: Value = serde_json::from_str(&text)?;
+                print_output(&value, cli.json)?;
+            }
+            CapabilityAction::Verify {
+                token_file,
+                issuer_file,
+                now_ms,
+            } => {
+                let token = std::fs::read_to_string(&token_file)?.trim().to_string();
+                let issuer: CapabilityIssuerPublic =
+                    serde_json::from_str(&std::fs::read_to_string(&issuer_file)?)?;
+                let verified = verify_capability_with_issuer_info(
+                    &token,
+                    &issuer,
+                    now_ms.unwrap_or_else(now_unix_ms),
+                )?;
+                print_output(
+                    &json!({
+                        "valid": true,
+                        "offline_only": true,
+                        "revocation_checked": false,
+                        "capability": serde_json::to_value(verified)?,
+                    }),
+                    cli.json,
+                )?;
+            }
+        },
         Commands::Sandbox { action } => {
             let disc = load_discovery(cli.discovery_file)?;
             let client = build_local_http_client()?;
@@ -589,7 +716,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
 #[cfg(test)]
 mod tests {
-    use super::{build_websocket_url, Cli, Commands, ProofAction, SandboxAction};
+    use super::{build_websocket_url, CapabilityAction, Cli, Commands, ProofAction, SandboxAction};
     use clap::Parser;
 
     #[test]
@@ -685,6 +812,67 @@ mod tests {
                 assert_eq!(attachment, Some(std::path::PathBuf::from("brief.pdf")));
             }
             _ => return Err("expected offline proof verify".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parses_capability_issue_repeated_scopes_and_offline_verify(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let issue = Cli::try_parse_from([
+            "yusuo",
+            "--json",
+            "capability",
+            "issue",
+            "--client-id",
+            "cursor-agent",
+            "--scope",
+            "chat:read",
+            "--scope",
+            "chat:send:conv_a",
+            "--ttl-seconds",
+            "600",
+        ])?;
+        match issue.command {
+            Commands::Capability {
+                action:
+                    CapabilityAction::Issue {
+                        client_id,
+                        scopes,
+                        ttl_seconds,
+                    },
+            } => {
+                assert_eq!(client_id, "cursor-agent");
+                assert_eq!(scopes, vec!["chat:read", "chat:send:conv_a"]);
+                assert_eq!(ttl_seconds, 600);
+            }
+            _ => return Err("expected capability issue".into()),
+        }
+        let verify = Cli::try_parse_from([
+            "yusuo",
+            "capability",
+            "verify",
+            "--token-file",
+            "token.txt",
+            "--issuer-file",
+            "issuer.json",
+            "--now-ms",
+            "1790000000000",
+        ])?;
+        match verify.command {
+            Commands::Capability {
+                action:
+                    CapabilityAction::Verify {
+                        token_file,
+                        issuer_file,
+                        now_ms,
+                    },
+            } => {
+                assert_eq!(token_file, std::path::PathBuf::from("token.txt"));
+                assert_eq!(issuer_file, std::path::PathBuf::from("issuer.json"));
+                assert_eq!(now_ms, Some(1_790_000_000_000));
+            }
+            _ => return Err("expected capability verify".into()),
         }
         Ok(())
     }
