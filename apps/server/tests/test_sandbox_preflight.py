@@ -131,6 +131,7 @@ def test_docker_run_args_enforce_all_hard_isolation_redlines() -> None:
     args = build_docker_run_args(group_id="0196a3f0-1234-7000-8000-abcdefabcdef")
     joined = " ".join(args)
     for required in (
+        "--init",
         "--read-only",
         "--cap-drop=ALL",
         "--security-opt=no-new-privileges:true",

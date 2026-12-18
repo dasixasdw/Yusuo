@@ -205,6 +205,9 @@ def build_docker_run_args(
     return [
         "run",
         "-d",
+        # WHY: Docker 默认的 sleep infinity 不回收 zombies；Fork Bomb 触发后若无 init，
+        # 孤儿僵尸会长期占满 pids-limit，令沙箱永久不可再用。--init 由 tini 收养并回收孤儿进程。
+        "--init",
         "--name",
         name,
         "--hostname",
@@ -462,7 +465,7 @@ class DockerSandboxRunner:
         if code != 0 and b"No such container" not in stderr:
             raise SandboxRunnerError("停止沙箱容器失败")
         if group_id:
-            # 容器移除后卸载并回收该群的 ext4 环回镜像挂载（数据仍保存在 workspace.img）。
+            # 容器移除后卸载并删除本地 ext4 镜像；持久化数据已在停止前写入对象存储快照。
             await self._run_host_setup("teardown", group_id)
 
     async def exec(

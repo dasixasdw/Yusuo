@@ -94,6 +94,15 @@ teardown_workspace() {
     umount "$mnt"
     echo "[ok] umounted $mnt"
   fi
+  # 调用方必须在快照回传成功后才会 teardown。删除已卸载的 5 GiB 稀疏镜像与空目录，
+  # 否则 loop 镜像已分配的块不会因容器内 rm 而自动归还宿主机文件系统。
+  local img="$SANDBOX_ROOT/$short/workspace.img"
+  if [ -f "$img" ]; then
+    rm -f "$img"
+    echo "[ok] removed local workspace image for $short"
+  fi
+  rmdir "$mnt" 2>/dev/null || true
+  rmdir "$SANDBOX_ROOT/$short" 2>/dev/null || true
 }
 
 status() {

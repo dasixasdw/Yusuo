@@ -13,6 +13,7 @@ echo "[info] workspace mount: $MNT"
 
 run_sbx() {
   sudo -n docker run --rm \
+    --init \
     --user 1000:1000 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true \
     --cpus=0.5 --memory=512m --memory-swap=512m --pids-limit=128 \
     --tmpfs /tmp:rw,noexec,nosuid,size=256m \

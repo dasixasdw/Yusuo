@@ -146,7 +146,7 @@ flowchart LR
 
 1. **Docker 容器硬隔离参数**：
    ```text
-   --user 1000:1000 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
+   --init --user 1000:1000 --read-only --cap-drop=ALL --security-opt=no-new-privileges:true
    --cpus=0.5 --memory=512m --memory-swap=512m --pids-limit=128
    --tmpfs /tmp:rw,noexec,nosuid,size=256m --network yusuo-sandbox-net
    ```
