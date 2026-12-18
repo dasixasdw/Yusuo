@@ -1,8 +1,8 @@
 # Stage 8 远程真实环境验收记录（2026-12-18）
 
-- **结论**：在远程 Linux 主机、真实 PostgreSQL 17、真实 Docker Engine、真实沙箱容器上，对修复后的 `1c58596` 运行了 32 项验收，**32/32 通过**。
-- **原始证据**：[2026-12-18-stage8-real-acceptance.json](evidence/2026-12-18-stage8-real-acceptance.json)
-- **验收范围说明**：本轮存储网关使用本地磁盘回退（`LocalDiskStorageGateway`），**没有配置或连接真实腾讯云 COS**，因此不能把本轮结论等同于“真实 COS + 生产公网网关全链路验收通过”。
+- **结论**：在远程 Linux 主机、真实 PostgreSQL 17、真实 Docker Engine、真实沙箱容器上，对修复后的 `1c58596` 完成首轮 **32/32** 验收；随后使用远程 `/lhcos-data` 的**真实腾讯云 COS 挂载桶**与生产 `TencentCosStorageGateway` + 官方 SDK 补验 **14/14**，两轮合计 **46/46 通过**。
+- **原始证据**：[首轮基础验收](evidence/2026-12-18-stage8-real-acceptance.json) · [真实 COS 桶补充验收](evidence/2026-12-18-stage8-real-cos-acceptance.json)
+- **验收范围说明**：首轮使用 `LocalDiskStorageGateway`；第二轮确认并接入了真实 COS 桶，使用官方 SDK **匿名公共读写模式**验证对象链路（桶经 cosfs 挂载且 ACL 允许匿名读写）。生产级的私有桶 SecretId/SecretKey 签名、IAM 最小权限和 `presigned_direct` 仍未验证，不能把本轮结论等同于生产公网全链路验收通过。
 
 ## 一、验收环境
 
@@ -13,7 +13,7 @@
 | 数据库 | Docker 内真实 PostgreSQL `17.12`，全新数据库执行 7 个 Alembic 迁移 |
 | 沙箱运行时 | Docker Engine `29.1.3`，真实 `yusuo-sandbox:base`（按更新后的 Dockerfile 重建，镜像短 ID `4d747295a0af`） |
 | API | 以 `YUSUO_ENV=production` 启动在 `127.0.0.1:18000`，独立 staging 数据库/容器，避开服务器既有 Robochat 容器 |
-| 对象存储 | `LocalDiskStorageGateway`（未配置真实 COS 桶/Secret） |
+| 对象存储（首轮） | `LocalDiskStorageGateway`；真实 COS 桶补验见第五节 |
 | 宿主机隔离 | `DOCKER-USER` 规则生效；`yusuo-sandbox-firewall.service` 为 enabled + active |
 | 最终运行时间 | 2026-12-18 14:48:52 至 14:50:08（Asia/Shanghai） |
 
@@ -87,9 +87,38 @@
 - `pytest`：**43 passed**（原 40 项 + 新增内存读取/出网治理/PTY 参数回归 3 项；均有单元/集成覆盖，真实验收另由远程脚本覆盖）。
 - 远程 Docker 镜像重建成功：`yusuo-sandbox:base` 短 ID `4d747295a0af`，镜像内 `/usr/bin/script`、`/usr/bin/tmux` 可用。
 
-## 五、仍未被本轮覆盖的范围
+## 五、真实 COS 挂载桶补充验收（同日）
 
-1. **真实腾讯云 COS 未验证**：远程验收环境没有 `YUSUO_COS_BUCKET` 及密钥，实际走本地磁盘对象网关。快照上传/下载、15 分钟签名 URL、分片断点续传、附件内网转存只验证了同一业务协议与本地网关实现；上线前必须在真实私有桶上复跑这些项，并核对内网端点、IAM 最小权限与幂等性。
+首轮结束后确认远程服务器在根目录下挂载了真实桶：**`/lhcos-data`，`fuse.cosfs`**（不是 `/` 根本身）。`cosfs` 进程使用 `-opublic_bucket=1`，挂载根目录起初为空；写入探针、读取、删除探针均成功并已清理。因此使用**独立的真实 COS 桶**重新搭建验收环境，不触碰服务器既有业务容器。
+
+补验运行时间：2026-12-18 15:40:33 至 15:40:49（Asia/Shanghai），结果 **14/14 通过**。
+
+### 接入方式
+
+- 不修改产品代码，新增仅用于验收的 Uvicorn 入口：向 `create_app()` 注入未改动的 **`TencentCosStorageGateway`**，客户端为腾讯云官方 `qcloud_cos.CosS3Client(CosConfig(Anonymous=True, Scheme="https", Endpoint="cos-internal.ap-guangzhou.myqcloud.com"))`。
+- API 启动日志实测 `"storage_backend": "tencent_cos"`、`storage_access_mode=server_proxy`；`/readyz` 的 `storage` 为 `true`。
+- 真实 PostgreSQL 17.12 与 Docker 29.1.3 / 真实沙箱容器继续使用；为隔离补验关闭了 APScheduler，补验结束后已清空桶内全部测试对象，桶根目录恢复为空，独立匿名 HTTPS `HEAD` 已删除的 snapshot 对象返回 404。
+
+### 14 项补验结果（全部通过）
+
+| 检查 | 关键实测 |
+| :--- | :--- |
+| SDK/挂载/运行时基线 | API 日志 backend=`tencent_cos`；`is_ready` 真实 HeadBucket 成功；DB/COS 就绪；挂载类型 `fuse.cosfs`、`public_bucket=1`，补验前桶根为空 |
+| 预检读取真实桶 | `compute_bucket_usage` 经真实 COS ListObjects，空桶返回 `bucket_used_gb=0.0`，允许开启沙箱 |
+| 单文件上传 | 34 字节文件经真实 COS `PutObject/HeadObject/GetObject` 暂存、字节验真、物化到工作区并回读一致 |
+| 工作区 multipart | 8,400,953 字节（约 9 MiB）随机文件经真实 `CreateMultipartUpload → UploadPart ×2 → CompleteMultipartUpload`，断点状态 [1] → [1,2]，下载 SHA-256 一致 |
+| 聊天附件转存 | 39 字节聊天附件上传到真实桶，再经生产网关的 **COS `CopyObject`** 转存沙箱工作区并回读一致 |
+| 快照持久化 | 手动 stop 经 `PutObject` 上传 `snapshot.tar.zst`，大小 **8,401,510 字节**；cosfs 挂载点可见且字节一致，独立公网匿名 HTTPS `HEAD` 返回 **200** 且 Content-Length 相同 |
+| 快照冷恢复 | 删除本地容器/挂载/镜像后，下一次访问通过真实 COS `GetObject` 流式下载 8,401,510 字节快照并冷恢复新容器；`hello.txt`、`brief.pdf`、`multipart.bin` 内容与 SHA-256 全部一致 |
+| 恢复后再休眠 | 冷恢复的容器再次 stop，快照成功回传，最终状态 `sleeping` |
+| 桶内最终对象 | 仅保留快照对象与聊天附件源对象；工作区 staging blob 已被应用自动删除（`staging_blobs_deleted_by_app=true`） |
+| COS SDK 调用链 | 官方 SDK 经网关实际执行次数：`is_ready=3`、`list_objects=4`、`put_object_file=4`、`upload_part=2`、`complete_multipart_upload=1`、`copy_object=1`、`head_object=8`、`open_object_stream=5`、`delete_object=3`，证明走的是生产网关对象路径而非 FakeRunner/本地回退 |
+
+补验后清理：桶内仅有两个验收对象（`chat-media/.../payload` 39 字节与 `sandboxes/.../snapshot.tar.zst` 8,401,510 字节），均已删除；桶根 `root_entries=0`，独立的 HTTPS `HEAD` 返回 404。原始逐条证据见 [真实 COS 桶补充验收 JSON](evidence/2026-12-18-stage8-real-cos-acceptance.json)。
+
+## 六、仍未被本轮覆盖的范围
+
+1. **私有桶签名凭据路径未验证**：真实 COS 补验已覆盖官方 SDK、真实桶对象持久化、分片、CopyObject、快照与冷恢复；但该桶经 cosfs 以 `public_bucket=1` 匿名读写，未验证生产配置中的 `SecretId/SecretKey` 请求签名、私有 ACL、CAM/IAM 最小权限、`presigned_direct` 预签名直传及凭证轮换。上线前需配置一个最小权限的私有测试桶并复跑对应签权项。
 2. **15 分钟自动空闲休眠循环未等满一个周期**：`readyz` 确认 APScheduler 运行，手动快照/冷启已真实通过；自动扫描时间触发仍需在真实部署中观察一次或使用可配置缩短阈值验证。
 3. **未走公网 Caddy/抗量子 TLS 入口**：验收调用 `127.0.0.1:18000` 的 production API，没有验证公网网关转发、证书、限流或真实 TLS 协商组。
 4. **Rust `yusuo` CLI 二进制/桌面 UI 未在远程编译运行**：PTY/tmux 协同由真实 WebSocket 协议 + 真实容器内 tmux 验证，但完整 CLI 体验仍应另做跨机验收。

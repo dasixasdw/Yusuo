@@ -1,0 +1,298 @@
+{
+  "schema": "yusuo.stage8.real-cos-acceptance.v1",
+  "started_at": "2026-12-18T07:40:33+00:00",
+  "finished_at": "2026-12-18T07:40:49+00:00",
+  "base_url": "http://127.0.0.1:18000",
+  "environment": {
+    "hostname": "VM-0-17-ubuntu",
+    "kernel": "6.8.0-151-generic",
+    "arch": "x86_64",
+    "repo_commit": "1c58596f43a0a7590e81729b6da019479d4d0828",
+    "repo_status": "",
+    "docker_server": "29.1.3",
+    "postgres": "PostgreSQL 17.12 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "api_storage_backend": "tencent_cos",
+    "storage_mode": "TencentCosStorageGateway + official CosS3Client(Anonymous=True) over HTTPS to COS internal endpoint",
+    "cos_region": "ap-guangzhou",
+    "cos_endpoint": "cos-internal.ap-guangzhou.myqcloud.com",
+    "bucket_alias": "remote-mounted-cos-test-bucket",
+    "bucket_root_empty_before": true,
+    "cos_mount_target": "/lhcos-data",
+    "cos_mount_fstype": "fuse.cosfs",
+    "cos_mount_source_is_cosfs": true,
+    "cosfs_public_bucket_flag": true,
+    "capacity_gb_configured": 1,
+    "scheduler_enabled_for_isolated_run": false
+  },
+  "result": "passed",
+  "summary": {
+    "total": 14,
+    "passed": 14,
+    "failed": 0,
+    "failed_ids": []
+  },
+  "scope_notes": [
+    "远程真实 Linux + PostgreSQL 17.12 + Docker 29.1.3 + 真实沙箱容器；32/32 基础验收见同日另一份证据。",
+    "本轮由验收专用 Uvicorn 入口注入未改动的生产 TencentCosStorageGateway；底层为官方 qcloud_cos CosS3Client 对真实腾讯云 COS 内网端点发请求。",
+    "该桶经 cosfs 以 public_bucket=1 挂载，桶 ACL 允许匿名读写；未使用私有桶 SecretId/SecretKey，也未验证签名凭证/IAM 最小权限。",
+    "仅为了隔离验收关闭了 APScheduler；前一轮32项已确认调度器启动，本轮专注真实 COS 对象链路。",
+    "Stage 8 业务功能/API 代码与第一轮相同（1c58596）；本轮只新增验收脚本、不修改产品代码。"
+  ],
+  "checks": [
+    {
+      "id": "environment.cos_sdk_and_mount",
+      "title": "采集真实 COS SDK、cosfs 挂载与远程环境基线",
+      "ok": true,
+      "evidence": {
+        "hostname": "VM-0-17-ubuntu",
+        "kernel": "6.8.0-151-generic",
+        "arch": "x86_64",
+        "repo_commit": "1c58596f43a0a7590e81729b6da019479d4d0828",
+        "repo_status": "",
+        "docker_server": "29.1.3",
+        "postgres": "PostgreSQL 17.12 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+        "api_storage_backend": "tencent_cos",
+        "storage_mode": "TencentCosStorageGateway + official CosS3Client(Anonymous=True) over HTTPS to COS internal endpoint",
+        "cos_region": "ap-guangzhou",
+        "cos_endpoint": "cos-internal.ap-guangzhou.myqcloud.com",
+        "bucket_alias": "remote-mounted-cos-test-bucket",
+        "bucket_root_empty_before": true,
+        "cos_mount_target": "/lhcos-data",
+        "cos_mount_fstype": "fuse.cosfs",
+        "cos_mount_source_is_cosfs": true,
+        "cosfs_public_bucket_flag": true,
+        "capacity_gb_configured": 1,
+        "scheduler_enabled_for_isolated_run": false
+      },
+      "duration_ms": 164
+    },
+    {
+      "id": "runtime.ready_through_real_cos",
+      "title": "生产 API 就绪，数据库与真实 COS SDK 存储健康",
+      "ok": true,
+      "evidence": {
+        "healthz": {
+          "status": "ok",
+          "version": "0.1.0-stage8-cos-1c58596"
+        },
+        "readyz": {
+          "status": "ready",
+          "version": "0.1.0-stage8-cos-1c58596",
+          "checks": {
+            "database": true,
+            "storage": true,
+            "scheduler": true
+          }
+        }
+      },
+      "duration_ms": 46
+    },
+    {
+      "id": "auth.owner",
+      "title": "真实 PostgreSQL 注册并登录普通用户",
+      "ok": true,
+      "evidence": {
+        "user_id": "01a28818-762b-720b-8089-551e6c222bc9",
+        "username": "s8cos_999f11fdec"
+      },
+      "duration_ms": 226
+    },
+    {
+      "id": "group.create",
+      "title": "创建验收群",
+      "ok": true,
+      "evidence": {
+        "id": "01a28818-76b8-73ef-85c9-3125ca5dff1a",
+        "my_role": "owner"
+      },
+      "duration_ms": 33
+    },
+    {
+      "id": "cos.preflight_uses_real_bucket",
+      "title": "preflight 经真实 COS ListObjects 实时计算桶用量，空桶返回 0",
+      "ok": true,
+      "evidence": {
+        "preflight": {
+          "allowed": true,
+          "level": "ok",
+          "reason_code": "OK",
+          "message": "三维容量评估通过，可开启 5 GB 群组沙箱。",
+          "metrics": {
+            "group_quota_gb": 5.0,
+            "bucket_total_gb": 1.0,
+            "bucket_used_gb": 0.0,
+            "bucket_usage_pct": 0.0,
+            "host_disk_free_gb": 17.78,
+            "active_sandboxes": 0,
+            "max_active_sandboxes": 3,
+            "available_memory_mb": 2480.2
+          }
+        }
+      },
+      "duration_ms": 149
+    },
+    {
+      "id": "sandbox.enable_real_runner",
+      "title": "真实 Docker Runner 开启 5 GiB 沙箱",
+      "ok": true,
+      "evidence": {
+        "enabled": true,
+        "status": "sleeping",
+        "quota_bytes": 5368709120,
+        "used_bytes": 0,
+        "runner_available": true
+      },
+      "duration_ms": 131
+    },
+    {
+      "id": "sandbox.cold_start",
+      "title": "真实 Docker 沙箱冷启动并执行命令",
+      "ok": true,
+      "evidence": {
+        "stdout": "STAGE8_COS_BOOT_dcbb34\n",
+        "status": "running",
+        "container_id": "494e57a2b64d42bf72145c0015e238b4bf7f38f7fd949f75521fa3a2f99f4a6c"
+      },
+      "duration_ms": 626
+    },
+    {
+      "id": "cos.single_upload",
+      "title": "单文件经真实 COS PutObject/HeadObject/GetObject 暂存、校验、下载并落盘",
+      "ok": true,
+      "evidence": {
+        "file_id": "01a28818-7a81-7254-92ba-0bd7c5951ab9",
+        "access_mode": "server_proxy",
+        "uploaded": {
+          "path": "/workspace/acceptance/hello.txt",
+          "size_bytes": 34,
+          "file_id": "01a28818-7a81-7254-92ba-0bd7c5951ab9"
+        },
+        "roundtrip_matches": true
+      },
+      "duration_ms": 613
+    },
+    {
+      "id": "cos.multipart_upload",
+      "title": "9 MiB 工作区文件经真实 COS CreateMultipartUpload/UploadPart/Complete 分两片上传并校验",
+      "ok": true,
+      "evidence": {
+        "file_id": "01a28818-7ced-728f-ae6b-ac6dfca8e78f",
+        "bytes": 8400953,
+        "uploaded_parts": [
+          1,
+          2
+        ],
+        "sha256": "fd6c3cf5cc1a7da7d9c3966caf8d1f926429edd57954a42fa2cbce4e15b9c8fa",
+        "roundtrip_matches": true
+      },
+      "duration_ms": 8943
+    },
+    {
+      "id": "cos.attachment_copy_object",
+      "title": "聊天附件经真实 COS CopyObject 转存沙箱并从工作区下载一致",
+      "ok": true,
+      "evidence": {
+        "attachment_id": "01a28818-9fd0-7156-bf7c-760d8e2b3012",
+        "saved": {
+          "path": "/workspace/acceptance/brief.pdf",
+          "size_bytes": 39,
+          "attachment_id": "01a28818-9fd0-7156-bf7c-760d8e2b3012"
+        },
+        "roundtrip_matches": true
+      },
+      "duration_ms": 619
+    },
+    {
+      "id": "cos.snapshot_persisted",
+      "title": "stop 将 tar.zst 经真实 COS PutObject 上传，cosfs 与独立 HTTPS HEAD 双重验证对象存在",
+      "ok": true,
+      "evidence": {
+        "status": "sleeping",
+        "used_bytes": 8401510,
+        "snapshot_key": "sandboxes/01a28818-76b8-73ef-85c9-3125ca5dff1a/snapshot.tar.zst",
+        "visible_via_cosfs_mount": true,
+        "independent_public_cos_head_http": 200,
+        "independent_public_cos_head_bytes": 8401510,
+        "snapshot_sha256": "901db0e9c9139fc24dc89dba267556b53387bd64a2ba4d268e1b95d77db1cf40",
+        "container_removed": true
+      },
+      "duration_ms": 1219
+    },
+    {
+      "id": "cos.snapshot_cold_restore",
+      "title": "本地工作区已删除后，经真实 COS GetObject 流式下载快照并冷恢复全部文件",
+      "ok": true,
+      "evidence": {
+        "restored_names": [
+          "brief.pdf",
+          "hello.txt",
+          "multipart.bin"
+        ],
+        "new_container_id": "bd351809412260a977a12458fc493b4484c6d8c91b8c914a3b6ba6c82fbaeddb",
+        "hello_matches": true,
+        "attachment_matches": true,
+        "multipart_bytes": 8400953,
+        "multipart_sha256_matches": true,
+        "cos_sdk_snapshot_download_bytes": 8401510
+      },
+      "duration_ms": 1081
+    },
+    {
+      "id": "sandbox.final_stop",
+      "title": "恢复后再次停止并回传快照，保持正式休眠状态",
+      "ok": true,
+      "evidence": {
+        "status": "sleeping",
+        "used_bytes": 8401510
+      },
+      "duration_ms": 729
+    },
+    {
+      "id": "cos.sdk_gateway_evidence",
+      "title": "生产 TencentCosStorageGateway 的真实 SDK 调用链与桶内最终对象核对",
+      "ok": true,
+      "evidence": {
+        "sdk_operation_counts": {
+          "complete_multipart_upload": 1,
+          "copy_object": 1,
+          "create_multipart_upload": 1,
+          "delete_object": 3,
+          "head_object": 8,
+          "is_ready": 3,
+          "list_objects": 4,
+          "open_object_stream_end": 5,
+          "open_object_stream_start": 5,
+          "put_object_file": 4,
+          "upload_part": 2
+        },
+        "required_sdk_operations_seen": [
+          "complete_multipart_upload",
+          "copy_object",
+          "create_multipart_upload",
+          "delete_object",
+          "head_object",
+          "is_ready",
+          "list_objects",
+          "open_object_stream_end",
+          "put_object_file",
+          "upload_part"
+        ],
+        "objects_remaining_in_bucket_after_final_stop": [
+          {
+            "key": "chat-media/2026-12-18/01a28818-9fd0-7156-bf7c-760d8e2b3012/payload",
+            "size": 39
+          },
+          {
+            "key": "sandboxes/01a28818-76b8-73ef-85c9-3125ca5dff1a/snapshot.tar.zst",
+            "size": 8401510
+          }
+        ],
+        "staging_blobs_deleted_by_app": true,
+        "snapshot_object_exists_via_cosfs": true,
+        "snapshot_sdk_upload_bytes": 8401510
+      },
+      "duration_ms": 766
+    }
+  ],
+  "fatal_error": null
+}
