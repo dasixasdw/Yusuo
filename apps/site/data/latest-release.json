@@ -1,7 +1,7 @@
 {
   "repository": "dasixasdw/Yusuo",
   "source": "github_release",
-  "synced_at": "2026-12-18T20:16:13+08:00",
+  "synced_at": "2026-12-18T20:16:25+08:00",
   "has_release": true,
   "tag_name": "v1.0.0",
   "release_name": "Yusuo V1.0.0（未签名预览）",
@@ -19,8 +19,24 @@
     }
   ],
   "platforms": {
-    "windows": null,
+    "windows": {
+      "name": "Yusuo_1.0.0_x64-setup.exe",
+      "size": 4991707,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.0.0/Yusuo_1.0.0_x64-setup.exe",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.0.0/Yusuo_1.0.0_x64-setup.exe",
+      "digest": "sha256:fcf02fcd77dac4be6f10ff159502955205f79b8b00b34bb6bb08bc7640cecd65",
+      "platform": "windows"
+    },
     "android": null
   },
-  "assets": []
+  "assets": [
+    {
+      "name": "Yusuo_1.0.0_x64-setup.exe",
+      "size": 4991707,
+      "download_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.0.0/Yusuo_1.0.0_x64-setup.exe",
+      "github_url": "https://github.com/dasixasdw/Yusuo/releases/download/v1.0.0/Yusuo_1.0.0_x64-setup.exe",
+      "digest": "sha256:fcf02fcd77dac4be6f10ff159502955205f79b8b00b34bb6bb08bc7640cecd65",
+      "platform": "windows"
+    }
+  ]
 }
