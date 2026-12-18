@@ -40,7 +40,34 @@ keytool -genkeypair -v `
 
 ---
 
-## 二、配置 Windows Authenticode 正式代码签名
+## 二、零成本抗量子发行清单签名（`Ed25519 + ML-DSA-65`）
+
+Windows 安装包暂不购买商业 Authenticode 证书时，推荐直接对 `SHA256SUMS` 执行抗量子混合签名（复用本仓库 `yusuo-core::crypto::HybridSigningKey`，零成本、免审核）：
+
+### 1. 生成发行签名密钥对（仅执行一次，私钥务必离线备份）
+
+```powershell
+cargo run -p yusuo-core --no-default-features --example release_sign -- `
+  keygen yusuo-release-seed.b64 yusuo-release-pub.json
+```
+
+### 2. 录入 GitHub Secret 并公开公钥
+
+- 将 `yusuo-release-seed.b64` 的内容复制到 GitHub Repository Secret **`YUSUO_RELEASE_SIGNING_SEED_B64`**（切勿提交私钥文件到 Git）。
+- `yusuo-release-pub.json` 可安全公开，供用户离线验真：
+
+```powershell
+cargo run -p yusuo-core --no-default-features --example release_sign -- `
+  verify SHA256SUMS SHA256SUMS.yusuo-sig.json yusuo-release-pub.json
+```
+
+配置好 Secret 后，`release.yml` 会在发布 Release 时自动签名并附带 `SHA256SUMS.yusuo-sig.json`。
+
+*(注：该方式提供强密码学防篡改能力，但无法消除 Windows SmartScreen「未知发布者」弹窗；用户点击「更多信息 → 仍要运行」即可安装。)*
+
+---
+
+## 三、配置 Windows Authenticode 正式代码签名（可选）
 
 本仓库 [`.github/workflows/release.yml`](../../.github/workflows/release.yml) 支持 **SignPath.io（开源免费推荐）**、**Azure Trusted Signing** 与 **自定义 `WINDOWS_SIGN_COMMAND`** 三种方式，任选其一配置即可自动生效，并在签名后强制校验 `Get-AuthenticodeSignature == Valid`。
 

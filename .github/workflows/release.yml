@@ -348,19 +348,67 @@ jobs:
 
           (cd dist-all && sha256sum * > SHA256SUMS)
           cat dist-all/SHA256SUMS
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - name: Checkout repository (for SHA256SUMS PQC signing)
+        if: env.HAS_PQC_SIGN_KEY == 'true'
+        env:
+          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable (for SHA256SUMS PQC signing)
+        if: env.HAS_PQC_SIGN_KEY == 'true'
+        env:
+          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Sign SHA256SUMS with Ed25519 + ML-DSA-65
+        id: pqc-sign
+        shell: bash
+        env:
+          YUSUO_RELEASE_SIGNING_SEED_B64: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 }}
+        run: |
+          set -euo pipefail
+          if [ -n "$YUSUO_RELEASE_SIGNING_SEED_B64" ]; then
+            cargo run --quiet -p yusuo-core --no-default-features --example release_sign -- \
+              sign dist-all/SHA256SUMS dist-all/SHA256SUMS.yusuo-sig.json
+            echo "pqc_signed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "pqc_signed=false" >> "$GITHUB_OUTPUT"
+            echo "::notice::YUSUO_RELEASE_SIGNING_SEED_B64 not set; skipping Ed25519+ML-DSA-65 SHA256SUMS signature."
+          fi
+
+      - name: Build release notes
+        id: notes
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.meta.outputs.tag }}"
+          WIN_SIGNED="${{ needs.build-windows.outputs.signed }}"
+          ANDROID_SIGNED="${{ needs.build-android.outputs.signed }}"
+          PQC_SIGNED="${{ steps.pqc-sign.outputs.pqc_signed }}"
+          WIN_NAME="${{ needs.build-windows.outputs.artifact_name }}"
+          WIN_SHA="${{ needs.build-windows.outputs.sha256 }}"
+          WIN_SIZE="${{ needs.build-windows.outputs.size_bytes }}"
+          APK_NAME="${{ needs.build-android.outputs.apk_name }}"
+          APK_SHA="${{ needs.build-android.outputs.apk_sha256 }}"
+          APK_SIZE="${{ needs.build-android.outputs.apk_size_bytes }}"
+          AAB_NAME="${{ needs.build-android.outputs.aab_name }}"
+          AAB_SHA="${{ needs.build-android.outputs.aab_sha256 }}"
+          AAB_SIZE="${{ needs.build-android.outputs.aab_size_bytes }}"
 
           if [ "$WIN_SIGNED" = "true" ] && [ "$ANDROID_SIGNED" = "true" ]; then
             TITLE="Yusuo ${TAG}"
             BANNER="> **正式签名发行版**：Windows NSIS 安装包已通过 Authenticode 校验（Valid），Android release 包已通过 apksigner 校验。"
           elif [ "$ANDROID_SIGNED" = "true" ]; then
-            TITLE="Yusuo ${TAG}（Android 正式签名 / Windows 未签名）"
-            BANNER="> **部分签名发行**：Android release APK/AAB 已正式签名并通过 apksigner 校验；Windows NSIS 安装包当前尚未配置代码签名凭证（未签名）。"
+            TITLE="Yusuo ${TAG}（Android 正式签名 / Windows 清单抗量子签名）"
+            BANNER="> **Android 正式签名 + Windows 未做商业 Authenticode**：Android release APK/AAB 已通过 apksigner 校验；Windows 安装包未购买商业 Authenticode 证书（SmartScreen 可能提示未知发布者，点击「更多信息 → 仍要运行」即可安装）。"
           elif [ "$WIN_SIGNED" = "true" ]; then
             TITLE="Yusuo ${TAG}（Windows 正式签名 / Android 预览）"
             BANNER="> **部分签名发行**：Windows NSIS 安装包已正式签名；Android 附件为 debug 预览包。"
           else
             TITLE="Yusuo ${TAG}（未签名预览）"
-            BANNER="> **未签名预览发布**：Windows 与 Android 签名 Secrets 均未配置，附件为未签名 Windows 安装包与 Android debug 预览包。"
+            BANNER="> **未签名预览发布**：Windows 与 Android 商业/发布签名 Secrets 均未配置，附件为未签名 Windows 安装包与 Android debug 预览包。"
           fi
 
           {
@@ -378,7 +426,11 @@ jobs:
               echo "| Android (Play Bundle) | \`${AAB_NAME}\` | ${AAB_SIZE} B | \`${AAB_SHA}\` |"
             fi
             echo ""
-            echo "\`SHA256SUMS\` 同时作为附件提供，建议安装前核验校验和。"
+            if [ "$PQC_SIGNED" = "true" ]; then
+              echo "\`SHA256SUMS\` 与抗量子混合签名 \`SHA256SUMS.yusuo-sig.json\`（**Ed25519 + FIPS 204 ML-DSA-65**）已同时提供，安装前可用 \`release_sign verify\` 离线验真。"
+            else
+              echo "\`SHA256SUMS\` 同时作为附件提供，建议安装前核验校验和。"
+            fi
           } > release-notes.md
 
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
@@ -387,8 +439,8 @@ jobs:
       - name: Create or update GitHub Release
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ steps.meta.outputs.tag }}
-          name: ${{ steps.meta.outputs.title }}
+          tag_name: ${{ steps.notes.outputs.tag }}
+          name: ${{ steps.notes.outputs.title }}
           body_path: release-notes.md
           prerelease: false
           files: dist-all/*
