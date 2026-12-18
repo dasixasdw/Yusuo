@@ -3,7 +3,7 @@
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
 > `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备安全区密钥迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
-> 后续已追加 **量子保险箱服务端授权 broker** 与 **本地 API 混合签名能力令牌**（第五节表格保留最初审计状态，最新状态以第八、九节为准）。
+> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌** 与 **E2EE/沙箱失败关闭加固**（第五节表格保留最初审计状态，最新状态以第八至十一节为准）。
 
 ## 一、推进背景与审计发现
 
@@ -140,7 +140,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
 | #6 本地 API 抗量子能力令牌 | **部分完成** | 后续增量已实现进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope 强制、实时撤销、CLI 签发/列表/撤销/离线自验签；尚未接入 Tauri 授权弹窗、平台 Keystore 持久签发密钥、插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
 | Remote-SSH（VS Code / Cursor） | 未本轮验收 | 仅有既有 `sandbox proxy` 入口；不等同于真实远端产品成功接入 |
-| 可选 E2EE（Sender Keys） | 未完成 | 未实现混合 KEM 信封、消息/附件 AES-GCM、成员变动轮换、与群沙箱互斥的服务端强制校验 |
+| 可选 E2EE（Sender Keys） | **未交付，但已改为失败关闭** | 客户端加密协议、Sender Keys/KEM 信封/成员轮换仍未实现；已拒绝新建 `e2ee_enabled=true` 群并禁止向历史 E2EE 行发送任何明文或终端命令，沙箱访问也拒绝；详见第十节 |
 | 用户层 `peer_cache` 三级 P2P QUIC | **未完成** | 未新增 Rust `peer_cache` Schema/缓存逻辑、mDNS 隐私指纹、STUN 信令端点、`quinn` 直连握手/文件流或 2 秒服务端降级；无 500 MB 断网秒传验收 |
 
 ## 六、建议的下一增量（按安全依赖优先）
@@ -232,3 +232,42 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 - 尚未实现 Tauri 首次授权弹窗/设置页管理（当前由 Owner 通过本地管理 API 或 CLI 签发），插件签名生态未做。
 - 离线自验签不能证明令牌尚未被本机撤销；只有持有最新 SQLite 状态的本地 HTTP 中间件实时撤销校验才能。SSE/审计/能力管理接口保持 Owner-only，未为能力令牌开放。
 - 状态为“#6 后端核心与 CLI 部分完成”，不宣称完整 Stage 9 或 UI 验收已完成。
+
+## 十、后续增量：E2EE 与群沙箱失败关闭加固（2026-12-18）
+
+### 1. 修复的虚假安全行为
+
+审计确认此前只在发送消息时把 `e2ee_enabled` 当“跳过审核/预览”的隐私提示，普通 `content` 仍原样写入 PostgreSQL 与 `sync_events`，且 `create_group_conversation(e2ee_enabled=true)` 可以创建这样的群。这不是端到端加密，不能向用户展示为已加密。
+
+- 新增错误码 `CHAT_E2EE_PROTOCOL_UNAVAILABLE`（HTTP 503）。在 Sender Keys/AES-GCM 客户端密文协议尚未交付前：
+  - `POST /v1/conversations/groups` 携带 `e2ee_enabled=true` 直接拒绝，不创建伪装为加密的群；
+  - 对升级前可能存在的 `e2ee_enabled=true` 历史行，`send_message` 在审核、链接抓取、终端命令分派与任何消息写入之前直接拒绝；普通文本与 `/terminal` 都不会降级为明文；
+  - 历史标 flag 行仍可读取既有记录，但新消息计数严格为 0。
+- 沙箱互斥由“仅 `enable` 入口/终端指令检查”加固为：
+  - `enable` 在行锁 `SELECT ... FOR UPDATE` 后以最新会话状态检查 E2EE，再执行容量 preflight/写入；
+  - `_load_enabled_sandbox` 每次读取/操作沙箱都检查所属会话 E2EE；
+  - `ensure_running` 把 E2EE 检查移到 RUNNING 容器快捷返回之前，历史 running 容器也不能绕过；
+  - 历史同时存在 E2EE 标记与 RUNNING 沙箱记录时，enable/files/exec 全是 `409 SANDBOX_E2EE_CONFLICT`，不启动容器、不执行命令、不改写原状态。
+
+### 2. 验证
+
+- 新增 `tests/test_stage9_e2ee_guards.py`：新建 E2EE 群 503；直接构造历史 E2EE 行后文本与 `/terminal` 均 503、无消息/无命令副作用；遗留 RUNNING 沙箱 records 的 enable/files/exec 全部 409；最终消息数 0、容器 ID 未改变。
+- 更新原 SSRF 测试：E2EE 群创建被 503 拒绝且外发 URL 计数不增加。
+- 服务端全量：**48 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**。
+
+### 3. 边界
+
+- 这是一次**安全失败关闭加固，不是 E2EE 功能交付**：没有实现 X25519 + ML-KEM-768 两两信封、Sender Keys 生成/分发、AES-256-GCM 消息/附件加密、nonce/AAD 绑定、成员变更加密轮换、设备吊销广播或客户端本地明文视图。
+- 因此 Stage 9 可选 E2EE 仍未交付；当前只是保证未交付时**不得把明文冒充 E2EE**，不宣称已具备端到端加密。
+
+## 十一、openHiTLS / PQCP 上游可行性核查（只读，不伪造成果）
+
+为继续推进锁定栈，本轮将公开源码浅克隆到已忽略的 `target/stage9-research` 研究目录（不进入提交）并核查：
+
+- openHiTLS `HEAD = 2f630257deb6b94dcd3f213742b17f609b8ec2ed`（2026-12-18）。
+- PQCP `HEAD = 168d5a940350b77bdd906591c1f276a842c1a406`（2026-09-24）。
+- openHiTLS `include/tls/hitls_crypt_type.h` 当前 NamedGroup 仅列出 `HITLS_HYBRID_X25519_MLKEM768 = 4588` 等标准混合组；对源码检索 **未发现 PolarLAC 接入 TLS 1.3 NamedGroup/KeyShare 的实现**。
+- PQCP 的 PolarLAC 当前是 openHiTLS **KEM provider**（`PQCP_LAC2_Gen/Encaps/Decaps` 等与 `CRYPT_EAL_ProviderLoad` 加载面）；`build_pqcp.sh --enable polarlac` 编译 provider，并不会自动产生 TLS ClientHello 的 `X25519 + Polar-LAC` 混合组。其 README 还明确标注为实验性软件、不建议生产使用。
+- 上游存在 Windows MinGW 构建路径，但受限于上述 TLS 组缺口，**本轮没有把普通 TLS/仅 MLKEM768 代理冒充成 `:8443 X25519 + Polar-LAC` 网关**，也没有伪称 Wireshark 抓到 Polar-LAC。规范目标若继续坚持该私有实验组，需要额外开发并安全审计 openHiTLS/PQCP 的 TLS KeyShare、HKDF 组合、证书/密钥调度与互操作测试，属于尚未启动的实质性研发，不能由部署配置替代。
+
+因此 Stage 9 出口验收的 `:8443 X25519 + Polar-LAC`、Wireshark 抓包、500 MB 断外网局域网 QUIC、VS Code Remote-SSH 真实接入仍全部保留为未完成边界。

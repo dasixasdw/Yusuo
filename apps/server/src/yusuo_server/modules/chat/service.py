@@ -621,6 +621,14 @@ class ChatService:
         payload: CreateGroupConversationRequest,
     ) -> ConversationResponse:
         """创建群组会话并原子落盘 sync_events 通知所有初始成员。"""
+        if payload.e2ee_enabled:
+            # SECURITY: 客户端 Sender Keys 协议尚未实现前不得创建标记为 E2EE 的会话，
+            # 否则普通明文消息可能被错误展示为端到端加密。
+            raise AppError(
+                code=ErrorCode.E2EE_PROTOCOL_UNAVAILABLE,
+                message="端到端加密客户端协议尚未交付，暂不能创建 E2EE 群；普通群不受影响",
+                status_code=503,
+            )
         unique_members = [uid for uid in dict.fromkeys(payload.member_ids) if uid != owner_id]
         if unique_members:
             existing_users = list(
@@ -1450,6 +1458,14 @@ class ChatService:
         if conv_preview_check.dissolved_at is not None:
             raise AppError(
                 code=ErrorCode.CONFLICT, message="该群组已解散，禁止继续发言", status_code=409
+            )
+        if conv_preview_check.e2ee_enabled:
+            # SECURITY: E2EE 标记只能承载客户端加密后的密文协议；当前没有该协议，
+            # 必须在审核/预览/终端命令/消息落库之前失败关闭，绝不把调用方 content 当作密文或明文发送。
+            raise AppError(
+                code=ErrorCode.E2EE_PROTOCOL_UNAVAILABLE,
+                message="端到端加密消息协议尚未交付，该 E2EE 会话暂不允许发送任何新消息（不会降级为明文）",
+                status_code=503,
             )
 
         if payload.msg_type == MessageType.TEXT and not (

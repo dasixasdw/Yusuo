@@ -1,5 +1,7 @@
 # 02-01 传输层双抗量子 TLS 1.3 网关与算法切换规范
 
+> **上游核查（2026-12-18）**：公开 openHiTLS HEAD（`2f630257…`）的 TLS NamedGroup 尚无 PolarLAC，PQCP 当前仅提供实验性 KEM provider，`build_pqcp.sh --enable polarlac` 不等同于 TLS 1.3 混合组已可用。本文 `:8443 X25519 + Polar-LAC` 仍是目标规格，尚未实现或验收；不得用普通 TLS 代理冒充。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) 第十一节。
+
 ## 一、定位与设计目标
 
 Yusuo 在传输层同时提供**工业标准化抗量子通道**与**国产实验抗量子通道**，既保障开箱即用的跨网络兼容性，又支持在客户端与服务端之间实测并运行 **`X25519 + Polar-LAC`** 混合抗量子 TLS 1.3：

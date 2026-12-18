@@ -368,6 +368,21 @@ class SandboxService:
                 message="仅群主可为群组开启 5 GB 远程沙箱",
                 status_code=403,
             )
+        # SECURITY: 在 PostgreSQL 上锁定会话行，再以锁定后最新 E2EE 状态执行准入，
+        # 避免未来 E2EE 切换接口与 enable 并发造成“已加密群仍创建明文沙箱”的竞态。
+        await self._session.rollback()
+        conv = (
+            await self._session.execute(
+                select(Conversation)
+                .where(Conversation.id == group_id)
+                .with_for_update()
+                .execution_options(populate_existing=True)
+            )
+        ).scalar_one_or_none()
+        if conv is None or conv.type != ConversationType.GROUP.value:
+            raise AppError(code=ErrorCode.NOT_FOUND, message="目标群组不存在", status_code=404)
+        if conv.dissolved_at is not None:
+            raise AppError(code=ErrorCode.CONFLICT, message="该群组已解散", status_code=409)
         # SECURITY: E2EE 群与云端沙箱严格互斥，先于任何数据库写入直接拒绝。
         if conv.e2ee_enabled:
             raise AppError(
@@ -987,7 +1002,13 @@ class SandboxService:
         self, group_id: uuid.UUID, user_id: uuid.UUID
     ) -> tuple[ConversationMember, GroupSandbox]:
         """校验调用者为活跃群成员且该群沙箱已开启（非 disabled）。"""
-        _, member = await self._load_group_and_member(group_id, user_id)
+        conv, member = await self._load_group_and_member(group_id, user_id)
+        if conv.e2ee_enabled:
+            raise AppError(
+                code=ErrorCode.SANDBOX_E2EE_CONFLICT,
+                message="E2EE 群组不能访问云端沙箱或明文工作区快照",
+                status_code=409,
+            )
         record = await self._session.get(GroupSandbox, group_id)
         if record is None or record.status == SandboxStatus.DISABLED.value:
             raise AppError(
@@ -997,8 +1018,6 @@ class SandboxService:
 
     async def ensure_running(self, record: GroupSandbox) -> str:
         """返回运行中的容器 ID；冷启动前实时预检并从 COS 流式恢复快照。"""
-        if record.status == SandboxStatus.RUNNING.value and record.container_id:
-            return record.container_id
         if record.status == SandboxStatus.DISABLED.value:
             raise AppError(
                 code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
@@ -1010,6 +1029,14 @@ class SandboxService:
                 status_code=403,
             )
         conv = await self._session.get(Conversation, record.group_id)
+        if conv is not None and conv.e2ee_enabled:
+            raise AppError(
+                code=ErrorCode.SANDBOX_E2EE_CONFLICT,
+                message="E2EE 群组不能启动或访问云端沙箱",
+                status_code=409,
+            )
+        if record.status == SandboxStatus.RUNNING.value and record.container_id:
+            return record.container_id
         if conv is not None:
             preflight = await self._build_preflight(conv)
             if not preflight.allowed:

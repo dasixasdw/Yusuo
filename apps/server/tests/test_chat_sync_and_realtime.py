@@ -325,24 +325,16 @@ async def test_ssrf_link_preview_blocks_private_loopback_metadata_and_redirects(
             assert preview["title"] == "语梭抗量子通信架构"
             assert preview["description"] == "轻量高密度多端协同"
 
-            # 4) E2EE 加密群：即使含合法公网链接也绝不触发服务端抓取
+            # 4) E2EE 协议尚未交付：不允许创建“看似已加密”的新群，更不会把明文降级发送。
             e2ee_grp = await client.post(
                 "/v1/conversations/groups",
                 headers=headers,
                 json={"title": "端到端密群", "e2ee_enabled": True},
             )
-            e2ee_id = e2ee_grp.json()["id"]
+            assert e2ee_grp.status_code == 503
+            assert e2ee_grp.json()["code"] == "CHAT_E2EE_PROTOCOL_UNAVAILABLE"
             outbound_before = len(outbound_urls)
-            e2ee_msg = await client.post(
-                f"/v1/conversations/{e2ee_id}/messages",
-                headers=headers,
-                json={
-                    "client_msg_id": "ssrf-e2ee-0001",
-                    "content": "密文里含 https://public-docs.example.com/new-page",
-                },
-            )
-            assert e2ee_msg.status_code == 201
-            assert e2ee_msg.json()["link_preview"] is None
+            # 再验证不存在可被传入的 e2ee 群数据库记录：本路径连群都没创建，更不会外发 SSRF。
             assert len(outbound_urls) == outbound_before
 
 
