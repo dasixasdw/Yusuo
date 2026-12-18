@@ -1,7 +1,7 @@
 {
   "repository": "dasixasdw/Yusuo",
   "source": "github_release",
-  "synced_at": "2026-12-19T04:20:30+08:00",
+  "synced_at": "2026-12-19T04:26:22+08:00",
   "has_release": true,
   "tag_name": "v1.1.3",
   "release_name": "Yusuo v1.1.3（Android 正式签名 / Windows 清单抗量子签名）",
@@ -19,6 +19,11 @@
     "platform": null
   },
   "recent_tags": [
+    {
+      "name": "v1.1.5",
+      "commit_sha": "a1495df",
+      "url": "https://github.com/dasixasdw/Yusuo/releases/tag/v1.1.5"
+    },
     {
       "name": "v1.1.4",
       "commit_sha": "5ed2c31",
