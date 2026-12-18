@@ -1,0 +1,731 @@
+{
+  "schema": "yusuo.stage8.real-acceptance.v1",
+  "started_at": "2026-12-18T06:48:52+00:00",
+  "finished_at": "2026-12-18T06:50:08+00:00",
+  "base_url": "http://127.0.0.1:18000",
+  "environment": {
+    "hostname": "VM-0-17-ubuntu",
+    "kernel": "6.8.0-151-generic",
+    "arch": "x86_64",
+    "repo_commit": "1c58596f43a0a7590e81729b6da019479d4d0828",
+    "repo_status": "",
+    "docker_server": "29.1.3",
+    "postgres": "PostgreSQL 17.12 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+    "storage_backend": "local_fs",
+    "cos_bucket_configured": false,
+    "sandbox_network": "yusuo-sandbox-net",
+    "firewall_service": "active",
+    "firewall_enabled": "enabled",
+    "docker_user_rules": [
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 169.254.0.0/16 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 100.64.0.0/10 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 192.168.0.0/16 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 172.16.0.0/12 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 10.0.0.0/8 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 169.254.169.254/32 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -d 127.0.0.0/8 -j DROP",
+      "-A DOCKER-USER -s 172.19.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+    ],
+    "host_mem_total_mb": 3723.2,
+    "host_mem_available_mb_before": 2443.7
+  },
+  "result": "passed",
+  "summary": {
+    "total": 32,
+    "passed": 32,
+    "failed": 0,
+    "failed_ids": []
+  },
+  "scope_notes": [
+    "真实远程 Linux 主机、真实 PostgreSQL 17、真实 Docker Engine 与真实沙箱容器；不是 ASGI in-process 测试。",
+    "存储网关使用 LocalDiskStorageGateway（YUSUO_COS_BUCKET 为空）；本轮没有连接真实腾讯云 COS。快照/分片/附件路径均为真实磁盘与 API，不是 Fake 对象。",
+    "Rust CLI/桌面端 UI 不在本远程主机验收范围内；tmux 结对由真实 WebSocket PTY + 真实 Docker 容器内 tmux 验证。",
+    "ML-DSA-65 验签在 Stage 8 仍是 Stage 2 结构占位；真实 openHiTLS 属于 Stage 9。"
+  ],
+  "cleanup": {
+    "workspace_removed": true,
+    "sandbox_force_stopped": true,
+    "storage_contains_snapshot_object": true
+  },
+  "checks": [
+    {
+      "id": "environment.inspect",
+      "title": "采集远程主机、数据库、代码和防火墙基线",
+      "ok": true,
+      "evidence": {
+        "hostname": "VM-0-17-ubuntu",
+        "kernel": "6.8.0-151-generic",
+        "arch": "x86_64",
+        "repo_commit": "1c58596f43a0a7590e81729b6da019479d4d0828",
+        "repo_status": "",
+        "docker_server": "29.1.3",
+        "postgres": "PostgreSQL 17.12 on x86_64-pc-linux-musl, compiled by gcc (Alpine 15.2.0) 15.2.0, 64-bit",
+        "storage_backend": "local_fs",
+        "cos_bucket_configured": false,
+        "sandbox_network": "yusuo-sandbox-net",
+        "firewall_service": "active",
+        "firewall_enabled": "enabled",
+        "docker_user_rules": [
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 169.254.0.0/16 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 100.64.0.0/10 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 192.168.0.0/16 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 172.16.0.0/12 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 10.0.0.0/8 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 169.254.169.254/32 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -d 127.0.0.0/8 -j DROP",
+          "-A DOCKER-USER -s 172.19.0.0/16 -m conntrack --ctstate RELATED,ESTABLISHED -j ACCEPT"
+        ],
+        "host_mem_total_mb": 3723.2,
+        "host_mem_available_mb_before": 2443.7
+      },
+      "duration_ms": 110
+    },
+    {
+      "id": "runtime.probes",
+      "title": "真实 API / PostgreSQL / 调度器均健康，生产环境关闭文档入口",
+      "ok": true,
+      "evidence": {
+        "healthz": {
+          "status": "ok",
+          "version": "0.1.0-stage8-real-1c58596"
+        },
+        "readyz": {
+          "status": "ready",
+          "version": "0.1.0-stage8-real-1c58596",
+          "checks": {
+            "database": true,
+            "storage": true,
+            "scheduler": true
+          }
+        },
+        "production_docs_hidden": true
+      },
+      "duration_ms": 10
+    },
+    {
+      "id": "auth.bootstrap_admin",
+      "title": "默认超管首次登录、强制改密与超管鉴权",
+      "ok": true,
+      "evidence": {
+        "user_id": "01a287e8-e7cd-70b3-88b1-75d2be045558",
+        "initial_password_was_used": true,
+        "forced_change_completed": true,
+        "admin_list_ok": true
+      },
+      "duration_ms": 400
+    },
+    {
+      "id": "auth.owner",
+      "title": "真实 PostgreSQL 注册并签发普通用户 15 分钟令牌",
+      "ok": true,
+      "evidence": {
+        "user_id": "01a287e9-2355-7336-8582-5e01fa07ffc1",
+        "username": "s8accept_4b8f9f03a9"
+      },
+      "duration_ms": 209
+    },
+    {
+      "id": "group.create",
+      "title": "创建验收群并确认群主身份",
+      "ok": true,
+      "evidence": {
+        "id": "01a287e9-23ca-7102-bcb1-612c642cc87b",
+        "my_role": "owner",
+        "title": "Stage 8 Real Environment Acceptance"
+      },
+      "duration_ms": 26
+    },
+    {
+      "id": "auth.admin_endpoint_denies_owner",
+      "title": "普通成员不能调用超管沙箱接口",
+      "ok": true,
+      "evidence": {
+        "http": 403
+      },
+      "duration_ms": 5
+    },
+    {
+      "id": "preflight.baseline_and_real_memory",
+      "title": "预检读取真实宿主 MemAvailable 并返回三维指标",
+      "ok": true,
+      "evidence": {
+        "response": {
+          "allowed": true,
+          "level": "ok",
+          "reason_code": "OK",
+          "message": "三维容量评估通过，可开启 5 GB 群组沙箱。",
+          "metrics": {
+            "group_quota_gb": 5.0,
+            "bucket_total_gb": 1.0,
+            "bucket_used_gb": 0.0,
+            "bucket_usage_pct": 0.0,
+            "host_disk_free_gb": 17.94,
+            "active_sandboxes": 0,
+            "max_active_sandboxes": 3,
+            "available_memory_mb": 2444.8
+          }
+        },
+        "host_mem_total_mb": 3723.2,
+        "host_mem_available_mb": 2444.8
+      },
+      "duration_ms": 14
+    },
+    {
+      "id": "preflight.bucket_86_percent",
+      "title": "真实用量扫描到 86.0% 水位时 preflight 与 enable 均拒绝并给出诊断",
+      "ok": true,
+      "evidence": {
+        "pressure_file_bytes": 923417968,
+        "preflight": {
+          "allowed": false,
+          "level": "rejected",
+          "reason_code": "BUCKET_USAGE_CRITICAL",
+          "message": "对象存储桶已用 86.0%，达到 85% 保护阈值；请清理闲置大文件或扩容后再开启群组沙箱。",
+          "metrics": {
+            "group_quota_gb": 5.0,
+            "bucket_total_gb": 1.0,
+            "bucket_used_gb": 0.86,
+            "bucket_usage_pct": 86.0,
+            "host_disk_free_gb": 17.94,
+            "active_sandboxes": 0,
+            "max_active_sandboxes": 3,
+            "available_memory_mb": 2444.8
+          }
+        },
+        "enable_http": 409,
+        "enable_code": "SANDBOX_CAPACITY_REJECTED",
+        "enable_details": {
+          "reason_code": "BUCKET_USAGE_CRITICAL",
+          "group_quota_gb": 5.0,
+          "bucket_total_gb": 1.0,
+          "bucket_used_gb": 0.86,
+          "bucket_usage_pct": 86.0,
+          "host_disk_free_gb": 17.94,
+          "active_sandboxes": 0,
+          "max_active_sandboxes": 3,
+          "available_memory_mb": 2444.8
+        }
+      },
+      "duration_ms": 19
+    },
+    {
+      "id": "preflight.recovers_after_cleanup",
+      "title": "释放模拟水位后预检恢复放行",
+      "ok": true,
+      "evidence": {
+        "allowed": true,
+        "level": "ok",
+        "reason_code": "OK",
+        "message": "三维容量评估通过，可开启 5 GB 群组沙箱。",
+        "metrics": {
+          "group_quota_gb": 5.0,
+          "bucket_total_gb": 1.0,
+          "bucket_used_gb": 0.0,
+          "bucket_usage_pct": 0.0,
+          "host_disk_free_gb": 17.94,
+          "active_sandboxes": 0,
+          "max_active_sandboxes": 3,
+          "available_memory_mb": 2444.8
+        }
+      },
+      "duration_ms": 9
+    },
+    {
+      "id": "sandbox.enable",
+      "title": "真实 Docker Runner 可用，群主开启 5 GiB 沙箱后状态为 sleeping",
+      "ok": true,
+      "evidence": {
+        "enabled": true,
+        "status": "sleeping",
+        "quota_bytes": 5368709120,
+        "used_bytes": 0,
+        "runner_available": true,
+        "egress_policy": "public"
+      },
+      "duration_ms": 60
+    },
+    {
+      "id": "sandbox.cold_start_real_docker",
+      "title": "沙箱 POST /exec 真正创建并进入运行中的 Docker 容器",
+      "ok": true,
+      "evidence": {
+        "exec": {
+          "exit_code": 0,
+          "stdout": "STAGE8_BOOT_6c112625\n",
+          "stderr": "",
+          "duration_ms": 54,
+          "status": "completed"
+        },
+        "status": {
+          "status": "running",
+          "container_id": "af1406c624bd1bbca093363c9a6161374948787553d44dc9cebfc22aad84119b",
+          "used_bytes": 0,
+          "reserved_bytes": 0,
+          "runner_available": true,
+          "egress_policy": "public"
+        }
+      },
+      "duration_ms": 425
+    },
+    {
+      "id": "sandbox.hardening_flags",
+      "title": "真实运行容器满足只读根、降权、资源上限、无端口/无凭据/Docker Socket",
+      "ok": true,
+      "evidence": {
+        "container_name": "/yusuo-sbx-01a287e923ca",
+        "image": "yusuo-sandbox:base",
+        "user": "1000:1000",
+        "init": true,
+        "read_only_rootfs": true,
+        "cap_drop": [
+          "ALL"
+        ],
+        "security_opt": [
+          "no-new-privileges:true"
+        ],
+        "privileged": false,
+        "nano_cpus": 500000000,
+        "memory_bytes": 536870912,
+        "memory_swap_bytes": 536870912,
+        "pids_limit": 128,
+        "network_mode": "yusuo-sandbox-net",
+        "networks": [
+          "yusuo-sandbox-net"
+        ],
+        "port_bindings": {},
+        "tmpfs": {
+          "/tmp": "rw,noexec,nosuid,size=256m"
+        },
+        "workspace_mount": {
+          "type": "bind",
+          "source": "/var/lib/yusuo/sandboxes/01a287e923ca/workspace",
+          "destination": "/workspace"
+        },
+        "container_env_names": [
+          "DEBIAN_FRONTEND",
+          "LANG",
+          "LC_ALL",
+          "PATH"
+        ],
+        "docker_sock_mounted": false
+      },
+      "duration_ms": 14
+    },
+    {
+      "id": "sandbox.filtered_ext4_5gib",
+      "title": "真实沙箱 /workspace 为 5 GiB ext4 环回文件系统硬封顶",
+      "ok": true,
+      "evidence": {
+        "source": "/var/lib/yusuo/sandboxes/01a287e923ca/workspace",
+        "fstype": "ext4",
+        "backing_image_bytes": 5368709120,
+        "statvfs_total_bytes": 5196382208,
+        "statvfs_total_gib": 4.84,
+        "docker_df": "/dev/loop0     ext4 5196382208 24576 4911144960   1% /workspace",
+        "host_free_gb_before": 17.87
+      },
+      "duration_ms": 56
+    },
+    {
+      "id": "egress.public_https_allowed",
+      "title": "沙箱默认可通过公网 HTTPS 出网",
+      "ok": true,
+      "evidence": {
+        "rc": 0,
+        "http_code": 200,
+        "curl_exit": 0,
+        "elapsed_s": 0.577,
+        "raw": "200|0|0.576868",
+        "stderr": ""
+      },
+      "duration_ms": 642
+    },
+    {
+      "id": "egress.public_git_clone_allowed",
+      "title": "沙箱内真实 git clone 公网仓库成功",
+      "ok": true,
+      "evidence": {
+        "clone_url": "https://github.com/octocat/Hello-World.git",
+        "http_version": "HTTP/1.1",
+        "head": "7fd1a60",
+        "rc": 0,
+        "attempts": [
+          {
+            "attempt": 1,
+            "rc": 0,
+            "stderr_tail": ""
+          }
+        ]
+      },
+      "duration_ms": 1358
+    },
+    {
+      "id": "isolation.cloud_metadata_blocked",
+      "title": "AWS 与腾讯云真实元数据地址/域名均被防火墙阻断",
+      "ok": true,
+      "evidence": {
+        "aws_imds_169.254.169.254": {
+          "rc": 28,
+          "http_code": 0,
+          "curl_exit": 28,
+          "elapsed_s": 4.001,
+          "raw": "000|28|4.000738",
+          "stderr": "curl: (28) Connection timed out after 4000 milliseconds"
+        },
+        "link_local_169.254.0.23": {
+          "rc": 28,
+          "http_code": 0,
+          "curl_exit": 28,
+          "elapsed_s": 4.0,
+          "raw": "000|28|4.000451",
+          "stderr": "curl: (28) Connection timed out after 4000 milliseconds"
+        },
+        "tencent_metadata_dns": {
+          "rc": 28,
+          "http_code": 0,
+          "curl_exit": 28,
+          "elapsed_s": 4.001,
+          "raw": "000|28|4.001012",
+          "stderr": "curl: (28) Connection timed out after 4000 milliseconds"
+        }
+      },
+      "duration_ms": 12192
+    },
+    {
+      "id": "isolation.private_and_host_ports_blocked",
+      "title": "真实 Docker 网关、宿主机端口、回环地址均不可达",
+      "ok": true,
+      "evidence": {
+        "docker_gateway": "172.19.0.1",
+        "probes": {
+          "gateway_172.19.0.1_8000": {
+            "rc": 28,
+            "http_code": 0,
+            "curl_exit": 28,
+            "elapsed_s": 3.002,
+            "raw": "000|28|3.001531",
+            "stderr": "curl: (28) Connection timed out after 3001 milliseconds"
+          },
+          "gateway_172.19.0.1_8443": {
+            "rc": 28,
+            "http_code": 0,
+            "curl_exit": 28,
+            "elapsed_s": 3.001,
+            "raw": "000|28|3.001160",
+            "stderr": "curl: (28) Connection timed out after 3001 milliseconds"
+          },
+          "gateway_172.19.0.1_5432": {
+            "rc": 7,
+            "http_code": 0,
+            "curl_exit": 7,
+            "elapsed_s": 0.0,
+            "raw": "000|7|0.000166",
+            "stderr": "curl: (7) Failed to connect to 172.19.0.1 port 5432 after 0 ms: Couldn't connect to server"
+          },
+          "gateway_172.19.0.1_2019": {
+            "rc": 7,
+            "http_code": 0,
+            "curl_exit": 7,
+            "elapsed_s": 0.0,
+            "raw": "000|7|0.000183",
+            "stderr": "curl: (7) Failed to connect to 172.19.0.1 port 2019 after 0 ms: Couldn't connect to server"
+          },
+          "gateway_172.19.0.1_18000": {
+            "rc": 7,
+            "http_code": 0,
+            "curl_exit": 7,
+            "elapsed_s": 0.0,
+            "raw": "000|7|0.000175",
+            "stderr": "curl: (7) Failed to connect to 172.19.0.1 port 18000 after 0 ms: Couldn't connect to server"
+          }
+        },
+        "container_loopback_5432": {
+          "rc": 7,
+          "http_code": 0,
+          "curl_exit": 7,
+          "elapsed_s": 0.0,
+          "raw": "000|7|0.000180",
+          "stderr": "curl: (7) Failed to connect to 127.0.0.1 port 5432 after 0 ms: Couldn't connect to server"
+        }
+      },
+      "duration_ms": 6417
+    },
+    {
+      "id": "resource.disk_5gib_enospc",
+      "title": "容器内 dd 写 6000MiB 在 5 GiB 边界报 ENOSPC，清理后释放",
+      "ok": true,
+      "evidence": {
+        "command": "dd if=/dev/zero of=/workspace/stage8-quota-test.bin bs=1M count=6000 status=none",
+        "rc": 1,
+        "stderr_tail": "dd: error writing '/workspace/stage8-quota-test.bin': No space left on device\n",
+        "df_before": "24576 4911144960",
+        "df_at_enospc": "4911169536     0",
+        "df_after_cleanup": "24576 4911144960",
+        "host_free_gb_before": 17.87,
+        "host_free_gb_after": 13.3
+      },
+      "duration_ms": 34564
+    },
+    {
+      "id": "resource.pids_limit_128",
+      "title": "Fork bomb 被 pids-limit=128 截停，容器和 API 仍存活",
+      "ok": true,
+      "evidence": {
+        "pids_limit": 128,
+        "fork_limit_errno": 11,
+        "output": "FORK_LIMIT_ERRNO 11\nPARENT_FORKED 124",
+        "recovered_after_seconds": 0.08,
+        "pids_after_recovery": 5,
+        "container_running": true,
+        "api_alive": true
+      },
+      "duration_ms": 2214
+    },
+    {
+      "id": "terminal.slash_card",
+      "title": "真实 /terminal 消息落成 terminal_exec 卡片、执行成功且 client_msg_id 幂等",
+      "ok": true,
+      "evidence": {
+        "message_id": "01a287ea-0677-7018-8e8e-84140e91396c",
+        "msg_type": "terminal_exec",
+        "card": {
+          "command": "printf 'STAGE8_CARD_d37b6409\\n'",
+          "status": "completed",
+          "stdout": "STAGE8_CARD_d37b6409\n",
+          "stderr": "",
+          "exit_code": 0,
+          "duration_ms": 58,
+          "truncated": false,
+          "log_id": "01a287ea-067a-73d9-ab29-0b5e35a17bd1"
+        },
+        "idempotent_replay_same_id": true
+      },
+      "duration_ms": 95
+    },
+    {
+      "id": "terminal.realtime_ws_stream",
+      "title": "真实 WebSocket 收到 sandbox.exec_chunk 流式帧与 sandbox.exec_done 终态帧",
+      "ok": true,
+      "evidence": {
+        "ws_ticket_type": "/v1/ws",
+        "pong_received": true,
+        "frame_types": [
+          "message.new",
+          "sandbox.exec_chunk",
+          "sandbox.exec_chunk",
+          "sandbox.exec_done"
+        ],
+        "chunks_concatenated_prefix": "STAGE8_REALTIME_0effcc02_STREAM_DONE\n",
+        "done": {
+          "exit_code": 0,
+          "duration_ms": 1063,
+          "truncated": false,
+          "status": "completed"
+        }
+      },
+      "duration_ms": 1131
+    },
+    {
+      "id": "files.single_upload_and_real_disk_list",
+      "title": "真实单次上传落盘到沙箱 ext4，GET 目录可见真实字节数",
+      "ok": true,
+      "evidence": {
+        "presign_strategy": "single",
+        "uploaded": {
+          "path": "/workspace/acceptance/hello.txt",
+          "size_bytes": 34,
+          "file_id": "01a287ea-0b3f-7220-bc0a-8301d7f626ed"
+        },
+        "listing": {
+          "path": "/workspace/acceptance",
+          "items": [
+            {
+              "name": "hello.txt",
+              "path": "/workspace/acceptance/hello.txt",
+              "is_dir": false,
+              "size_bytes": 34
+            }
+          ]
+        }
+      },
+      "duration_ms": 362
+    },
+    {
+      "id": "files.download_and_signed_hmac",
+      "title": "真实字节下载一致；15 分钟签名 URL 可用，篡改签名返回 403",
+      "ok": true,
+      "evidence": {
+        "direct_download_bytes": 34,
+        "signed_url_path": "/v1/groups/01a287e9-23ca-7102-bcb1-612c642cc87b/sandbox/files/signed-download",
+        "signed_download_bytes": 34,
+        "signed_expires_in_seconds": 900,
+        "tampered_signature_http": 403
+      },
+      "duration_ms": 182
+    },
+    {
+      "id": "files.path_traversal_rejected",
+      "title": "工作区上传与预签名均拒绝 .. 路径穿越",
+      "ok": true,
+      "evidence": {
+        "base64_upload_traversal_http": 400,
+        "presign_traversal_http": 400
+      },
+      "duration_ms": 23
+    },
+    {
+      "id": "files.multipart_resume_and_integrity",
+      "title": "9 MiB 文件两片真实上传、断点进度可查、合并后下载 SHA-256 一致",
+      "ok": true,
+      "evidence": {
+        "file_id": "01a287ea-0d95-72bb-83e5-ab708d1174e9",
+        "blob_bytes": 8400953,
+        "parts_uploaded_after_resume": [
+          1,
+          2
+        ],
+        "status_after_part1": {
+          "file_id": "01a287ea-0d95-72bb-83e5-ab708d1174e9",
+          "status": "pending",
+          "path": "/workspace/acceptance/multipart.bin",
+          "upload_strategy": "multipart",
+          "size_bytes": 8400953,
+          "uploaded_parts": [
+            1
+          ],
+          "total_uploaded_bytes": 8388608,
+          "expires_at": "2026-12-18T07:49:52.790902Z"
+        },
+        "complete_path": "/workspace/acceptance/multipart.bin",
+        "downloaded_sha256_matches": true,
+        "downloaded_bytes": 8400953
+      },
+      "duration_ms": 7988
+    },
+    {
+      "id": "files.chat_attachment_save_to_sandbox",
+      "title": "聊天附件经存储网关复制并真实落盘到沙箱工作区",
+      "ok": true,
+      "evidence": {
+        "attachment_id": "01a287ea-2ca8-703e-8acb-d2cb301b0902",
+        "saved_path": "/workspace/acceptance/brief.pdf",
+        "size_bytes": 35,
+        "downloaded_matches": true
+      },
+      "duration_ms": 402
+    },
+    {
+      "id": "terminal.tmux_pair_real_pty",
+      "title": "真实 WebSocket PTY 启动同一 tmux 会话，两个 --pair 客户端共享输入输出",
+      "ok": true,
+      "evidence": {
+        "session": "stage8pair_1cf7",
+        "first_client_executed": "STAGE8_PAIR_A_ee80ce",
+        "second_client_executed": "STAGE8_PAIR_B_12cf40",
+        "first_client_saw_second_client_output": true,
+        "tmux_attached_clients": 2,
+        "second_client_observed_tail": "\nSTAGE8_PAIR_A_ee80ce\r\nyusuo@yusuo-sbx-01a287e923ca\u001b(B:/workspace\u001b(B$ \r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n\r\n[stage8pai0:bash*                        \"yusuo-sbx-01a287e923c\" 06:50 18-Dec-26\u001b(Bprintf 'STAGE8_%s\\n' PAIR_B_12cf40\r\nSTAGE8_PAIR_B_12cf40\r\nyusuo@yusuo-sbx-01a287e923ca\u001b(B:/workspace\u001b(B$ "
+      },
+      "duration_ms": 2061
+    },
+    {
+      "id": "egress.admin_block_immediate",
+      "title": "超管 blocked 真正断开运行中容器网络：公网失败但 docker exec 可用",
+      "ok": true,
+      "evidence": {
+        "blocked_response": {
+          "status": "running",
+          "egress_policy": "blocked",
+          "container_id": "af1406c624bd1bbca093363c9a6161374948787553d44dc9cebfc22aad84119b"
+        },
+        "networks_after_block": [],
+        "public_probe": {
+          "rc": 6,
+          "http_code": 0,
+          "curl_exit": 6,
+          "elapsed_s": 0.0,
+          "raw": "000|6|0.000110",
+          "stderr": "curl: (6) Could not resolve host: example.com"
+        },
+        "local_exec_exit_code": 0
+      },
+      "duration_ms": 311
+    },
+    {
+      "id": "egress.admin_public_restore",
+      "title": "超管恢复 public 后重新接入沙箱网络且公网连通性恢复",
+      "ok": true,
+      "evidence": {
+        "restored_response": {
+          "status": "running",
+          "egress_policy": "public",
+          "container_id": "af1406c624bd1bbca093363c9a6161374948787553d44dc9cebfc22aad84119b"
+        },
+        "networks_after_restore": [
+          "yusuo-sandbox-net"
+        ],
+        "public_probe": {
+          "rc": 0,
+          "http_code": 200,
+          "curl_exit": 0,
+          "elapsed_s": 2.187,
+          "raw": "200|0|2.186880",
+          "stderr": ""
+        }
+      },
+      "duration_ms": 2906
+    },
+    {
+      "id": "snapshot.manual_stop_and_persist",
+      "title": "手动停止先导出 tar.zst 到存储网关，再删除容器并卸载 ext4 挂载",
+      "ok": true,
+      "evidence": {
+        "status": "sleeping",
+        "snapshot_key": "sandboxes/01a287e9-23ca-7102-bcb1-612c642cc87b/snapshot.tar.zst",
+        "used_bytes": 8401512,
+        "reserved_bytes": 0,
+        "container_removed": true,
+        "loop_mount_unmounted": true,
+        "local_workspace_image_removed": true,
+        "host_free_gb_before_stop": 13.3,
+        "host_free_gb_after_stop": 17.93,
+        "host_disk_reclaimed_gb": 4.63,
+        "storage_object_exists": true,
+        "storage_backend": "local_fs",
+        "snapshot_sha256": "3b56eadbf57366d36f429721998b7ddfd697f6f4506ffa82b55f7d8a5aa95c52"
+      },
+      "duration_ms": 646
+    },
+    {
+      "id": "snapshot.cold_restore_after_stop",
+      "title": "停止后本地容器/挂载/镜像均已删除，下一次访问从 tar.zst 快照冷恢复并保留文件字节",
+      "ok": true,
+      "evidence": {
+        "local_workspace_absent_after_stop": true,
+        "new_container_id": "57705ac30b2553a785875e148fa9b437507d036dafc3927ddedc46f09e765cbf",
+        "restored_names": [
+          "brief.pdf",
+          "hello.txt",
+          "multipart.bin"
+        ],
+        "hello_matches": true,
+        "attachment_matches": true,
+        "multipart_bytes": 8400953,
+        "storage_backend": "local_fs"
+      },
+      "duration_ms": 956
+    },
+    {
+      "id": "admin.force_stop_suspends",
+      "title": "超管强停后状态 suspended、容器移除且普通群主无法再唤醒",
+      "ok": true,
+      "evidence": {
+        "status": "suspended",
+        "container_removed": true,
+        "owner_exec_http": 403
+      },
+      "duration_ms": 351
+    }
+  ],
+  "overall_error": null
+}
