@@ -1,7 +1,8 @@
 //! 模块职责: 实现本地 API 的 ML-DSA-65 + Ed25519 能力令牌签发、离线自验签、细粒度 Scope 与主体模型。
 //! 关键依赖: crypto (aws-lc-rs), base64, serde_json, uuid, chrono。
 //! 安全不变量:
-//!   1. 令牌只在本地 127.0.0.1 使用；签名者是每进程生成的临时 Ed25519 + ML-DSA-65 混合密钥。
+//!   1. 令牌只在本地 127.0.0.1 使用；签名者是持久化于操作系统安全区的 Ed25519 + ML-DSA-65 混合密钥
+//!      （Windows DPAPI；非 Windows 经权限校验的 0600 回退），种子丢失才导致权威轮换。
 //!   2. 验签使用外部受信公钥与固定 `kid`，绝不从令牌内自选算法或公钥；签名后才解析 claims。
 //!   3. Scope 必须匹配封闭白名单，资源级 Scope 精确绑定单个会话/消息/分组，不支持通配符或继承。
 //!   4. 令牌原文不落 SQLite、不写日志；撤销状态由本地 SQLite 实时检查，离线验签不证明当前未被撤销。
@@ -165,7 +166,7 @@ impl LocalApiPrincipal {
     }
 }
 
-/// 每进程内存中的能力签发权威；不持久化私钥，进程重启自动轮换并使旧令牌全部失效。
+/// 能力签发权威；私钥由调用方从安全区种子注入，绝不进入序列化结果或令牌。
 pub struct CapabilityAuthority {
     signing_key: HybridSigningKey,
     public_key: HybridPublicKey,
@@ -173,9 +174,16 @@ pub struct CapabilityAuthority {
 }
 
 impl CapabilityAuthority {
-    /// 使用操作系统 CSPRNG 生成新的临时混合签发密钥。
+    /// 使用操作系统 CSPRNG 生成新的临时混合签发密钥（仅测试/无持久化调用方）。
     pub fn generate() -> CoreResult<Self> {
         Ok(Self::from_signing_key(HybridSigningKey::generate()?))
+    }
+
+    /// 从安全区持久化的 64B 种子重建稳定签发权威；同一 seed 跨进程重启得到同一 `kid`。
+    pub fn from_seed_bytes(seed: &[u8]) -> CoreResult<Self> {
+        Ok(Self::from_signing_key(HybridSigningKey::from_seed_bytes(
+            seed,
+        )?))
     }
 
     /// 使用显式签名密钥构造（确定性测试或未来 OS Keystore 注入入口）。
@@ -317,7 +325,18 @@ pub fn is_valid_capability_scope(scope: &str) -> bool {
     if scope.len() > MAX_SCOPE_BYTES {
         return false;
     }
-    if matches!(scope, "system:status" | "chat:read" | "files:read") {
+    if matches!(
+        scope,
+        "system:status"
+            | "chat:read"
+            | "files:read"
+            | "vault:key:publish"
+            | "vault:peer:read"
+            | "vault:peer:sync"
+            | "vault:share:create"
+            | "vault:share:read"
+            | "vault:share:revoke"
+    ) {
         return true;
     }
     RESOURCE_SCOPE_PREFIXES
@@ -584,6 +603,12 @@ mod tests {
             "*",
             "chat:*",
             "chat:send:*",
+            "vault:*",
+            "vault:file:*",
+            "vault:share:create:extra",
+            "vault:peer:verify",
+            "vault:file:upload",
+            "vault:file:download",
             "chat:send:",
             "chat:send:conv|bad",
             "unknown:read",
@@ -612,6 +637,24 @@ mod tests {
         assert!(authority
             .issue("bad:client", vec!["chat:read".to_string()], 3600, now)
             .is_err());
+        for valid_vault_scope in [
+            "vault:key:publish",
+            "vault:peer:read",
+            "vault:peer:sync",
+            "vault:share:create",
+            "vault:share:read",
+            "vault:share:revoke",
+        ] {
+            assert!(is_valid_capability_scope(valid_vault_scope));
+            assert!(authority
+                .issue(
+                    "vault-agent",
+                    vec![valid_vault_scope.to_string()],
+                    3600,
+                    now
+                )
+                .is_ok());
+        }
         let issued = authority.issue("valid-agent_1", vec!["chat:read".to_string()], 60, now)?;
         assert!(authority.verify_token(&issued.token, now - 1).is_err());
         assert!(authority.verify_token(&issued.token, now).is_ok());

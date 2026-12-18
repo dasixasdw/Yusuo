@@ -1,5 +1,7 @@
 # 03-02 用户层 Peer 缓存与三级无服务器 P2P 直连设计
 
+> **实现进展（2026-12-18）**：已落地本地 SQLite `peer_cache`、ML-DSA-65 + Ed25519 签名 Vault KEM 公钥包、TOFU/物理核验/密钥变更冲突/选择逻辑与服务端签名公钥目录，并用于量子保险箱分享接收方公钥。**P2P 传输尚未实现**：mDNS 隐私指纹、STUN 信令、QUIC 直连、24h 自动吊销刷新与 2 秒服务端回退均未接入；`allow_p2p`/LAN 地址字段仅预留。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) 第十三节。
+
 ## 一、定位与技术栈选型
 
 一旦两名用户通过服务端成为好友并产生过通信，双方客户端本地 SQLite 便缓存了对端的 **`Ed25519 + ML-DSA-65` 设备公钥、跨设备背书链、可达网络端点与对话历史**。本模块让已建立信任的好友设备能够在**不经公网服务器转发**的情况下直接通信与传输大文件，同时保证在离线或对称 NAT 场景下自动无缝回退服务端中转。
@@ -41,17 +43,22 @@ flowchart LR
 
 ```sql
 CREATE TABLE peer_cache (
-    peer_user_id          TEXT NOT NULL,
-    peer_device_id        TEXT NOT NULL,
-    ed25519_pub           BLOB NOT NULL,       -- 32 B
-    mldsa65_pub           BLOB NOT NULL,       -- 1952 B
-    kem_pub               BLOB NOT NULL,       -- X25519 + ML-KEM-768 公钥
-    endorsement_sig       BLOB,                -- 跨设备背书签名
-    physically_verified   INTEGER NOT NULL DEFAULT 0, -- 是否已扫码核对量子安全纹
-    last_lan_addrs_json   TEXT,                -- 最近局域网 ip:port 列表
-    allow_p2p             INTEGER NOT NULL DEFAULT 1,
-    trust_refreshed_at    INTEGER NOT NULL,    -- Unix 秒 (默认 24h 刷新校验吊销与拉黑)
-    revoked               INTEGER NOT NULL DEFAULT 0,
+    peer_user_id               TEXT NOT NULL,
+    peer_device_id             TEXT NOT NULL,
+    ed25519_pub                BLOB NOT NULL,              -- 32 B（由已验签包派生）
+    mldsa65_pub                BLOB NOT NULL,              -- 1952 B
+    kem_pub                    BLOB NOT NULL,              -- X25519(32) || ML-KEM-768(1184) = 1216 B
+    endorsement_sig            BLOB,                       -- 跨设备背书签名（预留，当前 NULL）
+    physically_verified        INTEGER NOT NULL DEFAULT 0, -- 用户核对 KEM/签名指纹后置 1
+    last_lan_addrs_json        TEXT,                       -- 预留：最近局域网 ip:port 列表
+    allow_p2p                  INTEGER NOT NULL DEFAULT 1, -- 预留
+    trust_refreshed_at         INTEGER NOT NULL,           -- 最近刷新信任的 Unix 秒
+    revoked                    INTEGER NOT NULL DEFAULT 0,
+    signed_bundle_json         TEXT NOT NULL,              -- 已验签的完整签名公钥包（读取时重验）
+    kem_fingerprint_sha256     TEXT NOT NULL,
+    signer_fingerprint_sha256  TEXT NOT NULL,
+    bundle_issued_at_ms        INTEGER NOT NULL,
+    updated_at_ms              INTEGER NOT NULL,
     PRIMARY KEY (peer_user_id, peer_device_id)
 );
 ```

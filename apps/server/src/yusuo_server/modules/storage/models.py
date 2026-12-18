@@ -15,6 +15,7 @@ from enum import StrEnum
 from typing import Any
 
 from sqlalchemy import (
+    CHAR,
     JSON,
     BigInteger,
     Boolean,
@@ -195,6 +196,46 @@ class VaultShareGrant(Base):
         default=_utc_now,
     )
     expires_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
+
+
+class VaultKeyBundle(Base):
+    """已由设备混合签名背书的量子保险箱 KEM 公钥目录（每设备仅保留最新版本）。
+
+    SECURITY: 服务端仅保存客户端签名的公开 KEM 公钥包与元数据，绝不保存 KEM 私钥或 DEK；
+    更新遵循 ``issued_at_ms`` 单调递增，同值仅允许字节级同一签名包幂等重试，防止降级/回滚。
+    """
+
+    __tablename__ = "vault_key_bundles"
+    __table_args__ = (
+        CheckConstraint("issued_at_ms > 0", name="vault_key_issued_positive"),
+        Index("idx_vault_key_bundles_user_id", "user_id"),
+    )
+
+    device_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("user_devices.device_id", ondelete="CASCADE"),
+        primary_key=True,
+    )
+    user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    bundle_json: Mapped[dict[str, Any]] = mapped_column(_JSONB_COMPAT, nullable=False)
+    vault_fingerprint_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    signer_fingerprint_sha256: Mapped[str] = mapped_column(CHAR(64), nullable=False)
+    issued_at_ms: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+    updated_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+        onupdate=_utc_now,
+    )
 
 
 class ChatAttachment(Base):

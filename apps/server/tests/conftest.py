@@ -75,7 +75,12 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
         UserSticker,
     )
     from yusuo_server.modules.sandbox.models import GroupSandbox, SandboxExecLog, SandboxUpload
-    from yusuo_server.modules.storage.models import ChatAttachment, DriveFile, VaultShareGrant
+    from yusuo_server.modules.storage.models import (
+        ChatAttachment,
+        DriveFile,
+        VaultKeyBundle,
+        VaultShareGrant,
+    )
     from yusuo_server.modules.sync.models import SyncEvent
     from yusuo_server.modules.users.models import User
 
@@ -90,6 +95,7 @@ async def initialized_db_settings(test_settings: Settings) -> AsyncIterator[Sett
     assert DriveFile.__tablename__ == "drive_files"
     assert ChatAttachment.__tablename__ == "chat_attachments"
     assert VaultShareGrant.__tablename__ == "vault_share_grants"
+    assert VaultKeyBundle.__tablename__ == "vault_key_bundles"
     assert SyncEvent.__tablename__ == "sync_events"
     assert Friendship.__tablename__ == "friendships"
     assert UserBlock.__tablename__ == "user_blocks"

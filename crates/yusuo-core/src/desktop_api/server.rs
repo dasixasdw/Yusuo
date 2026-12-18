@@ -15,7 +15,7 @@ use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
 use axum::response::sse::{Event, KeepAlive, Sse};
 use axum::response::{IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
@@ -28,6 +28,7 @@ use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
 
 use crate::core::YusuoCore;
+use crate::crypto::HYBRID_SIGNING_SEED_BYTES;
 use crate::desktop_api::capability::{now_unix_ms, CapabilityAuthority, LocalApiPrincipal};
 use crate::desktop_api::discovery::{
     remove_discovery_file_if_owned, write_discovery_file, ServerDiscoveryInfo,
@@ -36,6 +37,8 @@ use crate::desktop_api::mcp::{handle_mcp_request_with_principal, McpJsonRpcReque
 use crate::desktop_api::security::{local_api_security_guard, LocalApiSecurityState};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{LocalApiCapability, PlatformKind, SearchQuery};
+
+const CAPABILITY_ISSUER_SECRET_NAME: &str = "capability_issuer_v1";
 
 #[derive(Debug, Deserialize)]
 struct SearchParams {
@@ -80,6 +83,57 @@ struct CapabilityIssueBody {
     client_id: String,
     scopes: Vec<String>,
     ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultRefreshPeerBody {
+    user_id: String,
+    accept_key_change: Option<bool>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultVerifyPeerBody {
+    user_id: String,
+    device_id: String,
+    expected_kem_fingerprint_sha256: String,
+    expected_signer_fingerprint_sha256: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultUploadBody {
+    path: String,
+    name: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultDownloadBody {
+    file_id: String,
+    output_path: String,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultShareBody {
+    file_id: String,
+    recipient_user_id: String,
+    recipient_device_id: Option<String>,
+    allow_unverified_recipient_key: Option<bool>,
+    ttl_seconds: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+struct VaultListSharesQuery {
+    direction: Option<String>,
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct VaultDownloadShareBody {
+    output_path: String,
 }
 
 /// 生成 256-bit URL 安全本地 API 令牌。
@@ -164,10 +218,21 @@ pub fn build_local_api_router(
     raw_token: &str,
     bound_port: u16,
 ) -> CoreResult<Router> {
-    let authority = Arc::new(CapabilityAuthority::generate()?);
+    let authority = load_or_create_capability_authority(&core)?;
     Ok(build_local_api_router_with_authority(
         core, raw_token, bound_port, authority,
     ))
+}
+
+/// 从本机安全区加载或首次生成持久化能力签发权威。
+///
+/// SECURITY: Windows 上由当前用户 DPAPI 封装；非 Windows 为经属主/权限校验的 0600 回退。
+/// 种子丢失或被替换会改变 `kid`，使旧令牌全部失效；同一安全种子在重启后保持签发权威稳定。
+fn load_or_create_capability_authority(core: &YusuoCore) -> CoreResult<Arc<CapabilityAuthority>> {
+    let seed = core
+        .secure_secret_store()
+        .load_or_create(CAPABILITY_ISSUER_SECRET_NAME, HYBRID_SIGNING_SEED_BYTES)?;
+    Ok(Arc::new(CapabilityAuthority::from_seed_bytes(&seed[..])?))
 }
 
 fn build_local_api_router_with_authority(
@@ -215,6 +280,28 @@ fn build_local_api_router_with_authority(
         .route(
             "/v1/capabilities/:jti/revoke",
             post(handle_revoke_capability),
+        )
+        .route("/v1/vault/key", get(handle_vault_local_key))
+        .route("/v1/vault/key/publish", post(handle_vault_publish_key))
+        .route("/v1/vault/peers", get(handle_vault_list_peers))
+        .route(
+            "/v1/vault/peers/refresh",
+            post(handle_vault_refresh_peer_keys),
+        )
+        .route("/v1/vault/peers/verify", post(handle_vault_verify_peer_key))
+        .route("/v1/vault/files/upload", post(handle_vault_upload_file))
+        .route("/v1/vault/files/download", post(handle_vault_download_file))
+        .route(
+            "/v1/vault/shares",
+            get(handle_vault_list_shares).post(handle_vault_share_file),
+        )
+        .route(
+            "/v1/vault/shares/:grant_id",
+            delete(handle_vault_revoke_share),
+        )
+        .route(
+            "/v1/vault/shares/:grant_id/download",
+            post(handle_vault_download_shared_file),
         )
         .layer(Extension(authority))
         .layer(middleware::from_fn_with_state(
@@ -579,6 +666,337 @@ async fn handle_revoke_capability(
     Json(revoked).into_response()
 }
 
+fn audit_vault_action(
+    core: &YusuoCore,
+    principal: &LocalApiPrincipal,
+    action: &str,
+    target: &str,
+    success: bool,
+) {
+    let normalized_target: String = target.chars().take(128).collect();
+    let _ = core.store().append_audit_log(
+        &principal.audit_caller("local_api"),
+        action,
+        &normalized_target,
+        success,
+    );
+}
+
+async fn handle_vault_local_key(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+) -> Response {
+    if let Err(response) = require_scope(&core, &principal, "vault:key:publish", "/v1/vault/key") {
+        return response;
+    }
+    match core.vault_local_key() {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_vault_publish_key(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+) -> Response {
+    if let Err(response) = require_scope(
+        &core,
+        &principal,
+        "vault:key:publish",
+        "/v1/vault/key/publish",
+    ) {
+        return response;
+    }
+    match core.publish_vault_key().await {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.key_publish", "vault_key", true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(&core, &principal, "vault.key_publish", "vault_key", false);
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_list_peers(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+) -> Response {
+    if let Err(response) = require_scope(&core, &principal, "vault:peer:read", "/v1/vault/peers") {
+        return response;
+    }
+    match core.vault_list_peer_keys() {
+        Ok(items) => Json(json!({ "items": items })).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_vault_refresh_peer_keys(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultRefreshPeerBody>,
+) -> Response {
+    if let Err(response) = require_scope(
+        &core,
+        &principal,
+        "vault:peer:sync",
+        "/v1/vault/peers/refresh",
+    ) {
+        return response;
+    }
+    // SECURITY: 接受对端公钥变更会清除物理核验状态，必须由本机所有者显式确认；
+    // 受限能力只能拉取/验证并得到 409 变更告警，不能代替用户建立新信任。
+    if body.accept_key_change.unwrap_or(false) {
+        if let Err(response) = require_owner(
+            &core,
+            &principal,
+            "/v1/vault/peers/refresh:accept_key_change",
+        ) {
+            return response;
+        }
+    }
+    match core
+        .vault_refresh_peer_keys(&body.user_id, body.accept_key_change.unwrap_or(false))
+        .await
+    {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.peer_refresh", &body.user_id, true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.peer_refresh",
+                &body.user_id,
+                false,
+            );
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_verify_peer_key(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultVerifyPeerBody>,
+) -> Response {
+    // SECURITY: `physically_verified` 是用户核对指纹后的信任声明，不能由受限能力令牌代办。
+    if let Err(response) = require_owner(&core, &principal, "/v1/vault/peers/verify") {
+        return response;
+    }
+    match core.vault_verify_peer_key(
+        &body.user_id,
+        &body.device_id,
+        &body.expected_kem_fingerprint_sha256,
+        body.expected_signer_fingerprint_sha256.as_deref(),
+    ) {
+        Ok(record) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.peer_verify",
+                &body.device_id,
+                true,
+            );
+            Json(record).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.peer_verify",
+                &body.device_id,
+                false,
+            );
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_upload_file(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultUploadBody>,
+) -> Response {
+    // SECURITY: 原始路径上传可读取宿主任意用户文件，只允许持有 server.json 全权限的本机所有者调用。
+    if let Err(response) = require_owner(&core, &principal, "/v1/vault/files/upload") {
+        return response;
+    }
+    let audit_target = body
+        .name
+        .clone()
+        .or_else(|| {
+            std::path::Path::new(&body.path)
+                .file_name()
+                .map(|name| name.to_string_lossy().to_string())
+        })
+        .unwrap_or_else(|| "vault_upload".to_string());
+    match core
+        .vault_upload_file(std::path::Path::new(&body.path), body.name.as_deref())
+        .await
+    {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.file_upload", &audit_target, true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(&core, &principal, "vault.file_upload", &audit_target, false);
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_download_file(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultDownloadBody>,
+) -> Response {
+    // SECURITY: 原始路径写入可落盘到任意新路径，只允许本机所有者调用。
+    if let Err(response) = require_owner(&core, &principal, "/v1/vault/files/download") {
+        return response;
+    }
+    match core
+        .vault_download_file(&body.file_id, std::path::Path::new(&body.output_path))
+        .await
+    {
+        Ok(value) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.file_download",
+                &body.file_id,
+                true,
+            );
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.file_download",
+                &body.file_id,
+                false,
+            );
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_share_file(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultShareBody>,
+) -> Response {
+    if let Err(response) =
+        require_scope(&core, &principal, "vault:share:create", "/v1/vault/shares")
+    {
+        return response;
+    }
+    // SECURITY: 允许未物理核验公钥属于信任策略放宽，不能由受限能力令牌代替用户决定。
+    if body.allow_unverified_recipient_key.unwrap_or(false) {
+        if let Err(response) = require_owner(
+            &core,
+            &principal,
+            "/v1/vault/shares:allow_unverified_recipient_key",
+        ) {
+            return response;
+        }
+    }
+    match core
+        .vault_share_file(
+            &body.file_id,
+            &body.recipient_user_id,
+            body.recipient_device_id.as_deref(),
+            body.allow_unverified_recipient_key.unwrap_or(false),
+            body.ttl_seconds,
+        )
+        .await
+    {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.share_create", &body.file_id, true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(
+                &core,
+                &principal,
+                "vault.share_create",
+                &body.file_id,
+                false,
+            );
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_list_shares(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Query(query): Query<VaultListSharesQuery>,
+) -> Response {
+    if let Err(response) = require_scope(&core, &principal, "vault:share:read", "/v1/vault/shares")
+    {
+        return response;
+    }
+    let direction = query.direction.unwrap_or_else(|| "received".to_string());
+    match core.vault_list_shares(&direction).await {
+        Ok(value) => Json(value).into_response(),
+        Err(err) => core_err_to_response(err),
+    }
+}
+
+async fn handle_vault_revoke_share(
+    State(core): State<Arc<YusuoCore>>,
+    Path(grant_id): Path<String>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+) -> Response {
+    if let Err(response) = require_scope(
+        &core,
+        &principal,
+        "vault:share:revoke",
+        "/v1/vault/shares/:grant_id",
+    ) {
+        return response;
+    }
+    match core.vault_revoke_share(&grant_id).await {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.share_revoke", &grant_id, true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(&core, &principal, "vault.share_revoke", &grant_id, false);
+            core_err_to_response(err)
+        }
+    }
+}
+
+async fn handle_vault_download_shared_file(
+    State(core): State<Arc<YusuoCore>>,
+    Path(grant_id): Path<String>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    Json(body): Json<VaultDownloadShareBody>,
+) -> Response {
+    // SECURITY: 解密输出到任意新路径只允许本机所有者调用；能力令牌仍可列出 received/sent 授权。
+    if let Err(response) = require_owner(&core, &principal, "/v1/vault/shares/:grant_id/download") {
+        return response;
+    }
+    match core
+        .vault_download_shared_file(&grant_id, std::path::Path::new(&body.output_path))
+        .await
+    {
+        Ok(value) => {
+            audit_vault_action(&core, &principal, "vault.shared_download", &grant_id, true);
+            Json(value).into_response()
+        }
+        Err(err) => {
+            audit_vault_action(&core, &principal, "vault.shared_download", &grant_id, false);
+            core_err_to_response(err)
+        }
+    }
+}
+
 /// 正在运行的桌面本地 API 服务器句柄（Drop 或调用 shutdown 时优雅退出并清理 server.json）。
 pub struct RunningLocalApiServer {
     /// 写入到 server.json 的完整发现信息。
@@ -627,7 +1045,7 @@ pub async fn start_local_api_server(
     let port = listener.local_addr()?.port();
     let token = generate_local_token();
     let pid = std::process::id();
-    let authority = Arc::new(CapabilityAuthority::generate()?);
+    let authority = load_or_create_capability_authority(&core)?;
 
     let discovery = ServerDiscoveryInfo {
         pid,

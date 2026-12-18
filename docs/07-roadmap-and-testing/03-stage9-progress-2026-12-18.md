@@ -1,9 +1,9 @@
-# Stage 9 进展记录：真实混合验签、`.yusuo-proof` 离线验真与量子保险箱客户端加密（2026-12-18）
+# Stage 9 进展记录：真实混合验签、量子保险箱全链路、签名公钥目录与平台安全区密钥（2026-12-18）
 
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
-> `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备身份安全区迁移、P2P 与其余 Stage 9 交付物仍未完成，详见第五节。
-> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌**、**E2EE/沙箱失败关闭加固** 与 **量子保险箱客户端真实分块加密/混合 KEM 信封**（第五节表格保留最初审计状态，最新状态以第八至十二节为准）。
+> `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备挑战登录/扫码背书全链路、P2P 与其余 Stage 9 交付物仍未完成，详见第五节与第十三节。
+> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌**、**E2EE/沙箱失败关闭加固**、**量子保险箱客户端真实分块加密/混合 KEM 信封**，以及第十三节的 **Vault 云端/本地 API/Tauri 产品化、签名公钥目录/peer_cache、真实设备身份与持久化能力签发密钥**（第五节表格保留最初审计状态，最新状态以第八至十三节为准）。
 
 ## 一、推进背景与审计发现
 
@@ -133,15 +133,15 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 | `openHiTLS + PQCP` `:8443` 混合 TLS 网关 | **未完成** | 尚无网关部署代码、证书 `inotify` 热重载、共享 Caddy 证书、真实 `X25519 + Polar-LAC` ClientHello 或 Wireshark 验收 |
 | 标准 `:443` X25519MLKEM768 网关实测 | 未完成 | 本轮未部署 Caddy / 未抓包；不能把 TLS1.3 配置档名称当作握手实测 |
 | 客户端双 TLS 栈与安全切换 | 部分骨架 | 未接入真实 Polar-LAC TLS 栈；未验证 3 秒端口探测、降级阻断、旧连接/旧令牌即时失效及一键新信道重登 |
-| ML-DSA-65 设备身份全量激活 | **部分完成** | 服务端真实验签已启用、Rust 签名原语已完成；`YusuoCore::ensure_device_identity` 仍是结构占位。第十二节新增的 Windows DPAPI 适配层当前只保护 **Vault KEM 主私钥**，尚未迁移设备身份私钥到 Windows DPAPI/TPM、macOS/iOS Keychain、Android Keystore；扫码背书/高危审计/Rust 客户端自动签名链路未端到端联调；未使用 openHiTLS |
+| ML-DSA-65 设备身份全量激活 | **部分完成（真实密钥与安全区持久化已落地）** | 服务端真实验签、Rust 签名原语完成；第十三节已将 `YusuoCore::ensure_device_identity` 替换为真实 Ed25519 + ML-DSA-65 身份密钥，私钥种子存入 Windows DPAPI / 非 Windows 0600 安全存储，并用于签发 Vault 公钥包。仍未接入无密码设备挑战登录/续期、扫码背书、高危操作二次签名与设备吊销广播；非 Windows 仍为软件回退（非 Keychain/Keystore/TPM）；未使用 openHiTLS |
 | Release `SHA256SUMS` ML-DSA 签名与更新器验签 | 未完成 | 无发布签名、更新器强制验签或移除伪造签名测试 |
-| #1 量子保险箱与免口令分享 | **部分完成（密码核心已落地，产品闭环未完成）** | 已实现服务端信封回读/好友专属信封 broker/撤销/拉黑/删除闭环/零拷贝 Range 下载，以及第十二节的客户端 1292B X25519+ML-KEM-768 信封、4 MiB 分块 AES-256-GCM、Windows DPAPI 私钥保护与离线 CLI；尚未接入云端上传/下载/分享命令、Tauri UI、公钥目录/`peer_cache` 与跨设备恢复，不计作 #1 完整验收 |
+| #1 量子保险箱与免口令分享 | **部分完成（真实单设备云端/本地 API/Tauri 流程已接通）** | 已实现服务端信封 broker/零拷贝授权、客户端真实密码核心，以及第十三节的签名公钥目录、`peer_cache` 物理核验、真实上传（含分片）/下载解密/重封装分享/撤销全链路、本地 API 与 Tauri 命令/云盘 UI。仍缺：跨设备恢复/多设备信封扇出、二维码图形与自动物理核验、真实 Tauri 桌面运行时人工验收与远端 COS/HTTPS 实网验收；非 Windows 仍为 0600 回退，不计作 #1 完整出口验收 |
 | #3 安全面板 / 量子安全纹 / 握手测速 | 仅旧状态骨架 | 无实际 P2P 路径指标、无真实协商组 UI、无双方公钥指纹与物理核验状态、无并行冷握手测速 |
 | #4 联署存证 | **部分完成** | 新核心 v1 可离线双签验真且已接入 CLI；尚未接入真实消息/附件一键导出、UI 拖入验真、服务端可信时间戳签发与签名、完整跨设备背书链、可选 SLH-DSA，未完成真实客户端全流程验收 |
-| #6 本地 API 抗量子能力令牌 | **部分完成** | 后续增量已实现进程内 AWS-LC Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope 强制、实时撤销、CLI 签发/列表/撤销/离线自验签；尚未接入 Tauri 授权弹窗、平台 Keystore 持久签发密钥、插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
+| #6 本地 API 抗量子能力令牌 | **部分完成（签发密钥已安全区持久化）** | 已实现真实 Ed25519 + ML-DSA-65 能力令牌、REST/MCP 精确 scope（含 Vault 精确 scope）、实时撤销、CLI 自验签；第十三节将签发种子迁入 Windows DPAPI / 非 Windows 0600 安全存储，同一 `kid` 跨重启保留有效令牌且撤销持续生效。尚未接入 Tauri 授权弹窗、Keychain/Keystore/TPM 与插件签名生态；旧 `server.json` 随机令牌仍为全权限所有者 |
 | Remote-SSH（VS Code / Cursor） | 未本轮验收 | 仅有既有 `sandbox proxy` 入口；不等同于真实远端产品成功接入 |
 | 可选 E2EE（Sender Keys） | **未交付，但已改为失败关闭** | 客户端加密协议、Sender Keys/KEM 信封/成员轮换仍未实现；已拒绝新建 `e2ee_enabled=true` 群并禁止向历史 E2EE 行发送任何明文或终端命令，沙箱访问也拒绝；详见第十节 |
-| 用户层 `peer_cache` 三级 P2P QUIC | **未完成** | 未新增 Rust `peer_cache` Schema/缓存逻辑、mDNS 隐私指纹、STUN 信令端点、`quinn` 直连握手/文件流或 2 秒服务端降级；无 500 MB 断网秒传验收 |
+| 用户层 `peer_cache` 三级 P2P QUIC | **缓存层完成；P2P 传输未完成** | 第十三节已新增 SQLite `peer_cache`、ML-DSA-65 + Ed25519 签名公钥包、TOFU/物理核验/密钥变更告警/选择逻辑，并用于保险箱分享接收方公钥。仍未实现 mDNS 隐私指纹、STUN 信令、`quinn` 直连握手/文件流、24h 自动吊销刷新或 2 秒服务端降级；无 500 MB 断网秒传验收 |
 
 ## 六、建议的下一增量（按安全依赖优先）
 
@@ -204,7 +204,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 
 ### 1. 已交付
 
-- **真实混合签发/验签**：新增 `desktop_api/capability.rs`，使用 AWS-LC `HybridSigningKey`（Ed25519 + ML-DSA-65）。每进程启动时随机生成临时签发密钥，不持久化种子；进程重启即轮换，旧能力令牌自动失效。
+- **真实混合签发/验签**：新增 `desktop_api/capability.rs`，使用 AWS-LC `HybridSigningKey`（Ed25519 + ML-DSA-65）。本节初次交付时为每进程启动随机生成临时签发密钥、不持久化种子；**第十三节已改为安全区持久化种子：同一 `kid` 跨重启复用，撤销状态持续生效**。
 - **紧凑格式**：`yscap1.<base64url(header)>.<base64url(claims)>.<base64url(3514B Ed25519||ML-DSA-65 signature)>`，最大 16 KiB；签名覆盖 `YUSUO-CAPABILITY-V1|<header>.<claims>`。Header 固定 `v=1`、`typ=yusuo-capability`、`alg=Ed25519+ML-DSA-65`、`kid`；claims 绑定 `jti/sub/iss/aud/scopes/iat/nbf/exp`。
 - **严格验签顺序**：规范 Base64URL → 固定分段/长度 → 外部受信公钥与固定 kid → 双算法真实验签 → 才解析 header/claims → 固定算法/受众/签发者/版本、1–24h TTL、生效/过期边界与精确 scope 白名单。未知字段拒绝；任何一条 Ed25519 或 ML-DSA-65 签名位翻转、改 claims 或换签发者均 401。
 - **精确能力模型**：`LocalApiPrincipal::Owner`（旧随机令牌）与 `Capability`（验签后受限 claims）。能力 Scope 白名单为 `system:status`、`chat:read`、`files:read`、`chat:send:<conv_id>`、`chat:recall:<msg_id>`、`sandbox:status:<group_id>`、`sandbox:files:<group_id>`、`sandbox:exec:<group_id>`、`sandbox:pty:<group_id>`；拒绝 `*`、动作通配、空资源、重复或未知 scope，单令牌至多 32 个。
@@ -223,12 +223,12 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 
 - Rust workspace 全量测试：**31 passed**（core **24**、CLI **4**、client **3**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 全通过。
 - GitHub Actions：[Client & Rust Core CI run 50268687387](https://github.com/dasixasdw/Yusuo/actions/runs/50268687387) **success**（提交 `4de9650`：Linux fmt/strict Clippy/mobile check/Rust 全量测试与前端构建）。Mobile CI run 50268687122 在本记录更新时仍在等待 runner，未据此虚报已通过；本地 Android/iOS 交叉编译仍以后续实际 CI 结果为准。
-- 新增能力令牌相关 6 个 Rust 测试：离线往返、Ed25519/ML-DSA 两半签名位篡改、claims 篡改、错签发者/kid、过期边界 59,999/60,000ms、scope/TTL/client_id 白名单、所有权主体语义、SQLite 未到生效/到期/幂等撤销；Axum 真实路由覆盖 REST 精确 scope、MCP 工具拒绝且无发送副作用、不能越权签发/撤销/读审计/SSE、撤销后下一次请求 401、重启后旧令牌 401、旧 Owner 令牌继续可用。
+- 新增能力令牌相关 6 个 Rust 测试：离线往返、Ed25519/ML-DSA 两半签名位篡改、claims 篡改、错签发者/kid、过期边界 59,999/60,000ms、scope/TTL/client_id 白名单、所有权主体语义、SQLite 未到生效/到期/幂等撤销；Axum 真实路由覆盖 REST 精确 scope、MCP 工具拒绝且无发送副作用、不能越权签发/撤销/读审计/SSE、撤销后下一次请求 401、旧 Owner 令牌继续可用。本节初次交付时测试“重启后旧令牌 401”；第十三节迁移为持久化签发权威后，改为重启后仍有效、撤销后跨重启仍 401。
 - 额外以真实独立 `yusuo serve --headless` 进程和自定义隔离 `server.json` 端到端冒烟（不触碰既有用户运行文件）：CLI 签发 `chat:read,files:read` 成功；离线 `capability verify` 返回 `valid=true`；带能力令牌 `GET /v1/conversations` 200 / `GET /v1/system/status` 403 `AUTH_FORBIDDEN_SCOPE` / 自签发 403 / `/mcp tools/list` 200；Owner CLI 撤销后再请求 401；事后离线验签仍只能报告签名/时间窗有效并明确未检查撤销（符合边界）。测试进程与自定义临时发现文件已清理。
 
 ### 3. 边界与仍未完成
 
-- 签发权威仅存在本机进程内存，重启即失效；尚未用 Windows DPAPI/TPM、macOS Keychain 等平台安全区持久签发种子。当前不是设备身份私钥，也未使用 openHiTLS FFI。
+- 本节初次交付时签发权威仅存在本机进程内存；**第十三节已将其迁移至 `SecureSecretStore`（Windows 当前用户 DPAPI；非 Windows 经权限校验的 0600 回退），不再是每进程临时密钥**。仍未使用 TPM、macOS Keychain、iOS/Android Keystore；当前仍不是设备身份私钥，也未使用 openHiTLS FFI。
 - Owner 启动令牌仍保存在同用户可读的 `server.json`；能力令牌提供最小权限委派、可追溯调用方与即时撤销，但不能隔离已取得同 OS 用户权限、可直接读取 owner token 的恶意进程。
 - 尚未实现 Tauri 首次授权弹窗/设置页管理（当前由 Owner 通过本地管理 API 或 CLI 签发），插件签名生态未做。
 - 离线自验签不能证明令牌尚未被本机撤销；只有持有最新 SQLite 状态的本地 HTTP 中间件实时撤销校验才能。SSE/审计/能力管理接口保持 Owner-only，未为能力令牌开放。
@@ -275,6 +275,8 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 因此 Stage 9 出口验收的 `:8443 X25519 + Polar-LAC`、Wireshark 抓包、500 MB 断外网局域网 QUIC、VS Code Remote-SSH 真实接入仍全部保留为未完成边界。
 
 ## 十二、后续增量：量子保险箱客户端真实分块加密与混合 KEM 信封（2026-12-18）
+
+> **后续状态**：本节保留客户端密码核心与离线 CLI 首次交付时的记录。第十三节已接入真实云端上传/下载/分享、本地 API/Tauri/UI、签名公钥目录与 `peer_cache`，并完成设备身份与能力签发密钥的安全区迁移；因此下文“仍缺失”中的相应项目已被推进，最新边界以第十三节为准。崩溃原子性、整文件替换、多设备恢复、非 Windows OS Keystore、openHiTLS 等边界仍然适用。
 
 ### 1. 已交付
 
@@ -414,3 +416,167 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 1. 将 `vault` 模块接入 `YusuoCore` / 本地 API / Tauri 命令与最小 UI，并增加云端 `upload/download/share` 封装；用本地 FastAPI + LocalDiskStorage 或真实 COS 跑通 Alice/Bob 两用户真实上传、分享、撤销、下载、解密全链路。
 2. 增加服务端/本地 `peer_cache`：发布与获取混合 KEM 公钥包，支持 ML-DSA-65 签名公钥包、首次物理指纹确认、指纹变化告警与二维码展示；阻止中间人替换公钥。
 3. 将 `yusuo-platform` 的 DPAPI 保护扩展到真实设备身份私钥（随后挑战签名/扫码背书/高危审计）与能力令牌签发密钥；为 macOS/iOS/Android 接入各自安全区，禁止在安全区不可用时静默降级。
+
+## 十三、后续增量：Vault 全链路、签名公钥目录/peer_cache 与设备/能力密钥安全区迁移（2026-12-18）
+
+> 本节交付用户要求的三项连续增量：**① Vault 接入 YusuoCore / 本地 API / Tauri 与真实云端上传分享流程；② ML-DSA-65 + Ed25519 签名公钥包与服务端目录、本地 `peer_cache`；③ 设备身份与能力令牌签发密钥迁移到平台安全区。**
+> 由于签名公钥包必须由真实设备身份签名，③中的设备身份部分先于②落地；最终对外能力覆盖三项。Stage 9 整体仍未通过出口验收，边界见 3。
+
+### 1. 已交付
+
+#### 1.1 Vault 云端业务门面（`vault_flow.rs`）
+
+新增 `crates/yusuo-core/src/vault_flow.rs`，在 `YusuoCore` 上提供真实业务方法（Tauri、本地 API 与 E2E 共用同一实现）：
+
+| YusuoCore 方法 | 行为 |
+| :--- | :--- |
+| `vault_local_key()` | 幂等确保本机 Vault KEM 密钥，返回公钥包/指纹/保护方式；不导出私钥 |
+| `sign_vault_key_bundle(issued_at_ms?)` | 用真实设备混合签名密钥绑定当前用户、设备与 Vault KEM 公钥 |
+| `publish_vault_key()` | 生成并 `PUT /v1/vault/keys/me` 发布签名公钥包 |
+| `vault_refresh_peer_keys(user_id, accept_key_change)` | 拉取 `GET /v1/vault/keys/{user_id}`，逐个严格解析并双验签，写入 `peer_cache`；公钥变更默认 409 |
+| `vault_list_peer_keys()` / `vault_verify_peer_key(...)` | 列出本地信任记录；用户核对 KEM/签名指纹后标记 `physically_verified` |
+| `vault_upload_file(path, name?)` | 本地流式加密 → 计算密文 SHA-256/大小 → 服务端预占 → 单次或分片上传 → 合并/完成；失败尽力永久删除 PENDING 预占并清理本地临时密文 |
+| `vault_download_file(file_id, output_path)` | 回读本人 owner 信封 → 按指纹解锁本机私钥 → 流式下载原密文到暂存 → 认证解密到输出（不覆盖） |
+| `vault_share_file(file_id, recipient_user_id, recipient_device_id?, allow_unverified?, ttl?)` | 从 `peer_cache` 选择接收方公钥；默认要求已物理核验；解封 owner 信封并重封装 DEK；`POST /v1/vault/files/{id}/share` |
+| `vault_list_shares(direction)` / `vault_revoke_share(grant_id)` | 列出有效 received/sent 授权；撤销仅限本人发出授权 |
+| `vault_download_shared_file(grant_id, output_path)` | 从收到授权取接收方专属信封 → 解锁本机私钥 → 下载同一原密文 → 认证解密；撤销/到期/拉黑后服务端拒绝且不产生输出 |
+
+- 上传严格使用服务端策略：`single` 读取完整密文（服务端仅对 ≤8 MiB 选单次），`multipart` 按服务端 `part_size_bytes`（限制 1B–64 MiB）顺序上传并处理 `{part_number}` 占位符，最多 10,000 片；`instant_dedup=true` 视为异常并回滚。认证 Bearer 令牌仅发送到 `resolve_api_endpoint` 接受的本服务相对 `/v1/...` 路径，绝不跟随服务端返回的任意外链。
+- 全部文件加解密在 `spawn_blocking` 中调用第十二节真实密码实现；密文/明文读写采用临时路径和原子 no-clobber 发布，失败不留下明文/临时密文。
+
+#### 1.2 本地 HTTP API、能力 Scope 与 Tauri 前端
+
+- 新增 11 条本地 API 路由（均经既有五层安全守卫；请求体 `deny_unknown_fields`）：
+
+| 方法与路径 | 所需精确 Scope | 说明 |
+| :--- | :--- | :--- |
+| `GET /v1/vault/key` | `vault:key:publish` | 本机公钥状态（无设备身份签发；不返回私钥） |
+| `POST /v1/vault/key/publish` | `vault:key:publish` | 发布签名 KEM 公钥包 |
+| `GET /v1/vault/peers` | `vault:peer:read` | 列出 `peer_cache` |
+| `POST /v1/vault/peers/refresh` | `vault:peer:sync` | 拉取/验签/缓存并撤消失踪设备；`accept_key_change=true` 仅 Owner |
+| `POST /v1/vault/peers/verify` | **Owner-only** | 指纹核对后标记物理核验（信任声明不可由能力代办） |
+| `POST /v1/vault/files/upload` | **Owner-only** | 原始路径可读宿主任意文件，仅本机所有者可调用 |
+| `POST /v1/vault/files/download` | **Owner-only** | 原始路径可写任意新文件，仅本机所有者可调用 |
+| `POST /v1/vault/shares` | `vault:share:create` | 重封装并创建好友分享；`allow_unverified_recipient_key=true` 仅 Owner |
+| `GET /v1/vault/shares?direction=received\|sent` | `vault:share:read` | 列出有效授权 |
+| `DELETE /v1/vault/shares/{grant_id}` | `vault:share:revoke` | 撤销授权 |
+| `POST /v1/vault/shares/{grant_id}/download` | **Owner-only** | 输出到任意新路径，仅本机所有者可调用 |
+
+  - **安全边界**：原始路径上传/下载与“物理核验/允许未核验公钥/接受公钥变更”属于宿主任意文件访问或用户信任声明，只允许持有 `server.json` 全权限的本机 Owner 调用，绝不下放给能力令牌。`capability.rs` 封闭白名单新增 6 个可委派 Vault Scope：`vault:key:publish`、`vault:peer:read`、`vault:peer:sync`、`vault:share:create`、`vault:share:read`、`vault:share:revoke`；继续拒绝通配/继承/未知 scope（`vault:file:*`、`vault:peer:verify` 不是合法能力 Scope）。写/动作在调用业务前强制校验并落本地审计 `vault.*`（成功与失败均记，target 截断 128 字符）；`GET /v1/vault/key` 复用 `vault:key:publish`。能力令牌可列表/撤销授权、刷新/读取签名公钥、发布自有公钥，以及在既有已验证信任内分享。
+- Tauri（`apps/client/src-tauri/src/lib.rs`）新增 11 个命令并注册：`vault_local_key`、`vault_publish_key`、`vault_refresh_peer_keys`、`vault_list_peer_keys`、`vault_verify_peer_key`、`vault_upload_file`、`vault_download_file`、`vault_share_file`、`vault_list_shares`、`vault_revoke_share`、`vault_download_shared_file`；前端 `core-bridge.ts` 增加完整类型化接口 + Tauri/浏览器预览两套实现。
+- 云盘页（`app-shell.ts` + `app.css`）新增“Stage 9 量子保险箱”面板：本机指纹/保护方式/发布、文件路径加密上传、保险箱文件解密下载与分享、签名公钥刷新与指纹核验（含密钥变更显式确认）、收到/发出授权列表、下载解密与撤销、聚合错误提示；手机宽度响应式布局。`pnpm run build`（`tsc --noEmit && vite build`）通过。
+- 数据目录说明：Tauri 使用 `app_local_data_dir()`；离线 `yusuo vault ... --data-dir` 默认使用 `dirs::data_local_dir()/Yusuo/data`（与 `yusuo serve` 一致）。两者未合并；使用离线 CLI 操作 Tauri 同一密钥库时须显式传入相同 `--data-dir`（或后续统一路径）。云端全链路由 Core/Tauri/本地 API 与示例验证，**未新增在线 `yusuo vault` 子命令**。
+
+#### 1.3 签名 Vault KEM 公钥包（`vault_trust.rs`）
+
+外层 JSON 严格 11 字段（`deny_unknown_fields`，版本化格式 `yusuo-vault-kem-signed-bundle` v1）：
+
+```json
+{
+  "format": "yusuo-vault-kem-signed-bundle",
+  "version": 1,
+  "bundle": { "format": "yusuo-vault-kem-public", "version": 1, "algorithm": "X25519+ML-KEM-768", "x25519_public_key_b64": "…", "mlkem768_public_key_b64": "…", "fingerprint_sha256": "…" },
+  "user_id": "<lowercase UUID>",
+  "device_id": "<lowercase UUID>",
+  "issued_at_ms": 1790000000000,
+  "signer_ed25519_pub_b64": "…",
+  "signer_mldsa65_pub_b64": "…",
+  "signer_fingerprint_sha256": "…",
+  "signature_ed25519_b64": "…",
+  "signature_mldsa65_b64": "…"
+}
+```
+
+签名消息（UTF-8，无换行）：
+`"YUSUO-VAULT-KEM-BUNDLE-V1|" || user_id || "|" || device_id || "|" || issued_at_ms || "|" || x25519_public_key_b64 || "|" || mlkem768_public_key_b64 || "|" || fingerprint_sha256`
+
+- 签名/验签用 `HybridSigningKey` / `HybridPublicKey` 的真实 Ed25519 + ML-DSA-65；**两个签名均须通过**。严格校验规范 UUID（小写带连字符）、规范带填充 Base64 精确长度、`signer_fingerprint_sha256 = SHA-256("YUSUO-HYBRID-PUB-V1|" || ed25519_pub || mldsa65_pub)`、内部 KEM 指纹重算一致、`issued_at_ms > 0`，并先验签再采信 claims；拒绝未知字段。空签名/签名载荷非法即使签名有效也拒绝。
+- `sign_bundle` 在返回前自验签；Rust 与 Python 服务端按同一消息字节独立实现并通过真实跨语言 API 往返验证（Rust 签名 → FastAPI 验签 → 存储 → Rust 拉取再验签）。
+
+#### 1.4 服务端签名公钥目录（`vault_key_bundles`）
+
+- 新增可逆 Alembic 迁移 **`0009`** 与 `VaultKeyBundle` 表：`device_id` 主键/FK、`user_id`、`bundle_json`、`vault_fingerprint_sha256`、`signer_fingerprint_sha256`、`issued_at_ms`、`created_at/updated_at`；`idx_vault_key_bundles_user_id`。服务端仍不接触 DEK/Vault 私钥。
+- 新路由：
+  - `PUT /v1/vault/keys/me`：当前登录设备发布/更新；验证严格 JSON（含重复键拒绝）、Base64/长度/指纹、签名者公钥必须与 `user_devices` 当前设备登记完全一致、`user_id/device_id` 等于当前认证主体、`issued_at_ms` 不超前 5 分钟；用真实 `HybridSignatureVerifier` 双验签。旧 `issued_at` 降级或同时间不同内容返回 409；同一 bundle 幂等 200。成功响应 `VaultKeyPublishResponse`（含 bundle 与指纹），`Cache-Control: private, no-store`。
+  - `GET /v1/vault/keys/me`：当前账号未吊销设备的公钥包（新→旧）。
+  - `GET /v1/vault/keys/{user_id}`：仅自己或已接受好友且双向未拉黑/双方 active；否则统一 404。只返回未吊销设备包；无包返回空列表。
+  - `/me` 路由声明在 `/{user_id}` 前，避免路径捕获。
+  - 并发首次发布遇到 `IntegrityError` 时，重试循环使用进入事务前捕获的 `device_id` 局部变量，避免 SQLAlchemy rollback 过期 ORM 实例后触发 `MissingGreenlet` 500。
+- `apps/server/openapi.json` 通过既有导出脚本重新生成（+355 行），未手改。服务端同时新增 3 个真实 ASGI 测试覆盖发布、好友可见性、陌生人/拉黑、设备吊销隐藏、降级/同时间篡改、签名/公钥/身份/未来时间/重复 JSON 键拒绝、幂等与数据库行不变。
+
+#### 1.5 本地 `peer_cache`（TOFU + 物理核验）
+
+- `sqlite.rs` 新增 `peer_cache` 表，保留设计文档字段并增加签名包索引列：
+  `(peer_user_id, peer_device_id)` 主键、`ed25519_pub`/`mldsa65_pub`/`kem_pub`（由验证后的签名包派生）、`endorsement_sig`（当前 NULL）、`physically_verified`、`last_lan_addrs_json`、`allow_p2p`、`trust_refreshed_at`（Unix 秒）、`revoked`、`signed_bundle_json`、`kem_fingerprint_sha256`、`signer_fingerprint_sha256`、`bundle_issued_at_ms`、`updated_at_ms`。
+- 写入/读取均重新完整验签并交叉校验索引列与原始 BLOB，发现 SQLite 被篡改即失败关闭。读取/选择只信任通过验签的记录；整个“读取→判定→写入”在单一 SQLite 事务中完成。
+- **TOFU 与变更告警**：首次缓存 `physically_verified=false`；同指纹刷新保留本地物理核验状态并只接受更新的签名包；签名者或 KEM 指纹任一变化时默认返回 409 且不改变记录；显式 `accept_key_change=true` 才替换并清零 `physically_verified`、清空 LAN 地址、刷新时间，要求重新核验。已吊销记录永不自动重新导入。
+- **权威目录对账**：每次 `vault_refresh_peer_keys` 以服务端返回的活跃设备全集为准；先对整批来包做验签、`user_id` 归属、重复设备与全部冲突预检（任一项失败都不产生部分写入），再应用缓存，并把本次缺席的既有未吊销设备在本地标记为 `revoked`。因此服务端已吊销/移除的设备不能再被 `select_peer_key` 选为分享目标；刷新结果返回该用户全部缓存记录（含 `revoked` 与 `physically_verified` 标志），云盘 UI 以整组替换方式更新该用户行。该对账仅在显式刷新时发生，尚无后台 24h 自动刷新。
+- **物理核验**：`mark_peer_key_physically_verified` 必须匹配缓存 KEM 指纹；可选签名者指纹也必须匹配。分享默认要求 `physically_verified=true`，未核验时 Core 返回 403（本地 API/Tauri 可按参数显式允许未核验；云盘 UI 默认不暴露绕过）。`select_peer_key` 优先已验证、再按签名包新旧/刷新时间稳定选择；可指定 `recipient_device_id`。
+- 该缓存当前用于保险箱接收方公钥；**并未实现 P2P QUIC/mDNS/STUN、24h 自动吊销刷新或直连传输**。
+
+#### 1.6 设备身份真实密钥与安全区持久化
+
+- `crypto.rs` 增加 `HybridSigningKey::generate_with_seed()`（64B：Ed25519 32B || ML-DSA-65 32B，OS CSPRNG）与 `from_seed_bytes()`；种子由 `Zeroizing` 持有。
+- 新增 `crates/yusuo-core/src/secure_store.rs`：`<data_dir>/secrets/<name>.secret`，Windows 当前用户 DPAPI（应用熵域、释放前零化）；非 Windows 0600/0700 + `lstat` 属主/权限/非 symlink 校验 + `geteuid`；原子暂存发布与跨进程锁；损坏/权限异常/格式不符失败关闭，不静默降级。
+- `YusuoCore::ensure_device_identity` 不再是结构占位：
+  - 真实密钥种子存入 `SecureSecretStore`（`device_identity_v1`），设备身份配置为 `identity_version=2`，包含真实 Ed25519/ML-DSA-65 公钥、`key_protection`。
+  - `device_id` 由混合公钥指纹通过带域分离 SHA-256 确定性派生为 UUIDv7 形状；首次并发启动得到同一身份，且不会出现同 device_id 换公钥导致服务端拒绝。
+  - 旧版占位身份（无 `identity_version=2`）在升级时被真实身份替换并生成新 `device_id`（旧占位公钥未用于真实签名，服务端禁止同 ID 静默换公钥）；v2 身份若安全区种子缺失/损坏或配置公钥被篡改则失败关闭，不静默轮换。
+  - 密码登录发送给云端的设备载荷仍仅包含服务端约定字段（不透传本地元数据）。该真实设备身份现已用于签发 Vault 公钥包；**尚未接入无密码挑战登录/自动续期、扫码背书或高危二次签名链路**。
+
+#### 1.7 能力令牌签发密钥持久化
+
+- `start_local_api_server` 与测试用 `build_local_api_router` 改为从 `SecureSecretStore` 加载/首次生成 64B `capability_issuer_v1` 种子，通过 `HybridSigningKey::from_seed_bytes` 构造签发权威；不再每进程随机。
+- 同一安全区种子跨进程重启得到同一 `kid` 与签发公钥：**重启后仍有效且未撤销的旧能力令牌继续可用**，撤销记录仍由 SQLite 实时生效并跨重启保持 401。种子文件缺失（如全新数据目录）会生成新签发权威、旧令牌失效；文件损坏/DPAPI 解封失败则启动失败，不降级明文。`server.json` 的 `capability_issuer` 仍只含公钥。
+- 更新重启回归测试：重启后 `kid` 不变、有效旧令牌 200、撤销令牌仍 401；新增 Vault 本地路由精确 Scope 回归，覆盖全部 11 条路由的 Owner-only/精确 Scope 边界、被移除高危 Scope 不可签发、接受公钥变更与允许未核验公钥必须 Owner；能力 Scope 白名单单测覆盖 6 个可委派 Vault Scope 与通配拒绝。
+
+### 2. 验证与真实链路证据
+
+#### 2.1 自动化门禁
+
+- Rust workspace：**63 passed**（core **53**、CLI **6**、client **3**、platform **1**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 通过；Android NDK 27 `cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过。
+- 新增测试：`secure_store` 4 个（幂等/损坏失败关闭/并发同一种子/非法名称长度，其中 Unix 权限回退 1 个仅 Linux 运行）；设备身份真实性与缺失种子/配置篡改/旧占位迁移；`vault_trust` 11 个（签名/全字段篡改/索引列篡改/TOFU/物理核验/变更冲突/吊销/选择排序）；`vault_flow` 2 个（服务端缺席设备本地撤销/禁止再选；冲突整批预检不部分写入与显式接受重核验）；能力签发跨重启保留；本地 API 11 路由授权矩阵；DPAPI 测试延续。
+- 服务端：**51 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；Alembic `0009` upgrade→downgrade→upgrade 通过。
+- 前端：`pnpm run build` 通过（TypeScript + Vite；CSS 58.28 kB、JS 213.51 kB）。
+
+#### 2.2 真实 FastAPI + SQLite + 本地磁盘对象存储端到端（非 mock）
+
+新增可复现示例 `apps/cli/examples/stage9_vault_cloud_smoke.rs`（不进 CI，需显式运行），在隔离目录启动真实 `yusuo_server.main:app`（SQLite 迁移至 `0009`，LocalDiskStorage 网关）与真实 `YusuoCore`：
+
+```powershell
+cargo run -p yusuo-cli --example stage9_vault_cloud_smoke --offline -- <server_url> <work_dir>
+```
+
+本次 Windows 实测通过：
+
+- 两个新账号及真实设备身份完成注册/登录与好友接受；双方设备 `identity_version=2`、`key_protection=windows-dpapi-current-user`；Alice/Bob 发布签名公钥包，Alice 从服务端目录拉取 Bob 包、双验签并写入 `peer_cache`，初始 `physically_verified=false`；刷新后指纹一致。
+- 未物理核验时 `vault_share_file` 被 Core 403 拒绝（服务端未收到分享请求）；核对 KEM/签名指纹并 `vault_verify_peer_key` 后，再次刷新保留物理核验状态且 `key_changed=false`。
+- 8,389,385B 明文（`8 MiB + 777B`）经客户端加密为 **8,389,503B / 3 块**密文，服务端返回 `multipart` 并成功完成分片上传；文件被标记为 `is_vault`、**密文不落明文**。Alice 回读 owner 信封并下载解密，完整性校验通过且字节一致。
+- Alice 重封装分享给 Bob → Bob `vault_list_shares(received)` 得到接收方专属信封 → 下载同一原密文并解密，`integrity_verified=true` 且 8MB 明文 SHA 一致；说明无需口令、服务端零 DEK、零拷贝密文。
+- **本地 API 实测**：启动真实 Axum 本地 API（Owner 令牌）调用 `GET /v1/vault/key`、`GET /v1/vault/peers`、`POST /v1/vault/files/upload`（第二份 4,127B 明文）、`POST /v1/vault/files/download`、`POST /v1/vault/shares`、Bob 下载解密、`DELETE /v1/vault/shares/{id}`；撤销后 Bob 再次下载失败且无输出。以上全部经真实 Core + 真实 HTTP 服务 + 真实磁盘/SQLite。
+- 主授权撤销后 Bob 的 received 列表为空，旧 `grant_id` 下载失败且目标文件不存在。测试进程、隔离数据库/存储与 discovery 文件已清理，未触碰用户运行实例。
+
+#### 2.3 能力令牌持久化真实重启烟雾
+
+以真实独立 `yusuo serve --headless` 进程与隔离数据目录执行：首次启动签发 `kid=fe788d…` 与 `chat:read` 能力，`GET /v1/conversations` 200；强停并重启后 **`kid` 相同、旧令牌仍 200**；Owner 撤销后立即 401；再次强停重启后 **`kid` 仍相同、旧令牌仍 401**；安全区文件头为 `YUSUO-SECURE-SECRET-V1-DPAPI`。测试目录与进程清理完毕。
+
+#### GitHub Actions 远端复核（提交 `<待推送>`）
+
+待提交推送后补充运行链接。本轮变更覆盖 Server、Rust/Client 与移动端编译路径，需分别核验 Server CI、Client & Rust Core CI、Mobile CI；在真实结果出来前不虚报通过。
+
+### 3. 仍存在的边界（不得宣称完整 Stage 9）
+
+- **平台安全区仍不完整**：Windows 为当前用户 DPAPI（非 TPM、非硬件不可导出密钥，不隔离同 OS 用户恶意进程）；Linux/macOS/iOS/Android 为经权限/属主校验的 0600 软件文件回退，**不是 Keychain / Secure Enclave / Android Keystore**。`ensure_device_identity` 与能力签发种子尚未使用 TPM/Keychain；同用户可写 `secrets/` 或 `vault/keys/` 的恶意进程不在威胁模型内。
+- **设备身份只完成密钥与签名接入**：真实设备密钥已用于 Vault 公钥包；无密码设备挑战登录/静默续期、二维码背书链、高危操作二次签名与设备吊销广播尚未接入；旧版占位设备在服务端可能残留旧记录；无设备密钥轮换/迁移仪式。
+- **Vault 分享是单接收设备**：`vault_share_file` 默认选择一位对端设备并生成一个接收方信封；没有向同一用户多设备扇出、跨设备恢复/导出、密钥轮换 UI。`peer_cache` 物理核验是用户确认的本地标志，没有二维码生成/扫码自动核验；首次信任仍依赖服务端设备登记与用户核对指纹。设备吊销/移除仅在显式 `vault_refresh_peer_keys` 时对账并本地置 `revoked`；若从未刷新，旧缓存仍可能被选中（无后台 24h 自动刷新），因此分享前应刷新并检查 `revoked` 状态。
+- **服务端目录信任边界**：服务端验证签名者公钥匹配该用户已登记设备，但客户端首次拉取仍依赖服务端给出的用户↔设备映射；TOFU 锁定后变更需显式重新核验。未做跨设备背书链验证。
+- **本地 API 授权边界**：为防任意宿主文件读写，`POST /v1/vault/files/upload|download`、`POST /v1/vault/shares/{id}/download`、`POST /v1/vault/peers/verify` 以及 `accept_key_change=true`/`allow_unverified_recipient_key=true` 仅允许持有 `server.json` 全权限的 Owner 调用；受限能力令牌只有 6 个可委派 Vault Scope，不能代替用户建立物理信任、放宽未核验分享或读写任意本地路径。Tauri 云盘 UI 以 Owner 身份操作，等同本机用户授权。
+- **P2P 未实现**：`peer_cache` 仅提供公钥缓存与选择，没有 mDNS 隐私指纹、STUN 信令、QUIC 直连、24h 自动吊销刷新或 2 秒服务端降级，不能计作 P2P 验收。
+- **验收环境边界**：真实云端 E2E 使用本机 FastAPI + SQLite + LocalDiskStorage，不是生产 HTTPS/Tencent COS/PostgreSQL；Tauri 部分验证到 Rust 命令编译、前端 TypeScript 构建和浏览器级 mock IPC 交互检查，尚未在真实桌面 Tauri 窗口中手工点击验收。未新增在线 `yusuo vault` CLI 命令；离线 CLI 与 Tauri 默认数据目录仍未统一。
+- **原有边界仍在**：整文件替换重放防护（`vault_id` 未 pin/未绑定服务端 file_id）、CLI 双文件崩溃原子性、2 GiB/5 GB 性能与断点续传验收、openHiTLS/PQCP `:8443`、E2EE（仍失败关闭）、SLH-DSA、.yusuo-proof 服务端时间戳/UI、#3 安全面板、Remote-SSH 实测、Release 签名等均未完成。
+
+### 4. 建议的下一增量
+
+1. 将真实设备身份接入 `POST /v1/auth/challenge` + `device/login` 无密码登录/续期与二维码背书/高危操作签名链，随后为 macOS/iOS/Android 接入 Keychain/Keystore（不可用时失败关闭）。
+2. 为 Vault 增加多设备信封扇出/跨设备恢复与密钥轮换审计；在客户端 pin `vault_id` + 密文 SHA-256 或签名文件清单以抵抗整文件重放；把离线 CLI 与 Tauri 数据目录统一。
+3. 将 `peer_cache` 扩展到 P2P（mDNS/STUN/QUIC、24h 吊销刷新与 2 秒回退），并推进 openHiTLS + PQCP 网关、E2EE Sender Keys 与真实桌面/远端验收。

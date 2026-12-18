@@ -3,12 +3,14 @@
 //! 安全不变量: 严禁将 Bearer 令牌写入 URL Query；所有错误信封统一解析为 CoreError::CloudApi。
 //! 运维关联: 契约与 apps/server/openapi.json (Stage 1–5) 严格对齐。
 
+use std::path::Path;
 use std::sync::RwLock;
 use std::time::Duration;
 
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -50,6 +52,8 @@ pub struct CloudLoginResult {
 /// 面向云端网关的异步 HTTP 客户端。
 pub struct CloudApiClient {
     http: Client,
+    /// 长超时传输客户端：仅用于经本地 Core 代理的大文件上传/下载（最大 2 GiB）。
+    http_transfer: Client,
     base_url: RwLock<String>,
     last_tls_group: RwLock<String>,
 }
@@ -62,8 +66,14 @@ impl CloudApiClient {
             .timeout(Duration::from_secs(30))
             .user_agent("YusuoCore/0.1.0")
             .build()?;
+        let http_transfer = Client::builder()
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(1800))
+            .user_agent("YusuoCore/0.1.0")
+            .build()?;
         Ok(Self {
             http,
+            http_transfer,
             base_url: RwLock::new(base_url.trim_end_matches('/').to_string()),
             last_tls_group: RwLock::new("unknown".to_string()),
         })
@@ -131,6 +141,38 @@ impl CloudApiClient {
             code: "COMMON_INTERNAL_ERROR".to_string(),
             message: format!("云端返回状态码 {status}"),
         })
+    }
+
+    /// 仅接受云端返回的相对 `/v1/...` 代理端点并拼接到当前 base URL，避免把 Bearer 令牌发往任意主机。
+    fn resolve_api_endpoint(&self, endpoint: &str) -> CoreResult<String> {
+        let trimmed = endpoint.trim();
+        if !trimmed.starts_with("/v1/")
+            || trimmed.starts_with("//")
+            || trimmed.contains("..")
+            || trimmed.len() > 2048
+        {
+            return Err(CoreError::Validation(
+                "云端返回的文件代理端点不合法（必须为相对 /v1/ 路径）".to_string(),
+            ));
+        }
+        Ok(format!("{}{}", self.base_url(), trimmed))
+    }
+
+    async fn response_error(&self, resp: Response) -> CoreError {
+        let status = resp.status().as_u16();
+        let text = resp.text().await.unwrap_or_default();
+        if let Ok(envelope) = serde_json::from_str::<CloudErrorEnvelope>(&text) {
+            return CoreError::CloudApi {
+                status,
+                code: envelope.code,
+                message: envelope.message,
+            };
+        }
+        CoreError::CloudApi {
+            status,
+            code: "COMMON_INTERNAL_ERROR".to_string(),
+            message: format!("云端返回状态码 {status}"),
+        }
     }
 
     /// 探测云端存活探针 `GET /healthz`。
@@ -368,6 +410,269 @@ impl CloudApiClient {
         let resp = self.http.get(url).bearer_auth(access_token).send().await?;
         let (val, _) = self.parse_json_response(resp).await?;
         Ok(val)
+    }
+
+    /// 发起云盘/保险箱上传预占 `POST /v1/files/uploads/init`。
+    pub async fn init_drive_upload(
+        &self,
+        access_token: &str,
+        payload: &Value,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/files/uploads/init", self.base_url());
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(payload)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 向服务端代理端点上传完整内容或单个分片（`PUT`，长超时客户端）。
+    pub async fn upload_drive_bytes(
+        &self,
+        access_token: &str,
+        endpoint: &str,
+        bytes: Vec<u8>,
+    ) -> CoreResult<Value> {
+        let url = self.resolve_api_endpoint(endpoint)?;
+        let resp = self
+            .http_transfer
+            .put(url)
+            .bearer_auth(access_token)
+            .header(reqwest::header::CONTENT_TYPE, "application/octet-stream")
+            .body(bytes)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 完成分片上传合并 `POST /v1/files/{id}/complete`。
+    pub async fn complete_drive_upload(
+        &self,
+        access_token: &str,
+        endpoint: &str,
+    ) -> CoreResult<Value> {
+        let url = self.resolve_api_endpoint(endpoint)?;
+        let resp = self
+            .http_transfer
+            .post(url)
+            .bearer_auth(access_token)
+            .json(&json!({}))
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 删除本人云盘文件（`permanent=true` 时用于上传失败回滚预占）。
+    pub async fn delete_drive_file(
+        &self,
+        access_token: &str,
+        file_id: &str,
+        permanent: bool,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/files/{}?permanent={}",
+            self.base_url(),
+            percent_encode_query(file_id),
+            if permanent { "true" } else { "false" }
+        );
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 读取本人保险箱信封 `GET /v1/vault/files/{file_id}/envelope`。
+    pub async fn get_vault_owner_envelope(
+        &self,
+        access_token: &str,
+        file_id: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/vault/files/{}/envelope",
+            self.base_url(),
+            percent_encode_query(file_id)
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 创建保险箱好友专属信封授权 `POST /v1/vault/files/{file_id}/share`。
+    pub async fn create_vault_share(
+        &self,
+        access_token: &str,
+        file_id: &str,
+        payload: &Value,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/vault/files/{}/share",
+            self.base_url(),
+            percent_encode_query(file_id)
+        );
+        let resp = self
+            .http
+            .post(url)
+            .bearer_auth(access_token)
+            .json(payload)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 列出当前用户有效保险箱授权 `GET /v1/vault/shares?direction=...`。
+    pub async fn list_vault_shares(
+        &self,
+        access_token: &str,
+        direction: &str,
+    ) -> CoreResult<Value> {
+        if !matches!(direction, "received" | "sent") {
+            return Err(CoreError::Validation(
+                "保险箱授权方向必须为 received 或 sent".to_string(),
+            ));
+        }
+        let url = format!(
+            "{}/v1/vault/shares?direction={}",
+            self.base_url(),
+            direction
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 撤销保险箱授权 `DELETE /v1/vault/shares/{grant_id}`。
+    pub async fn revoke_vault_share(
+        &self,
+        access_token: &str,
+        grant_id: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/vault/shares/{}",
+            self.base_url(),
+            percent_encode_query(grant_id)
+        );
+        let resp = self
+            .http
+            .delete(url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 发布本设备签名的 Vault KEM 公钥包 `PUT /v1/vault/keys/me`。
+    pub async fn publish_vault_key_bundle(
+        &self,
+        access_token: &str,
+        signed_bundle: &Value,
+    ) -> CoreResult<Value> {
+        let url = format!("{}/v1/vault/keys/me", self.base_url());
+        let resp = self
+            .http
+            .put(url)
+            .bearer_auth(access_token)
+            .json(signed_bundle)
+            .send()
+            .await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 获取当前用户全部有效设备的签名公钥包 `GET /v1/vault/keys/me`。
+    pub async fn get_my_vault_key_bundles(&self, access_token: &str) -> CoreResult<Value> {
+        let url = format!("{}/v1/vault/keys/me", self.base_url());
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 获取好友/自己的有效设备签名公钥包 `GET /v1/vault/keys/{user_id}`。
+    pub async fn get_vault_key_bundles(
+        &self,
+        access_token: &str,
+        user_id: &str,
+    ) -> CoreResult<Value> {
+        let url = format!(
+            "{}/v1/vault/keys/{}",
+            self.base_url(),
+            percent_encode_query(user_id)
+        );
+        let resp = self.http.get(url).bearer_auth(access_token).send().await?;
+        let (val, _) = self.parse_json_response(resp).await?;
+        Ok(val)
+    }
+
+    /// 将云端代理下载的密文流式写入全新临时文件；超过 max_bytes 立即中止并删除半成品。
+    pub async fn download_drive_content_to_file(
+        &self,
+        access_token: &str,
+        endpoint: &str,
+        destination: &Path,
+        max_bytes: u64,
+    ) -> CoreResult<u64> {
+        let url = self.resolve_api_endpoint(endpoint)?;
+        let mut resp = self
+            .http_transfer
+            .get(url)
+            .bearer_auth(access_token)
+            .send()
+            .await?;
+        let _ = self.capture_tls_header(&resp);
+        if !resp.status().is_success() {
+            return Err(self.response_error(resp).await);
+        }
+        let mut file = tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(destination)
+            .await?;
+        let mut total = 0_u64;
+        loop {
+            match resp.chunk().await {
+                Ok(Some(chunk)) => {
+                    total = total
+                        .checked_add(chunk.len() as u64)
+                        .ok_or_else(|| CoreError::Validation("云端下载长度溢出".to_string()))?;
+                    if total > max_bytes {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(destination).await;
+                        return Err(CoreError::Validation(
+                            "云端下载内容超过本地保险箱上限，已中止".to_string(),
+                        ));
+                    }
+                    if let Err(error) = file.write_all(&chunk).await {
+                        drop(file);
+                        let _ = tokio::fs::remove_file(destination).await;
+                        return Err(error.into());
+                    }
+                }
+                Ok(None) => break,
+                Err(error) => {
+                    drop(file);
+                    let _ = tokio::fs::remove_file(destination).await;
+                    return Err(error.into());
+                }
+            }
+        }
+        if let Err(error) = file.flush().await {
+            drop(file);
+            let _ = tokio::fs::remove_file(destination).await;
+            return Err(error.into());
+        }
+        let _ = file.sync_all().await;
+        Ok(total)
     }
 
     /// 拉取超级管理员系统健康与存储水位 `GET /v1/admin/system/health`。

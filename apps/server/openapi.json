@@ -5181,6 +5181,193 @@
         "title": "ValidationError",
         "type": "object"
       },
+      "VaultKemPublicKeyBundle": {
+        "additionalProperties": false,
+        "description": "Rust 兼容的保险箱 KEM 公开公钥包（严格字段集、规范 Base64 与指纹一致性）。",
+        "properties": {
+          "algorithm": {
+            "const": "X25519+ML-KEM-768",
+            "title": "Algorithm",
+            "type": "string"
+          },
+          "fingerprint_sha256": {
+            "description": "SHA256('YUSUO-VAULT-KEM-PUB-V1|' || x25519_pub || mlkem_pub) 小写十六进制",
+            "title": "Fingerprint Sha256",
+            "type": "string"
+          },
+          "format": {
+            "const": "yusuo-vault-kem-public",
+            "title": "Format",
+            "type": "string"
+          },
+          "mlkem768_public_key_b64": {
+            "description": "1184 字节 ML-KEM-768 公钥的规范带填充 Base64",
+            "title": "Mlkem768 Public Key B64",
+            "type": "string"
+          },
+          "version": {
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          },
+          "x25519_public_key_b64": {
+            "description": "32 字节 X25519 公钥的规范带填充 Base64",
+            "title": "X25519 Public Key B64",
+            "type": "string"
+          }
+        },
+        "required": [
+          "format",
+          "version",
+          "algorithm",
+          "x25519_public_key_b64",
+          "mlkem768_public_key_b64",
+          "fingerprint_sha256"
+        ],
+        "title": "VaultKemPublicKeyBundle",
+        "type": "object"
+      },
+      "VaultKemSignedBundle": {
+        "additionalProperties": false,
+        "description": "设备 Ed25519 + ML-DSA-65 混合签名的保险箱 KEM 公钥外层信封（严格拒绝未知字段）。",
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/VaultKemPublicKeyBundle"
+          },
+          "device_id": {
+            "description": "小写规范 UUID，必须与认证设备一致",
+            "title": "Device Id",
+            "type": "string"
+          },
+          "format": {
+            "const": "yusuo-vault-kem-signed-bundle",
+            "title": "Format",
+            "type": "string"
+          },
+          "issued_at_ms": {
+            "description": "UTC 毫秒签发时间（必须为正整数且不得超前当前时间 5 分钟以上）",
+            "exclusiveMinimum": 0.0,
+            "maximum": 9.223372036854776e+18,
+            "title": "Issued At Ms",
+            "type": "integer"
+          },
+          "signature_ed25519_b64": {
+            "description": "64 字节 Ed25519 签名的规范 Base64",
+            "title": "Signature Ed25519 B64",
+            "type": "string"
+          },
+          "signature_mldsa65_b64": {
+            "description": "3309 字节 ML-DSA-65 签名的规范 Base64",
+            "title": "Signature Mldsa65 B64",
+            "type": "string"
+          },
+          "signer_ed25519_pub_b64": {
+            "description": "32 字节 Ed25519 设备公钥的规范 Base64",
+            "title": "Signer Ed25519 Pub B64",
+            "type": "string"
+          },
+          "signer_fingerprint_sha256": {
+            "description": "SHA256('YUSUO-HYBRID-PUB-V1|' || ed25519_pub || mldsa65_pub) 小写十六进制",
+            "title": "Signer Fingerprint Sha256",
+            "type": "string"
+          },
+          "signer_mldsa65_pub_b64": {
+            "description": "1952 字节 ML-DSA-65 设备公钥的规范 Base64",
+            "title": "Signer Mldsa65 Pub B64",
+            "type": "string"
+          },
+          "user_id": {
+            "description": "小写规范 UUID，必须与认证用户一致",
+            "title": "User Id",
+            "type": "string"
+          },
+          "version": {
+            "maximum": 1.0,
+            "minimum": 1.0,
+            "title": "Version",
+            "type": "integer"
+          }
+        },
+        "required": [
+          "format",
+          "version",
+          "bundle",
+          "user_id",
+          "device_id",
+          "issued_at_ms",
+          "signer_ed25519_pub_b64",
+          "signer_mldsa65_pub_b64",
+          "signer_fingerprint_sha256",
+          "signature_ed25519_b64",
+          "signature_mldsa65_b64"
+        ],
+        "title": "VaultKemSignedBundle",
+        "type": "object"
+      },
+      "VaultKeyListResponse": {
+        "description": "指定用户未吊销设备的已签名 KEM 公钥包列表（按 issued_at_ms 降序）。",
+        "properties": {
+          "items": {
+            "items": {
+              "$ref": "#/components/schemas/VaultKemSignedBundle"
+            },
+            "title": "Items",
+            "type": "array"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "items"
+        ],
+        "title": "VaultKeyListResponse",
+        "type": "object"
+      },
+      "VaultKeyPublishResponse": {
+        "description": "当前设备最新已签名 KEM 公钥包发布结果。",
+        "properties": {
+          "bundle": {
+            "$ref": "#/components/schemas/VaultKemSignedBundle"
+          },
+          "device_id": {
+            "format": "uuid",
+            "title": "Device Id",
+            "type": "string"
+          },
+          "issued_at_ms": {
+            "title": "Issued At Ms",
+            "type": "integer"
+          },
+          "signer_fingerprint_sha256": {
+            "title": "Signer Fingerprint Sha256",
+            "type": "string"
+          },
+          "user_id": {
+            "format": "uuid",
+            "title": "User Id",
+            "type": "string"
+          },
+          "vault_fingerprint_sha256": {
+            "title": "Vault Fingerprint Sha256",
+            "type": "string"
+          }
+        },
+        "required": [
+          "user_id",
+          "device_id",
+          "vault_fingerprint_sha256",
+          "signer_fingerprint_sha256",
+          "issued_at_ms",
+          "bundle"
+        ],
+        "title": "VaultKeyPublishResponse",
+        "type": "object"
+      },
       "VaultOwnerEnvelopeResponse": {
         "description": "仅返回给保险箱文件所有者的本地解封信封（绝不由通用文件列表暴露）。",
         "properties": {
@@ -11949,6 +12136,174 @@
           }
         },
         "summary": "Create Vault Share",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/keys/me": {
+      "get": {
+        "description": "列出当前用户全部未吊销设备的已签名保险箱 KEM 公钥包（最新优先）。",
+        "operationId": "list_my_vault_key_bundles_v1_vault_keys_me_get",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultKeyListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List My Vault Key Bundles",
+        "tags": [
+          "storage"
+        ]
+      },
+      "put": {
+        "description": "发布或更新当前认证设备的已签名保险箱 KEM 公钥包（严格验签、防降级）。",
+        "operationId": "publish_my_vault_key_bundle_v1_vault_keys_me_put",
+        "parameters": [
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/VaultKemSignedBundle"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultKeyPublishResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Publish My Vault Key Bundle",
+        "tags": [
+          "storage"
+        ]
+      }
+    },
+    "/v1/vault/keys/{user_id}": {
+      "get": {
+        "description": "仅本人或已接受且双向无拉黑好友可读取目标用户的未吊销设备公钥包。",
+        "operationId": "list_user_vault_key_bundles_v1_vault_keys__user_id__get",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "user_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "User Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/VaultKeyListResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "List User Vault Key Bundles",
         "tags": [
           "storage"
         ]

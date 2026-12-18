@@ -481,6 +481,154 @@ async fn list_drive_files(state: State<'_, ClientAppState>) -> Result<serde_json
     state.core.list_drive_files().await.map_err(map_err)
 }
 
+/// 读取/初始化本机真实设备身份与 Vault KEM 密钥状态（不含私钥）。
+#[tauri::command]
+fn vault_local_key(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state.core.vault_local_key().map_err(map_err)
+}
+
+/// 生成并发布当前设备签名的 Vault KEM 公钥包（ML-DSA-65 + Ed25519 混合签名）。
+#[tauri::command]
+async fn vault_publish_key(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state.core.publish_vault_key().await.map_err(map_err)
+}
+
+/// 从云端目录拉取并验签指定用户的 Vault 公钥包，写入本地 peer_cache。
+#[tauri::command]
+async fn vault_refresh_peer_keys(
+    state: State<'_, ClientAppState>,
+    user_id: String,
+    accept_key_change: Option<bool>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_refresh_peer_keys(&user_id, accept_key_change.unwrap_or(false))
+        .await
+        .map_err(map_err)
+}
+
+/// 列出本地 peer_cache 中缓存的对端 Vault 公钥记录。
+#[tauri::command]
+fn vault_list_peer_keys(state: State<'_, ClientAppState>) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_list_peer_keys()
+        .map(|items| serde_json::json!({ "items": items }))
+        .map_err(map_err)
+}
+
+/// 用户核对指纹后标记对端公钥为物理核验通过。
+#[tauri::command]
+fn vault_verify_peer_key(
+    state: State<'_, ClientAppState>,
+    user_id: String,
+    device_id: String,
+    expected_kem_fingerprint_sha256: String,
+    expected_signer_fingerprint_sha256: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_verify_peer_key(
+            &user_id,
+            &device_id,
+            &expected_kem_fingerprint_sha256,
+            expected_signer_fingerprint_sha256.as_deref(),
+        )
+        .and_then(|record| serde_json::to_value(record).map_err(Into::into))
+        .map_err(map_err)
+}
+
+/// 本地加密并上传保险箱文件（4 MiB 分块 AES-256-GCM，密文直传服务端代理）。
+#[tauri::command]
+async fn vault_upload_file(
+    state: State<'_, ClientAppState>,
+    path: String,
+    name: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_upload_file(std::path::Path::new(&path), name.as_deref())
+        .await
+        .map_err(map_err)
+}
+
+/// 下载本人保险箱密文并用安全区私钥解密到指定输出路径。
+#[tauri::command]
+async fn vault_download_file(
+    state: State<'_, ClientAppState>,
+    file_id: String,
+    output_path: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_download_file(&file_id, std::path::Path::new(&output_path))
+        .await
+        .map_err(map_err)
+}
+
+/// 从 peer_cache 选择接收方签名公钥，重封装 DEK 并创建免口令分享授权。
+#[tauri::command]
+async fn vault_share_file(
+    state: State<'_, ClientAppState>,
+    file_id: String,
+    recipient_user_id: String,
+    recipient_device_id: Option<String>,
+    allow_unverified_recipient_key: Option<bool>,
+    ttl_seconds: Option<u64>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_share_file(
+            &file_id,
+            &recipient_user_id,
+            recipient_device_id.as_deref(),
+            allow_unverified_recipient_key.unwrap_or(false),
+            ttl_seconds,
+        )
+        .await
+        .map_err(map_err)
+}
+
+/// 列出本人收到/发出的有效保险箱授权。
+#[tauri::command]
+async fn vault_list_shares(
+    state: State<'_, ClientAppState>,
+    direction: Option<String>,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_list_shares(direction.as_deref().unwrap_or("received"))
+        .await
+        .map_err(map_err)
+}
+
+/// 撤销本人发出的保险箱授权。
+#[tauri::command]
+async fn vault_revoke_share(
+    state: State<'_, ClientAppState>,
+    grant_id: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_revoke_share(&grant_id)
+        .await
+        .map_err(map_err)
+}
+
+/// 下载并解密好友分享的保险箱文件（只取接收方专属信封与同一原密文）。
+#[tauri::command]
+async fn vault_download_shared_file(
+    state: State<'_, ClientAppState>,
+    grant_id: String,
+    output_path: String,
+) -> Result<serde_json::Value, String> {
+    state
+        .core
+        .vault_download_shared_file(&grant_id, std::path::Path::new(&output_path))
+        .await
+        .map_err(map_err)
+}
+
 /// 调用云端唯一 AI 网关并返回聚合后的回答文本。
 #[tauri::command]
 async fn ai_chat(
@@ -890,6 +1038,17 @@ pub fn run() {
             login_account,
             logout_account,
             list_drive_files,
+            vault_local_key,
+            vault_publish_key,
+            vault_refresh_peer_keys,
+            vault_list_peer_keys,
+            vault_verify_peer_key,
+            vault_upload_file,
+            vault_download_file,
+            vault_share_file,
+            vault_list_shares,
+            vault_revoke_share,
+            vault_download_shared_file,
             ai_chat,
             admin_system_health,
             admin_ai_config,

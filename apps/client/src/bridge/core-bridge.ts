@@ -189,6 +189,164 @@ export interface DriveFilesPayload {
   quota: StorageQuota;
 }
 
+/** Stage 9：可公开交换的保险箱 KEM 公钥包（X25519 + ML-KEM-768），不含任何私钥材料。 */
+export interface VaultPublicKeyBundle {
+  format: string;
+  version: number;
+  algorithm: string;
+  x25519_public_key_b64: string;
+  mlkem768_public_key_b64: string;
+  fingerprint_sha256: string;
+}
+
+/** Stage 9：由设备 Ed25519 + ML-DSA-65 混合签名密钥签名的 Vault KEM 公钥包。 */
+export interface VaultSignedPublicKeyBundle {
+  format: string;
+  version: number;
+  bundle: VaultPublicKeyBundle;
+  user_id: string;
+  device_id: string;
+  issued_at_ms: number;
+  signer_ed25519_pub_b64: string;
+  signer_mldsa65_pub_b64: string;
+  signer_fingerprint_sha256: string;
+  signature_ed25519_b64: string;
+  signature_mldsa65_b64: string;
+}
+
+/** 本机 Vault KEM 密钥状态（仅公开材料，私钥永不导出）。 */
+export interface VaultLocalKeyState {
+  fingerprint_sha256: string;
+  public_bundle: VaultPublicKeyBundle;
+  key_protection: string;
+  key_store: string;
+  private_key_exported: boolean;
+}
+
+/** 发布签名公钥包的结果。 */
+export interface VaultPublishKeyResult {
+  published: boolean;
+  signed_bundle: VaultSignedPublicKeyBundle;
+  response: unknown;
+}
+
+/** 本地 peer_cache 中的一条对端 Vault 公钥信任记录。 */
+export interface VaultPeerKeyRecord {
+  peer_user_id: string;
+  peer_device_id: string;
+  ed25519_pub_b64: string;
+  mldsa65_pub_b64: string;
+  signer_fingerprint_sha256: string;
+  kem_fingerprint_sha256: string;
+  signed_bundle: VaultSignedPublicKeyBundle;
+  physically_verified: boolean;
+  trust_refreshed_at: number;
+  revoked: boolean;
+  allow_p2p: boolean;
+  last_lan_addrs_json: string | null;
+}
+
+export interface VaultPeerKeysPayload {
+  items: VaultPeerKeyRecord[];
+}
+
+/** 从云端目录拉取并验签指定用户公钥包的结果；key_changed 仅在显式接受变更后为 true。 */
+export interface VaultRefreshPeerKeysResult {
+  user_id: string;
+  items: VaultPeerKeyRecord[];
+  key_changed: boolean;
+}
+
+/** 加密上传结果（仅公开元数据，不含 DEK 或明文）。 */
+export interface VaultUploadResult {
+  status: "uploaded";
+  file_id: string;
+  name: string;
+  drive_file: DriveFileItem;
+  vault_id: string;
+  owner_fingerprint_sha256: string;
+  plaintext_size: number;
+  ciphertext_size: number;
+  plaintext_sha256: string;
+  ciphertext_sha256: string;
+  chunk_size_bytes: number;
+  chunk_count: number;
+  upload_strategy: string;
+}
+
+/** 保险箱解密完成后的完整性报告。 */
+export interface VaultDecryptReport {
+  envelope_version: string;
+  vault_id: string;
+  recipient_fingerprint_sha256: string;
+  plaintext_size: number;
+  ciphertext_size: number;
+  plaintext_sha256: string;
+  chunk_size_bytes: number;
+  chunk_count: number;
+  integrity_verified: boolean;
+}
+
+/** 解密本人保险箱文件的结果。 */
+export interface VaultDownloadResult {
+  status: "downloaded";
+  file_id: string;
+  output: string;
+  report: VaultDecryptReport;
+}
+
+export type VaultShareDirection = "received" | "sent";
+
+/** 保险箱免口令分享授权（接收方响应含专属信封与下载端点，发送方响应不含）。 */
+export interface VaultShareItem {
+  id: string;
+  file_id: string;
+  file_name: string;
+  file_size_bytes: number;
+  grantor_id: string;
+  recipient_id: string;
+  envelope_version: string;
+  envelope_b64?: string | null;
+  download_endpoint?: string | null;
+  created_at: string;
+  expires_at: string;
+}
+
+export interface VaultShareList {
+  direction: VaultShareDirection;
+  items: VaultShareItem[];
+}
+
+/** 创建分享授权的结果（包含所选接收方设备的已验签公钥指纹）。 */
+export interface VaultShareResult {
+  grant: VaultShareItem;
+  file_id: string;
+  vault_id: string;
+  recipient_user_id: string;
+  recipient_device_id: string;
+  recipient_kem_fingerprint_sha256: string;
+  recipient_signer_fingerprint_sha256: string;
+  recipient_physically_verified: boolean;
+  ttl_seconds: number;
+}
+
+export interface VaultRevokeShareResult {
+  id: string;
+  revoked_at: string;
+}
+
+/** 下载并解密好友分享的结果。 */
+export interface VaultSharedDownloadResult {
+  status: "downloaded";
+  grant_id: string;
+  file_id: string | null;
+  file_name: string | null;
+  grantor_id: string | null;
+  expires_at: string | null;
+  output: string;
+  report: VaultDecryptReport;
+}
+
 export interface AiChatMessage {
   role: "system" | "user" | "assistant";
   content: string;
@@ -391,6 +549,28 @@ export interface CoreBridge {
   loginAccount(username: string, password: string): Promise<SystemStatus>;
   logoutAccount(): Promise<void>;
   listDriveFiles(): Promise<DriveFilesPayload>;
+  vaultLocalKey(): Promise<VaultLocalKeyState>;
+  vaultPublishKey(): Promise<VaultPublishKeyResult>;
+  vaultRefreshPeerKeys(userId: string, acceptKeyChange?: boolean): Promise<VaultRefreshPeerKeysResult>;
+  vaultListPeerKeys(): Promise<VaultPeerKeysPayload>;
+  vaultVerifyPeerKey(
+    userId: string,
+    deviceId: string,
+    expectedKemFingerprint: string,
+    expectedSignerFingerprint?: string,
+  ): Promise<VaultPeerKeyRecord>;
+  vaultUploadFile(path: string, name?: string): Promise<VaultUploadResult>;
+  vaultDownloadFile(fileId: string, outputPath: string): Promise<VaultDownloadResult>;
+  vaultShareFile(
+    fileId: string,
+    recipientUserId: string,
+    recipientDeviceId?: string,
+    allowUnverified?: boolean,
+    ttlSeconds?: number,
+  ): Promise<VaultShareResult>;
+  vaultListShares(direction?: VaultShareDirection): Promise<VaultShareList>;
+  vaultRevokeShare(grantId: string): Promise<VaultRevokeShareResult>;
+  vaultDownloadSharedFile(grantId: string, outputPath: string): Promise<VaultSharedDownloadResult>;
   aiChat(messages: AiChatMessage[]): Promise<AiChatResult>;
   adminSystemHealth(): Promise<AdminHealth>;
   adminAiConfig(): Promise<AdminAiConfig>;
@@ -418,6 +598,9 @@ export interface CoreBridge {
 function detectTauriRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
+
+const VAULT_DESKTOP_ONLY_MESSAGE =
+  "量子保险箱真实流程仅在桌面 Tauri 客户端可用；浏览器预览模式不提供本机密钥、加解密与分享操作。";
 
 const STICKER_MIME_TYPES: ReadonlySet<string> = new Set([
   "image/png",
@@ -717,6 +900,92 @@ class TauriCoreBridge implements CoreBridge {
 
   public listDriveFiles(): Promise<DriveFilesPayload> {
     return invoke<DriveFilesPayload>("list_drive_files");
+  }
+
+  public vaultLocalKey(): Promise<VaultLocalKeyState> {
+    return invoke<VaultLocalKeyState>("vault_local_key");
+  }
+
+  public vaultPublishKey(): Promise<VaultPublishKeyResult> {
+    return invoke<VaultPublishKeyResult>("vault_publish_key");
+  }
+
+  public vaultRefreshPeerKeys(
+    userId: string,
+    acceptKeyChange = false,
+  ): Promise<VaultRefreshPeerKeysResult> {
+    return invoke<VaultRefreshPeerKeysResult>("vault_refresh_peer_keys", {
+      userId,
+      acceptKeyChange,
+    });
+  }
+
+  public vaultListPeerKeys(): Promise<VaultPeerKeysPayload> {
+    return invoke<VaultPeerKeysPayload>("vault_list_peer_keys");
+  }
+
+  public vaultVerifyPeerKey(
+    userId: string,
+    deviceId: string,
+    expectedKemFingerprint: string,
+    expectedSignerFingerprint?: string,
+  ): Promise<VaultPeerKeyRecord> {
+    return invoke<VaultPeerKeyRecord>("vault_verify_peer_key", {
+      userId,
+      deviceId,
+      expectedKemFingerprintSha256: expectedKemFingerprint,
+      expectedSignerFingerprintSha256: expectedSignerFingerprint ?? null,
+    });
+  }
+
+  public vaultUploadFile(path: string, name?: string): Promise<VaultUploadResult> {
+    return invoke<VaultUploadResult>("vault_upload_file", {
+      path,
+      name: name ?? null,
+    });
+  }
+
+  public vaultDownloadFile(fileId: string, outputPath: string): Promise<VaultDownloadResult> {
+    return invoke<VaultDownloadResult>("vault_download_file", {
+      fileId,
+      outputPath,
+    });
+  }
+
+  public vaultShareFile(
+    fileId: string,
+    recipientUserId: string,
+    recipientDeviceId?: string,
+    allowUnverified = false,
+    ttlSeconds?: number,
+  ): Promise<VaultShareResult> {
+    return invoke<VaultShareResult>("vault_share_file", {
+      fileId,
+      recipientUserId,
+      recipientDeviceId: recipientDeviceId ?? null,
+      allowUnverifiedRecipientKey: allowUnverified,
+      ttlSeconds: ttlSeconds ?? null,
+    });
+  }
+
+  public vaultListShares(direction?: VaultShareDirection): Promise<VaultShareList> {
+    return invoke<VaultShareList>("vault_list_shares", {
+      direction: direction ?? null,
+    });
+  }
+
+  public vaultRevokeShare(grantId: string): Promise<VaultRevokeShareResult> {
+    return invoke<VaultRevokeShareResult>("vault_revoke_share", { grantId });
+  }
+
+  public vaultDownloadSharedFile(
+    grantId: string,
+    outputPath: string,
+  ): Promise<VaultSharedDownloadResult> {
+    return invoke<VaultSharedDownloadResult>("vault_download_shared_file", {
+      grantId,
+      outputPath,
+    });
   }
 
   public aiChat(messages: AiChatMessage[]): Promise<AiChatResult> {
@@ -1734,6 +2003,68 @@ class BrowserPreviewCoreBridge implements CoreBridge {
         access_mode: "server_proxy",
       },
     };
+  }
+
+  // SECURITY: 保险箱私钥、信封与密文只允许经桌面 Tauri Core 处理；浏览器预览不模拟任何真实密钥或分享状态。
+  public vaultLocalKey(): Promise<VaultLocalKeyState> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultPublishKey(): Promise<VaultPublishKeyResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultRefreshPeerKeys(
+    _userId: string,
+    _acceptKeyChange = false,
+  ): Promise<VaultRefreshPeerKeysResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultListPeerKeys(): Promise<VaultPeerKeysPayload> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultVerifyPeerKey(
+    _userId: string,
+    _deviceId: string,
+    _expectedKemFingerprint: string,
+    _expectedSignerFingerprint?: string,
+  ): Promise<VaultPeerKeyRecord> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultUploadFile(_path: string, _name?: string): Promise<VaultUploadResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultDownloadFile(_fileId: string, _outputPath: string): Promise<VaultDownloadResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultShareFile(
+    _fileId: string,
+    _recipientUserId: string,
+    _recipientDeviceId?: string,
+    _allowUnverified = false,
+    _ttlSeconds?: number,
+  ): Promise<VaultShareResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultListShares(_direction?: VaultShareDirection): Promise<VaultShareList> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultRevokeShare(_grantId: string): Promise<VaultRevokeShareResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
+  }
+
+  public vaultDownloadSharedFile(
+    _grantId: string,
+    _outputPath: string,
+  ): Promise<VaultSharedDownloadResult> {
+    return Promise.reject(new Error(VAULT_DESKTOP_ONLY_MESSAGE));
   }
 
   public async aiChat(messages: AiChatMessage[]): Promise<AiChatResult> {

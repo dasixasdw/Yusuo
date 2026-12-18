@@ -7,11 +7,13 @@
 //!
 //! 运维关联: Stage 9 的抗量子身份、离线存证与能力令牌统一复用本模块。
 
+use aws_lc_rs::rand;
 use aws_lc_rs::signature::{
     Ed25519KeyPair, KeyPair, PqdsaKeyPair, UnparsedPublicKey, ED25519, ML_DSA_65, ML_DSA_65_SIGNING,
 };
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+use zeroize::Zeroizing;
 
 use crate::error::{CoreError, CoreResult};
 
@@ -25,6 +27,8 @@ pub const MLDSA65_PUBLIC_KEY_BYTES: usize = 1952;
 pub const MLDSA65_SIGNATURE_BYTES: usize = 3309;
 /// ML-DSA-65 密钥种子长度。
 pub const MLDSA65_SEED_BYTES: usize = 32;
+/// 持久化混合签名种子长度：`Ed25519 32B || ML-DSA-65 32B`。
+pub const HYBRID_SIGNING_SEED_BYTES: usize = ED25519_PUBLIC_KEY_BYTES + MLDSA65_SEED_BYTES;
 
 fn crypto_error(context: &str) -> CoreError {
     // SECURITY: 不透传底层错误细节，避免未来升级库时把敏感中间量写入日志。
@@ -118,10 +122,34 @@ impl HybridPublicKey {
 impl HybridSigningKey {
     /// 使用操作系统 CSPRNG 生成 Ed25519 与 ML-DSA-65 两对密钥。
     pub fn generate() -> CoreResult<Self> {
-        let ed25519 = Ed25519KeyPair::generate().map_err(|_| crypto_error("Ed25519 密钥生成"))?;
-        let mldsa65 = PqdsaKeyPair::generate(&ML_DSA_65_SIGNING)
-            .map_err(|_| crypto_error("ML-DSA-65 密钥生成"))?;
-        Ok(Self { ed25519, mldsa65 })
+        Ok(Self::generate_with_seed()?.0)
+    }
+
+    /// 生成可由操作系统安全区持久化的 64B 种子与对应混合签名密钥。
+    ///
+    /// 种子按 `Ed25519 seed(32B) || ML-DSA-65 seed(32B)` 排列；调用方必须用平台安全区封装后
+    /// 落盘并在使用后擦除内存，绝不能写入普通配置/SQLite/日志。
+    pub fn generate_with_seed() -> CoreResult<(Self, Zeroizing<[u8; HYBRID_SIGNING_SEED_BYTES]>)> {
+        let mut seed = Zeroizing::new([0_u8; HYBRID_SIGNING_SEED_BYTES]);
+        rand::fill(&mut seed[..]).map_err(|_| crypto_error("混合签名种子生成"))?;
+        let key = Self::from_seed_bytes(&seed[..])?;
+        Ok((key, seed))
+    }
+
+    /// 从 64B 持久化种子重建混合签名密钥。
+    pub fn from_seed_bytes(seed: &[u8]) -> CoreResult<Self> {
+        if seed.len() != HYBRID_SIGNING_SEED_BYTES {
+            return Err(CoreError::Validation(format!(
+                "混合签名种子必须为 {HYBRID_SIGNING_SEED_BYTES} 字节"
+            )));
+        }
+        let ed25519_seed: [u8; 32] = seed[..32]
+            .try_into()
+            .map_err(|_| crypto_error("Ed25519 种子长度异常"))?;
+        let mldsa65_seed: [u8; 32] = seed[32..]
+            .try_into()
+            .map_err(|_| crypto_error("ML-DSA-65 种子长度异常"))?;
+        Self::from_seeds(&ed25519_seed, &mldsa65_seed)
     }
 
     /// 从固定 32B 种子构造密钥对（仅供确定性跨语言互操作测试与向量复现）。
@@ -199,6 +227,28 @@ mod tests {
         assert_ne!(
             public_key.fingerprint_sha256_hex(),
             other.fingerprint_sha256_hex()
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn seed_derived_signing_keys_are_deterministic_and_persistable() -> CoreResult<()> {
+        let (original, seed) = HybridSigningKey::generate_with_seed()?;
+        let restored = HybridSigningKey::from_seed_bytes(&seed[..])?;
+        assert_eq!(
+            original.public_key().fingerprint_sha256_hex(),
+            restored.public_key().fingerprint_sha256_hex()
+        );
+        let message = b"YUSUO-CAPABILITY-V1|persistent-seed-roundtrip";
+        let signature = original.sign(message)?;
+        assert!(restored.public_key().verify(message, &signature));
+        assert!(HybridSigningKey::from_seed_bytes(&seed[..63]).is_err());
+        let mut other_seed = seed.to_vec();
+        other_seed[0] ^= 1;
+        let other = HybridSigningKey::from_seed_bytes(&other_seed)?;
+        assert_ne!(
+            original.public_key().fingerprint_sha256_hex(),
+            other.public_key().fingerprint_sha256_hex()
         );
         Ok(())
     }

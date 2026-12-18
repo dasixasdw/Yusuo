@@ -6,9 +6,9 @@
 //!
 //! 运维关联: Tauri 桌面/移动 Commands、桌面本地 HTTP/MCP API 与 CLI 全部通过本门面访问核心能力。
 
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::RwLock;
+use std::sync::{Arc, RwLock};
 
 use chrono::Utc;
 use serde_json::{json, Value};
@@ -16,6 +16,7 @@ use sha2::{Digest, Sha256};
 use tokio::sync::broadcast;
 use uuid::Uuid;
 
+use crate::crypto::{HybridSigningKey, HYBRID_SIGNING_SEED_BYTES};
 use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
@@ -23,6 +24,7 @@ use crate::models::{
     PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile,
     DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
+use crate::secure_store::SecureSecretStore;
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
 use crate::sync::client::CloudApiClient;
@@ -156,13 +158,77 @@ fn base64_encode(bytes: &[u8]) -> String {
     out
 }
 
+const DEVICE_IDENTITY_CONFIG_KEY: &str = "device.identity";
+const DEVICE_IDENTITY_SECRET_NAME: &str = "device_identity_v1";
+const DEVICE_IDENTITY_VERSION: u64 = 2;
+
+fn current_device_platform_label(platform: PlatformKind) -> &'static str {
+    match platform {
+        PlatformKind::Mobile => {
+            if cfg!(target_os = "ios") {
+                "ios"
+            } else {
+                "android"
+            }
+        }
+        PlatformKind::Desktop => {
+            if cfg!(target_os = "macos") {
+                "macos"
+            } else {
+                "windows"
+            }
+        }
+    }
+}
+
+/// 从混合设备公钥指纹确定性派生 UUIDv7 形状的设备标识。
+///
+/// WHY: 设备种子已由安全区持久化；确定性 ID 让并发的首次创建得到同一 device_id，
+/// 避免两个进程各自写入不同设备标识。版本/变体位按 RFC 9562 设置，值本身由 SHA-256 派生。
+fn derive_device_id_from_fingerprint(fingerprint_sha256_hex: &str) -> String {
+    let digest = Sha256::digest(format!("YUSUO-DEVICE-ID-V1|{fingerprint_sha256_hex}").as_bytes());
+    let mut bytes = [0_u8; 16];
+    bytes.copy_from_slice(&digest[..16]);
+    bytes[6] = (bytes[6] & 0x0f) | 0x70;
+    bytes[8] = (bytes[8] & 0x3f) | 0x80;
+    Uuid::from_bytes(bytes).to_string()
+}
+
+fn validate_device_identity_value(value: &Value, key: &HybridSigningKey) -> CoreResult<()> {
+    if value.get("identity_version").and_then(Value::as_u64) != Some(DEVICE_IDENTITY_VERSION) {
+        return Err(CoreError::Validation(
+            "设备身份配置版本不受支持，拒绝使用".to_string(),
+        ));
+    }
+    let public = key.public_key();
+    let expected_device_id = derive_device_id_from_fingerprint(&public.fingerprint_sha256_hex());
+    if value.get("device_id").and_then(Value::as_str) != Some(expected_device_id.as_str()) {
+        return Err(CoreError::Validation(
+            "设备身份配置中的 device_id 与安全区私钥不匹配，拒绝使用".to_string(),
+        ));
+    }
+    if value.get("ed25519_pub").and_then(Value::as_str)
+        != Some(base64_encode(public.ed25519_bytes()).as_str())
+        || value.get("mldsa65_pub").and_then(Value::as_str)
+            != Some(base64_encode(public.mldsa65_bytes()).as_str())
+    {
+        return Err(CoreError::Validation(
+            "设备身份配置中的公钥与安全区私钥不匹配，拒绝使用".to_string(),
+        ));
+    }
+    Ok(())
+}
+
 /// 语梭跨端共享本地核心实例。
 pub struct YusuoCore {
     platform: PlatformKind,
+    data_dir: PathBuf,
     store: LocalStore,
     media_cache: MediaLruCache,
     cloud: CloudApiClient,
     session: RwLock<SessionMemoryState>,
+    secure_secrets: SecureSecretStore,
+    identity_key: RwLock<Option<Arc<HybridSigningKey>>>,
     events_tx: broadcast::Sender<CoreEvent>,
     event_seq: AtomicU64,
 }
@@ -173,6 +239,7 @@ impl YusuoCore {
         std::fs::create_dir_all(&config.data_dir)?;
         let db_path = config.data_dir.join("yusuo_local.db");
         let cache_dir = config.data_dir.join("media_cache");
+        let secure_secrets = SecureSecretStore::for_data_dir(&config.data_dir);
         let store = LocalStore::open(&db_path)?;
         let media_cache =
             MediaLruCache::new(cache_dir, config.effective_lru_cap_bytes(), store.clone())?;
@@ -181,10 +248,13 @@ impl YusuoCore {
 
         Ok(Self {
             platform: config.platform,
+            data_dir: config.data_dir.clone(),
             store,
             media_cache,
             cloud,
             session: RwLock::new(SessionMemoryState::default()),
+            secure_secrets,
+            identity_key: RwLock::new(None),
             events_tx,
             event_seq: AtomicU64::new(1),
         })
@@ -193,6 +263,17 @@ impl YusuoCore {
     /// 返回当前平台类型。
     pub fn platform(&self) -> PlatformKind {
         self.platform
+    }
+
+    /// 返回本机数据目录（SQLite、Vault 密钥库与安全存储的共同根）。
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    /// 返回本机安全存储句柄（供桌面本地 API 的能力签发权威复用）。
+    #[cfg(feature = "desktop-api")]
+    pub(crate) fn secure_secret_store(&self) -> &SecureSecretStore {
+        &self.secure_secrets
     }
 
     /// 返回底层本地 SQLite 存储句柄（供高级测试与迁移使用）。
@@ -265,7 +346,7 @@ impl YusuoCore {
     }
 
     /// 读取当前活动会话的云端令牌；未登录或已过期时返回 `401 UNAUTHORIZED`。
-    fn require_active_token(&self) -> CoreResult<String> {
+    pub(crate) fn require_active_token(&self) -> CoreResult<String> {
         let guard = self
             .session
             .read()
@@ -283,6 +364,23 @@ impl YusuoCore {
         Ok(token)
     }
 
+    /// 返回当前已登录用户 ID；无活动会话或令牌过期时返回 401。
+    pub(crate) fn active_user_id(&self) -> CoreResult<String> {
+        let _ = self.require_active_token()?;
+        let guard = self
+            .session
+            .read()
+            .map_err(|_| CoreError::Validation("会话状态锁异常".to_string()))?;
+        guard.user_id.clone().ok_or_else(|| {
+            CoreError::Unauthorized("尚未登录云端账号，请先登录后再试。".to_string())
+        })
+    }
+
+    /// 返回本机设备签名密钥句柄（供 Vault 公钥包等域分离签名使用）。
+    pub(crate) fn device_signing_key(&self) -> CoreResult<Arc<HybridSigningKey>> {
+        self.ensure_device_signing_key()
+    }
+
     /// 要求当前会话具备超级管理员角色（服务端仍会再次强制鉴权）。
     fn require_super_admin(&self) -> CoreResult<()> {
         let guard = self
@@ -297,58 +395,85 @@ impl YusuoCore {
         }
     }
 
-    /// 生成并持久化本机设备注册身份（设备 ID + 公钥注册载荷）。
+    /// 加载或首次生成真实本机设备身份（Ed25519 + ML-DSA-65 公钥 + 设备 ID）。
     ///
-    /// TODO(Stage 9 remainder): 当前仍生成与服务端 Schema 长度一致的结构占位公钥；
-    /// 真实密码原语已在 `crypto.rs` 落地，但迁移本设备身份前必须先接入各平台安全区保存私钥，禁止明文落 SQLite。
+    /// 私钥种子只保存在 `SecureSecretStore`（Windows 当前用户 DPAPI；非 Windows 经权限校验的 0600）。
+    /// 旧版结构占位身份（无 `identity_version=2`）会被真实密钥身份替换；若 v2 私钥或公钥映射损坏则失败关闭，
+    /// 绝不静默轮换设备身份。
     pub fn ensure_device_identity(&self) -> CoreResult<Value> {
-        if let Some(raw) = self.store.get_config("device.identity")? {
-            if let Ok(existing) = serde_json::from_str::<Value>(&raw) {
-                if existing.get("device_id").is_some()
-                    && existing.get("ed25519_pub").is_some()
-                    && existing.get("mldsa65_pub").is_some()
-                {
-                    return Ok(existing);
-                }
-            }
+        let key = self.ensure_device_signing_key()?;
+        let raw = self
+            .store
+            .get_config(DEVICE_IDENTITY_CONFIG_KEY)?
+            .ok_or_else(|| CoreError::Validation("设备身份配置缺失".to_string()))?;
+        let value: Value = serde_json::from_str(&raw)
+            .map_err(|_| CoreError::Validation("设备身份配置损坏".to_string()))?;
+        validate_device_identity_value(&value, &key)?;
+        Ok(value)
+    }
+
+    /// 加载或创建设备签名密钥（内存缓存仅保存公钥可导出的真实混合私钥对象；不落明文磁盘）。
+    fn ensure_device_signing_key(&self) -> CoreResult<Arc<HybridSigningKey>> {
+        if let Some(cached) = self
+            .identity_key
+            .read()
+            .map_err(|_| CoreError::Validation("设备身份缓存锁异常".to_string()))?
+            .clone()
+        {
+            return Ok(cached);
         }
-        let platform = match self.platform {
-            PlatformKind::Mobile => {
-                if cfg!(target_os = "ios") {
-                    "ios"
-                } else {
-                    "android"
-                }
-            }
-            PlatformKind::Desktop => {
-                if cfg!(target_os = "macos") {
-                    "macos"
-                } else {
-                    "windows"
-                }
-            }
+        let existing_raw = self.store.get_config(DEVICE_IDENTITY_CONFIG_KEY)?;
+        let existing_value = existing_raw
+            .as_deref()
+            .and_then(|raw| serde_json::from_str::<Value>(raw).ok());
+        let has_v2_identity = existing_value
+            .as_ref()
+            .and_then(|value| value.get("identity_version").and_then(Value::as_u64))
+            == Some(DEVICE_IDENTITY_VERSION);
+        let seed = if has_v2_identity {
+            // SECURITY: 已是 v2 身份时，安全区种子缺失/损坏必须失败关闭，不能换新密钥并冒用旧设备身份。
+            self.secure_secrets
+                .load(DEVICE_IDENTITY_SECRET_NAME, HYBRID_SIGNING_SEED_BYTES)?
+                .ok_or_else(|| {
+                    CoreError::Validation(
+                        "设备身份私钥在安全存储中缺失，拒绝静默轮换设备身份".to_string(),
+                    )
+                })?
+        } else {
+            // 旧占位身份或首次启动：在安全区生成/载入真实种子，随后重建真实公钥身份。
+            self.secure_secrets
+                .load_or_create(DEVICE_IDENTITY_SECRET_NAME, HYBRID_SIGNING_SEED_BYTES)?
         };
-        let mut ed25519_pub = Vec::with_capacity(32);
-        while ed25519_pub.len() < 32 {
-            ed25519_pub.extend_from_slice(Uuid::now_v7().as_bytes());
+        let key = Arc::new(HybridSigningKey::from_seed_bytes(&seed[..])?);
+        let public = key.public_key();
+        if has_v2_identity {
+            let existing = existing_value
+                .as_ref()
+                .ok_or_else(|| CoreError::Validation("设备身份配置损坏".to_string()))?;
+            validate_device_identity_value(existing, &key)?;
+        } else {
+            let platform = current_device_platform_label(self.platform);
+            let fingerprint = public.fingerprint_sha256_hex();
+            let identity = json!({
+                "identity_version": DEVICE_IDENTITY_VERSION,
+                "device_id": derive_device_id_from_fingerprint(&fingerprint),
+                "platform": platform,
+                "device_name": format!("语梭 {} 客户端", if platform == "ios" || platform == "android" { "移动端" } else { "桌面端" }),
+                "ed25519_pub": base64_encode(public.ed25519_bytes()),
+                "mldsa65_pub": base64_encode(public.mldsa65_bytes()),
+                "allow_p2p": true,
+                "key_protection": self.secure_secrets.protection_mode(),
+            });
+            validate_device_identity_value(&identity, &key)?;
+            self.store
+                .set_config(DEVICE_IDENTITY_CONFIG_KEY, &identity.to_string())?;
         }
-        ed25519_pub.truncate(32);
-        let mut mldsa65_pub = Vec::with_capacity(1952);
-        while mldsa65_pub.len() < 1952 {
-            mldsa65_pub.extend_from_slice(Uuid::now_v7().as_bytes());
-        }
-        mldsa65_pub.truncate(1952);
-        let identity = json!({
-            "device_id": Uuid::now_v7().to_string(),
-            "platform": platform,
-            "device_name": format!("语梭 {} 客户端", if platform == "ios" || platform == "android" { "移动端" } else { "桌面端" }),
-            "ed25519_pub": base64_encode(&ed25519_pub),
-            "mldsa65_pub": base64_encode(&mldsa65_pub),
-            "allow_p2p": true,
-        });
-        self.store
-            .set_config("device.identity", &identity.to_string())?;
-        Ok(identity)
+        let mut guard = self
+            .identity_key
+            .write()
+            .map_err(|_| CoreError::Validation("设备身份缓存锁异常".to_string()))?;
+        *guard = Some(key.clone());
+        Ok(key)
     }
 
     /// 注册普通用户账号（成功后由 UI 继续调用 `login_with_password` 完成自动登录）。
@@ -399,7 +524,13 @@ impl YusuoCore {
         if username.is_empty() || password.is_empty() {
             return Err(CoreError::Validation("请输入账号与口令".to_string()));
         }
-        let device = self.ensure_device_identity()?;
+        let mut device = self.ensure_device_identity()?;
+        // WHY: 本地身份元数据（identity_version/key_protection）不进入云端设备注册请求体，
+        // 只发送服务端 DeviceRegistrationInput 约定的字段，保持严格契约。
+        if let Some(object) = device.as_object_mut() {
+            object.remove("identity_version");
+            object.remove("key_protection");
+        }
         let result = self
             .cloud
             .password_login(username, password, device)

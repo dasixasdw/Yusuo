@@ -18,7 +18,12 @@ from fastapi.responses import StreamingResponse
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.db import get_db_session
-from yusuo_server.modules.auth.dependencies import AuthContext, require_active_auth
+from yusuo_server.modules.auth.dependencies import (
+    AuthContext,
+    get_signature_verifier,
+    require_active_auth,
+)
+from yusuo_server.modules.auth.verifier import HybridSignatureVerifier
 from yusuo_server.modules.storage.attachment_service import ChatAttachmentService
 from yusuo_server.modules.storage.drive_service import (
     DriveService,
@@ -40,12 +45,19 @@ from yusuo_server.modules.storage.schemas import (
     StorageQuotaResponse,
     UploadPartResponse,
     UploadStatusResponse,
+    VaultKemSignedBundle,
+    VaultKeyListResponse,
+    VaultKeyPublishResponse,
     VaultOwnerEnvelopeResponse,
     VaultShareCreateRequest,
     VaultShareDirection,
     VaultShareItemResponse,
     VaultShareListResponse,
     VaultShareRevokedResponse,
+)
+from yusuo_server.modules.storage.vault_key_service import (
+    VaultKeyService,
+    ensure_no_duplicate_json_keys,
 )
 from yusuo_server.modules.storage.vault_service import VaultService
 
@@ -77,6 +89,14 @@ def get_vault_service(
         storage=request.app.state.storage_gateway,
         proxy_semaphore=request.app.state.storage_proxy_semaphore,
     )
+
+
+def get_vault_key_service(
+    session: Annotated[AsyncSession, Depends(get_db_session)],
+    verifier: Annotated[HybridSignatureVerifier, Depends(get_signature_verifier)],
+) -> VaultKeyService:
+    """构造请求作用域的保险箱 KEM 公钥目录服务。"""
+    return VaultKeyService(session=session, verifier=verifier)
 
 
 def get_chat_attachment_service(
@@ -369,6 +389,50 @@ async def download_vault_shared_content(
         mime_type=record.mime_type or "application/octet-stream",
         total_size=total_size,
         byte_range=byte_range,
+    )
+
+
+@router.put("/v1/vault/keys/me", response_model=VaultKeyPublishResponse)
+async def publish_my_vault_key_bundle(
+    payload: VaultKemSignedBundle,
+    request: Request,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultKeyService, Depends(get_vault_key_service)],
+) -> VaultKeyPublishResponse:
+    """发布或更新当前认证设备的已签名保险箱 KEM 公钥包（严格验签、防降级）。"""
+    ensure_no_duplicate_json_keys(await request.body())
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.publish_bundle(
+        user_id=auth.user.id,
+        device=auth.device,
+        payload=payload,
+    )
+
+
+@router.get("/v1/vault/keys/me", response_model=VaultKeyListResponse)
+async def list_my_vault_key_bundles(
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultKeyService, Depends(get_vault_key_service)],
+) -> VaultKeyListResponse:
+    """列出当前用户全部未吊销设备的已签名保险箱 KEM 公钥包（最新优先）。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.list_own_bundles(user_id=auth.user.id)
+
+
+@router.get("/v1/vault/keys/{user_id}", response_model=VaultKeyListResponse)
+async def list_user_vault_key_bundles(
+    user_id: uuid.UUID,
+    response: Response,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[VaultKeyService, Depends(get_vault_key_service)],
+) -> VaultKeyListResponse:
+    """仅本人或已接受且双向无拉黑好友可读取目标用户的未吊销设备公钥包。"""
+    response.headers["Cache-Control"] = "private, no-store"
+    return await service.list_visible_bundles(
+        requester_id=auth.user.id,
+        target_user_id=user_id,
     )
 
 

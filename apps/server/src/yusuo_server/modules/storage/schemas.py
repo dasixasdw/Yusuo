@@ -7,17 +7,28 @@
 
 from __future__ import annotations
 
+import base64
+import binascii
 import uuid
 from datetime import datetime
 from typing import Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, field_validator
 
+from yusuo_server.modules.auth.verifier import (
+    ED25519_PUB_BYTES,
+    ED25519_SIG_BYTES,
+    MLDSA65_PUB_BYTES,
+    MLDSA65_SIG_BYTES,
+)
 from yusuo_server.modules.storage.models import AttachmentKind
 
 UploadStrategy = Literal["single", "multipart"]
 VaultEnvelopeVersion = Literal["x25519-mlkem768-v1"]
 VaultShareDirection = Literal["received", "sent"]
+VAULT_X25519_PUBLIC_KEY_BYTES = 32
+VAULT_MLKEM768_PUBLIC_KEY_BYTES = 1184
+_MAX_SIGNED_INT64 = 9_223_372_036_854_775_807
 WatermarkLevel = Literal[
     "normal",
     "warning_70",
@@ -43,6 +54,51 @@ def _validate_clean_filename(value: str) -> str:
     if "/" in cleaned or "\\" in cleaned or "\x00" in cleaned or cleaned in {".", ".."}:
         raise ValueError("文件名不得包含路径分隔符、空字节或相对目录标识")
     return cleaned
+
+
+def decode_canonical_padded_base64(
+    value: str,
+    *,
+    expected_len: int,
+    field_name: str,
+) -> bytes:
+    """严格解码带填充的标准 Base64，要求重新编码与输入逐字符一致且长度精确匹配。"""
+    if not value or not value.isascii():
+        raise ValueError(f"{field_name} 必须为非空 ASCII 标准 Base64 字符串")
+    try:
+        raw = base64.b64decode(value, validate=True)
+    except (binascii.Error, ValueError) as exc:
+        raise ValueError(f"{field_name} 必须为合法带填充标准 Base64 字符串") from exc
+    if base64.b64encode(raw).decode("ascii") != value:
+        raise ValueError(f"{field_name} 必须使用规范带填充标准 Base64 编码")
+    if len(raw) != expected_len:
+        raise ValueError(f"{field_name} 解码后必须恰好为 {expected_len} 字节")
+    return raw
+
+
+def validate_canonical_uuid(value: str, *, field_name: str) -> str:
+    """严格校验小写 8-4-4-4-12 规范 UUID 字符串（不接受大写、缩写或花括号形式）。"""
+    if not value.isascii() or str(uuid.UUID(value)) != value:
+        raise ValueError(f"{field_name} 必须为小写规范 UUID 字符串")
+    return value
+
+
+def validate_lower_sha256_hex(value: str, *, field_name: str) -> str:
+    """严格校验 64 位小写十六进制 SHA-256 字符串（不做大小写或空白归一化）。"""
+    if len(value) != 64 or any(c not in "0123456789abcdef" for c in value):
+        raise ValueError(f"{field_name} 必须为 64 位小写十六进制 SHA-256 字符串")
+    return value
+
+
+def _validate_canonical_b64_field(
+    value: str,
+    *,
+    expected_len: int,
+    field_name: str,
+) -> str:
+    """Pydantic 字段校验器：校验规范 Base64 与精确字节长度并原样返回输入。"""
+    decode_canonical_padded_base64(value, expected_len=expected_len, field_name=field_name)
+    return value
 
 
 class StorageQuotaResponse(BaseModel):
@@ -234,6 +290,140 @@ class VaultShareRevokedResponse(BaseModel):
 
     id: uuid.UUID
     revoked_at: datetime
+
+
+class VaultKemPublicKeyBundle(BaseModel):
+    """Rust 兼容的保险箱 KEM 公开公钥包（严格字段集、规范 Base64 与指纹一致性）。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    format: Literal["yusuo-vault-kem-public"]
+    version: StrictInt = Field(..., ge=1, le=1)
+    algorithm: Literal["X25519+ML-KEM-768"]
+    x25519_public_key_b64: str = Field(..., description="32 字节 X25519 公钥的规范带填充 Base64")
+    mlkem768_public_key_b64: str = Field(
+        ...,
+        description="1184 字节 ML-KEM-768 公钥的规范带填充 Base64",
+    )
+    fingerprint_sha256: str = Field(
+        ...,
+        description="SHA256('YUSUO-VAULT-KEM-PUB-V1|' || x25519_pub || mlkem_pub) 小写十六进制",
+    )
+
+    @field_validator("x25519_public_key_b64")
+    @classmethod
+    def _check_x25519_public_key(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=VAULT_X25519_PUBLIC_KEY_BYTES,
+            field_name="x25519_public_key_b64",
+        )
+
+    @field_validator("mlkem768_public_key_b64")
+    @classmethod
+    def _check_mlkem768_public_key(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=VAULT_MLKEM768_PUBLIC_KEY_BYTES,
+            field_name="mlkem768_public_key_b64",
+        )
+
+    @field_validator("fingerprint_sha256")
+    @classmethod
+    def _check_fingerprint(cls, value: str) -> str:
+        return validate_lower_sha256_hex(value, field_name="fingerprint_sha256")
+
+
+class VaultKemSignedBundle(BaseModel):
+    """设备 Ed25519 + ML-DSA-65 混合签名的保险箱 KEM 公钥外层信封（严格拒绝未知字段）。"""
+
+    model_config = ConfigDict(extra="forbid", strict=True)
+
+    format: Literal["yusuo-vault-kem-signed-bundle"]
+    version: StrictInt = Field(..., ge=1, le=1)
+    bundle: VaultKemPublicKeyBundle
+    user_id: str = Field(..., description="小写规范 UUID，必须与认证用户一致")
+    device_id: str = Field(..., description="小写规范 UUID，必须与认证设备一致")
+    issued_at_ms: StrictInt = Field(
+        ...,
+        gt=0,
+        le=_MAX_SIGNED_INT64,
+        description="UTC 毫秒签发时间（必须为正整数且不得超前当前时间 5 分钟以上）",
+    )
+    signer_ed25519_pub_b64: str = Field(..., description="32 字节 Ed25519 设备公钥的规范 Base64")
+    signer_mldsa65_pub_b64: str = Field(
+        ..., description="1952 字节 ML-DSA-65 设备公钥的规范 Base64"
+    )
+    signer_fingerprint_sha256: str = Field(
+        ...,
+        description="SHA256('YUSUO-HYBRID-PUB-V1|' || ed25519_pub || mldsa65_pub) 小写十六进制",
+    )
+    signature_ed25519_b64: str = Field(..., description="64 字节 Ed25519 签名的规范 Base64")
+    signature_mldsa65_b64: str = Field(..., description="3309 字节 ML-DSA-65 签名的规范 Base64")
+
+    @field_validator("user_id", "device_id")
+    @classmethod
+    def _check_canonical_uuid(cls, value: str) -> str:
+        return validate_canonical_uuid(value, field_name="user_id/device_id")
+
+    @field_validator("signer_ed25519_pub_b64")
+    @classmethod
+    def _check_signer_ed25519(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=ED25519_PUB_BYTES,
+            field_name="signer_ed25519_pub_b64",
+        )
+
+    @field_validator("signer_mldsa65_pub_b64")
+    @classmethod
+    def _check_signer_mldsa65(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=MLDSA65_PUB_BYTES,
+            field_name="signer_mldsa65_pub_b64",
+        )
+
+    @field_validator("signer_fingerprint_sha256")
+    @classmethod
+    def _check_signer_fingerprint(cls, value: str) -> str:
+        return validate_lower_sha256_hex(value, field_name="signer_fingerprint_sha256")
+
+    @field_validator("signature_ed25519_b64")
+    @classmethod
+    def _check_ed25519_signature(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=ED25519_SIG_BYTES,
+            field_name="signature_ed25519_b64",
+        )
+
+    @field_validator("signature_mldsa65_b64")
+    @classmethod
+    def _check_mldsa65_signature(cls, value: str) -> str:
+        return _validate_canonical_b64_field(
+            value,
+            expected_len=MLDSA65_SIG_BYTES,
+            field_name="signature_mldsa65_b64",
+        )
+
+
+class VaultKeyPublishResponse(BaseModel):
+    """当前设备最新已签名 KEM 公钥包发布结果。"""
+
+    user_id: uuid.UUID
+    device_id: uuid.UUID
+    vault_fingerprint_sha256: str
+    signer_fingerprint_sha256: str
+    issued_at_ms: int
+    bundle: VaultKemSignedBundle
+
+
+class VaultKeyListResponse(BaseModel):
+    """指定用户未吊销设备的已签名 KEM 公钥包列表（按 issued_at_ms 降序）。"""
+
+    user_id: uuid.UUID
+    items: list[VaultKemSignedBundle]
 
 
 class ChatAttachmentInitRequest(BaseModel):

@@ -1,6 +1,6 @@
 # 02-02 身份认证、ML-DSA-65 设备管理与审计体系
 
-> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。两者**不是 openHiTLS**，客户端设备私钥迁入平台安全区及全链路接入仍未完成；详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。`YusuoCore::ensure_device_identity` 已改为真实设备密钥并由 `SecureSecretStore` 持久化（Windows 当前用户 DPAPI；非 Windows 经权限/属主校验的 0600 回退），设备身份现已用于签发 Vault KEM 公钥包。无密码设备挑战登录/续期、扫码背书链、高危二次签名与设备吊销广播尚未接入；非 Windows 仍不是 Keychain/Keystore/TPM，且两者**不是 openHiTLS**。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（第十三节）。
 
 ## 一、定位与核心安全原则
 

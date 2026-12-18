@@ -338,7 +338,7 @@ async fn issues_offline_verifiable_token_and_enforces_exact_scopes_across_http_a
 }
 
 #[tokio::test]
-async fn revocation_is_live_and_idempotent_restart_rotates_issuer_and_payload_rejects_escalation(
+async fn revocation_is_live_and_idempotent_restart_keeps_persisted_issuer_and_payload_rejects_escalation(
 ) -> Result<(), Box<dyn std::error::Error>> {
     let dir = tempdir()?;
     let core = seeded_core(dir.path())?;
@@ -346,6 +346,10 @@ async fn revocation_is_live_and_idempotent_restart_rotates_issuer_and_payload_re
     let issued = issue(&router, "readonly-agent", &["chat:read"], 3600).await?;
     let token = token_of(&issued)?;
     let jti = issued["jti"].as_str().ok_or("missing jti")?;
+    let original_kid = issued["issuer"]["kid"]
+        .as_str()
+        .ok_or("missing issuer kid")?
+        .to_string();
 
     let (status, _) = send_json(&router, request("GET", "/v1/conversations", token, None)?).await?;
     assert_eq!(status, StatusCode::OK);
@@ -450,14 +454,23 @@ async fn revocation_is_live_and_idempotent_restart_rotates_issuer_and_payload_re
     .await?;
     assert_eq!(status, StatusCode::UNAUTHORIZED);
 
-    // 模拟桌面进程重启：新进程临时签发密钥轮换，旧签名有效令牌也不再受信。
+    // 模拟桌面进程重启：签发种子已由本机安全区持久化，重启后 kid 不变，仍有效的旧令牌继续受信。
     let restarted = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
     let (status, _) = send_json(
         &restarted,
         request("GET", "/v1/conversations", fresh_token, None)?,
     )
     .await?;
-    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "持久化签发权威在重启后应保持旧能力令牌有效"
+    );
+    let restarted_issued = issue(&restarted, "restart-probe", &["chat:read"], 3600).await?;
+    assert_eq!(
+        restarted_issued["issuer"]["kid"].as_str(),
+        Some(original_kid.as_str())
+    );
     // 旧所有者随机令牌仍保持兼容并可用。
     let (status, _) = send_json(
         &restarted,
@@ -465,6 +478,291 @@ async fn revocation_is_live_and_idempotent_restart_rotates_issuer_and_payload_re
     )
     .await?;
     assert_eq!(status, StatusCode::OK);
+    Ok(())
+}
+
+#[tokio::test]
+async fn vault_local_routes_enforce_exact_scopes_and_owner_key_status_is_secret_free(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let core = seeded_core(dir.path())?;
+    let router = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
+
+    // 本地密钥状态与 peer_cache 列表不依赖云端登录；所有者可直接查看，且响应绝不含私钥。
+    let (status, key) =
+        send_json(&router, request("GET", "/v1/vault/key", OWNER_TOKEN, None)?).await?;
+    assert_eq!(status, StatusCode::OK, "owner local key failed: {key}");
+    assert_eq!(key["fingerprint_sha256"].as_str().map(str::len), Some(64));
+    assert!(key["public_bundle"]["x25519_public_key_b64"].is_string());
+    assert_eq!(key["private_key_exported"], false);
+    assert!(!key.to_string().contains("private_key_b64"));
+    assert!(!key.to_string().contains("seed"));
+    let (status, peers) = send_json(
+        &router,
+        request("GET", "/v1/vault/peers", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(peers["items"].as_array().map(Vec::len), Some(0));
+
+    let uuid_a = "01900000-0000-7000-8000-000000000001";
+    let uuid_b = "01900000-0000-7000-8000-000000000002";
+    let vault_denied_cases: Vec<(&str, String, Option<Value>, &str)> = vec![
+        (
+            "GET",
+            "/v1/vault/key".to_string(),
+            None,
+            "vault:key:publish",
+        ),
+        (
+            "POST",
+            "/v1/vault/key/publish".to_string(),
+            None,
+            "vault:key:publish",
+        ),
+        (
+            "POST",
+            "/v1/vault/peers/refresh".to_string(),
+            Some(json!({"user_id": uuid_a})),
+            "vault:peer:sync",
+        ),
+        (
+            "POST",
+            "/v1/vault/peers/verify".to_string(),
+            Some(json!({
+                "user_id": uuid_a,
+                "device_id": uuid_b,
+                "expected_kem_fingerprint_sha256": "0".repeat(64),
+            })),
+            "owner-only",
+        ),
+        (
+            "POST",
+            "/v1/vault/files/upload".to_string(),
+            Some(json!({"path": "/nonexistent/vault-input.bin"})),
+            "owner-only",
+        ),
+        (
+            "POST",
+            "/v1/vault/files/download".to_string(),
+            Some(json!({"file_id": uuid_a, "output_path": "/nonexistent/out.bin"})),
+            "owner-only",
+        ),
+        (
+            "POST",
+            "/v1/vault/shares".to_string(),
+            Some(json!({"file_id": uuid_a, "recipient_user_id": uuid_b})),
+            "vault:share:create",
+        ),
+        (
+            "GET",
+            "/v1/vault/shares?direction=received".to_string(),
+            None,
+            "vault:share:read",
+        ),
+        (
+            "DELETE",
+            format!("/v1/vault/shares/{uuid_a}"),
+            None,
+            "vault:share:revoke",
+        ),
+        (
+            "POST",
+            format!("/v1/vault/shares/{uuid_a}/download"),
+            Some(json!({"output_path": "/nonexistent/shared.bin"})),
+            "owner-only",
+        ),
+    ];
+
+    // `vault:peer:read` 只能读 peer_cache，不得执行任何其他保险箱动作。
+    let issued_reader = issue(&router, "vault-reader", &["vault:peer:read"], 3600).await?;
+    let reader_token = token_of(&issued_reader)?;
+    let (status, _) = send_json(
+        &router,
+        request("GET", "/v1/vault/peers", reader_token, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    for (method, uri, body, expected_scope) in &vault_denied_cases {
+        let (status, denied) = send_json(
+            &router,
+            request(method, uri.as_str(), reader_token, body.clone())?,
+        )
+        .await?;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "{method} {uri} should be scope-denied: {denied}"
+        );
+        assert_eq!(denied["code"], "AUTH_FORBIDDEN_SCOPE");
+        assert_eq!(denied["details"]["required_scope"], *expected_scope);
+    }
+
+    // 正确 exact scope 可到达本地密钥/列表处理；云端动作在未登录云端时返回 401 而非 403。
+    let issued_key_agent = issue(&router, "vault-key-agent", &["vault:key:publish"], 3600).await?;
+    let key_token = token_of(&issued_key_agent)?;
+    let (status, _) = send_json(&router, request("GET", "/v1/vault/key", key_token, None)?).await?;
+    assert_eq!(status, StatusCode::OK);
+    let (status, body) = send_json(
+        &router,
+        request("POST", "/v1/vault/key/publish", key_token, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "publish result: {body}");
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/peers/refresh",
+            key_token,
+            Some(json!({"user_id": uuid_a})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    // 已移除的高危能力 Scope 不能再签发（原始路径/物理核验/允许未核验均 Owner-only）。
+    for removed_scope in [
+        "vault:file:upload",
+        "vault:file:download",
+        "vault:peer:verify",
+    ] {
+        let (status, denied) = send_json(
+            &router,
+            request(
+                "POST",
+                "/v1/capabilities",
+                OWNER_TOKEN,
+                Some(json!({"client_id": "risk-agent", "scopes": [removed_scope]})),
+            )?,
+        )
+        .await?;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "removed scope {removed_scope} should not be issuable: {denied}"
+        );
+    }
+
+    // 每个可委派 Vault Scope 均实际到达对应处理分支（未登录云端 -> 401，不是缺 scope 的 403）。
+    let issued_sync = issue(&router, "vault-sync-agent", &["vault:peer:sync"], 3600).await?;
+    let sync_token = token_of(&issued_sync)?;
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/peers/refresh",
+            sync_token,
+            Some(json!({"user_id": uuid_a})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    // 接受公钥变更会重置物理核验状态：即使持有 peer:sync 也必须 Owner。
+    let (status, denied) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/peers/refresh",
+            sync_token,
+            Some(json!({"user_id": uuid_a, "accept_key_change": true})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["details"]["required_scope"], "owner-only");
+
+    let issued_share = issue(&router, "vault-share-agent", &["vault:share:create"], 3600).await?;
+    let share_token = token_of(&issued_share)?;
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/shares",
+            share_token,
+            Some(json!({"file_id": uuid_a, "recipient_user_id": uuid_b})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, denied) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/shares",
+            share_token,
+            Some(json!({
+                "file_id": uuid_a,
+                "recipient_user_id": uuid_b,
+                "allow_unverified_recipient_key": true
+            })),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+    assert_eq!(denied["details"]["required_scope"], "owner-only");
+
+    let issued_read = issue(&router, "vault-read-agent", &["vault:share:read"], 3600).await?;
+    let read_token = token_of(&issued_read)?;
+    let (status, _) = send_json(
+        &router,
+        request(
+            "GET",
+            "/v1/vault/shares?direction=received",
+            read_token,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            &format!("/v1/vault/shares/{uuid_a}/download"),
+            read_token,
+            Some(json!({"output_path": "/nonexistent/shared.bin"})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::FORBIDDEN);
+
+    let issued_revoke = issue(&router, "vault-revoke-agent", &["vault:share:revoke"], 3600).await?;
+    let revoke_token = token_of(&issued_revoke)?;
+    let (status, _) = send_json(
+        &router,
+        request(
+            "DELETE",
+            &format!("/v1/vault/shares/{uuid_a}"),
+            revoke_token,
+            None,
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+
+    // Owner-only 物理核验在 Owner 令牌下确实进入业务（空缓存 -> 404）。
+    let (status, body) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/vault/peers/verify",
+            OWNER_TOKEN,
+            Some(json!({
+                "user_id": uuid_a,
+                "device_id": uuid_b,
+                "expected_kem_fingerprint_sha256": "0".repeat(64),
+            })),
+        )?,
+    )
+    .await?;
+    assert_eq!(
+        status,
+        StatusCode::NOT_FOUND,
+        "owner verify without cache: {body}"
+    );
     Ok(())
 }
 

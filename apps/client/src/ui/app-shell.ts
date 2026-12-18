@@ -28,6 +28,10 @@ import type {
   SystemStatus,
   TlsProfile,
   UserProfile,
+  VaultLocalKeyState,
+  VaultPeerKeyRecord,
+  VaultShareDirection,
+  VaultShareItem,
 } from "../bridge/core-bridge";
 import { escapeHtml, renderSafeMarkdown } from "../utils/markdown";
 import { EMOJI_CATEGORIES, quickReactionEmojis } from "../utils/emojis";
@@ -214,6 +218,23 @@ function formatDateTime(tsMs: number): string {
     hour: "2-digit",
     minute: "2-digit",
   });
+}
+
+function formatVaultTimestamp(value: string | null | undefined): string {
+  if (!value) return "—";
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? formatDateTime(ms) : value;
+}
+
+function vaultKeyProtectionLabel(mode: string): string {
+  switch (mode) {
+    case "windows-dpapi-current-user":
+      return "Windows DPAPI（当前用户）";
+    case "unix-file-mode-0600":
+      return "Unix 0600 密钥文件";
+    default:
+      return mode || "未知保护方式";
+  }
 }
 
 function readStoredTheme(): ThemeChoice {
@@ -466,6 +487,26 @@ export class YusuoAppShell {
   private driveLoading = false;
   private driveError = "";
   private driveLoaded = false;
+  // Stage 9 量子保险箱：仅桌面 Tauri 真实流程；输入值保存在状态中，重渲染后不丢失。
+  private vaultLocalKey: VaultLocalKeyState | null = null;
+  private vaultLoading = false;
+  private vaultLoaded = false;
+  private vaultError = "";
+  private vaultKeyChange: { userId: string; message: string } | null = null;
+  private vaultPublishedFingerprint: string | null = null;
+  private vaultPublishedAtMs: number | null = null;
+  private vaultPeers: VaultPeerKeyRecord[] = [];
+  private vaultSharesReceived: VaultShareItem[] = [];
+  private vaultSharesSent: VaultShareItem[] = [];
+  private vaultShareTab: VaultShareDirection = "received";
+  private vaultUploadPath = "";
+  private vaultUploadName = "";
+  private vaultOutputPath = "";
+  private vaultRecipientUserId = "";
+  private vaultRecipientDeviceId = "";
+  private vaultPeerUserId = "";
+  private readonly vaultShareOutputPaths = new Map<string, string>();
+  private readonly vaultBusyKeys = new Set<string>();
   private aiBusy = false;
   private aiError = "";
   private adminHealth: AdminHealth | null = null;
@@ -1387,6 +1428,7 @@ export class YusuoAppShell {
       this.showLoginScreen = false;
       this.selectionMode = false;
       this.selectedMessageIds.clear();
+      this.resetVaultState();
       await this.refreshAll(true);
       this.showToast(
         status.must_change_password
@@ -1420,6 +1462,7 @@ export class YusuoAppShell {
     this.driveFiles = [];
     this.driveQuota = null;
     this.driveError = "";
+    this.resetVaultState();
     this.adminLoaded = false;
     this.adminHealth = null;
     this.adminConfig = null;
@@ -1435,6 +1478,8 @@ export class YusuoAppShell {
     this.driveLoading = true;
     this.driveError = "";
     this.render();
+    // WHY: 保险箱状态与云盘列表并行加载；保险箱失败只进入独立错误区，不阻塞或击穿云盘视图。
+    const vaultTask = this.loadVaultData();
     try {
       const payload = await this.bridge.listDriveFiles();
       this.driveFiles = Array.isArray(payload?.items) ? payload.items : [];
@@ -1444,6 +1489,432 @@ export class YusuoAppShell {
       this.driveError = this.formatAuthError(err);
     } finally {
       this.driveLoading = false;
+      this.render();
+    }
+    await vaultTask;
+  }
+
+  // -------------------- Stage 9 量子保险箱（真实流程只经桌面 Tauri Core） --------------------
+
+  private resetVaultState(): void {
+    this.vaultLocalKey = null;
+    this.vaultLoading = false;
+    this.vaultLoaded = false;
+    this.vaultError = "";
+    this.vaultKeyChange = null;
+    this.vaultPublishedFingerprint = null;
+    this.vaultPublishedAtMs = null;
+    this.vaultPeers = [];
+    this.vaultSharesReceived = [];
+    this.vaultSharesSent = [];
+    this.vaultShareTab = "received";
+    this.vaultUploadPath = "";
+    this.vaultUploadName = "";
+    this.vaultOutputPath = "";
+    this.vaultRecipientUserId = "";
+    this.vaultRecipientDeviceId = "";
+    this.vaultPeerUserId = "";
+    this.vaultShareOutputPaths.clear();
+    this.vaultBusyKeys.clear();
+  }
+
+  private formatVaultError(err: unknown): string {
+    // 保留 Core 的 [ERROR_CODE] 前缀，便于定位密文/公钥/授权类错误。
+    if (err instanceof Error) return err.message;
+    if (typeof err === "string") {
+      const trimmed = err.trim();
+      return trimmed || "未知错误";
+    }
+    try {
+      return JSON.stringify(err);
+    } catch {
+      return String(err);
+    }
+  }
+
+  private isVaultKeyChangeError(err: unknown): boolean {
+    const message = this.formatVaultError(err);
+    return message.includes("对端密钥已变更") || message.includes("必须重新验证");
+  }
+
+  private async loadVaultData(): Promise<void> {
+    if (this.vaultLoading || !this.status?.logged_in) return;
+    // 浏览器预览不调用任何保险箱 Tauri 命令，只展示静态说明，避免打开云盘时产生异常。
+    if (!this.bridge.isTauriRuntime) {
+      this.vaultLoaded = true;
+      return;
+    }
+    this.vaultLoading = true;
+    this.vaultError = "";
+    this.render();
+    try {
+      const [keyResult, peersResult, receivedResult, sentResult] = await Promise.allSettled([
+        this.bridge.vaultLocalKey(),
+        this.bridge.vaultListPeerKeys(),
+        this.bridge.vaultListShares("received"),
+        this.bridge.vaultListShares("sent"),
+      ]);
+      // 若等待期间已退出登录，丢弃这次结果，避免旧账号的密钥/授权状态回填到登录页或下一账号。
+      if (!this.status?.logged_in) return;
+      const errors: string[] = [];
+      if (keyResult.status === "fulfilled") {
+        this.vaultLocalKey = keyResult.value;
+      } else {
+        errors.push(`本机密钥状态：${this.formatVaultError(keyResult.reason)}`);
+      }
+      if (peersResult.status === "fulfilled") {
+        this.vaultPeers = Array.isArray(peersResult.value?.items) ? peersResult.value.items : [];
+      } else {
+        errors.push(`对端公钥缓存：${this.formatVaultError(peersResult.reason)}`);
+      }
+      if (receivedResult.status === "fulfilled") {
+        this.vaultSharesReceived = Array.isArray(receivedResult.value?.items)
+          ? receivedResult.value.items
+          : [];
+      } else {
+        errors.push(`收到的分享：${this.formatVaultError(receivedResult.reason)}`);
+      }
+      if (sentResult.status === "fulfilled") {
+        this.vaultSharesSent = Array.isArray(sentResult.value?.items) ? sentResult.value.items : [];
+      } else {
+        errors.push(`发出的分享：${this.formatVaultError(sentResult.reason)}`);
+      }
+      this.vaultError = errors.join("；");
+      this.vaultLoaded = true;
+    } catch (err) {
+      // Promise.allSettled 不会 reject；兜底避免任何意外异常让整个云盘视图崩溃。
+      this.vaultError = `读取保险箱状态失败：${this.formatVaultError(err)}`;
+      this.vaultLoaded = true;
+    } finally {
+      this.vaultLoading = false;
+      this.render();
+    }
+  }
+
+  private async refreshVaultShares(): Promise<void> {
+    try {
+      const [received, sent] = await Promise.all([
+        this.bridge.vaultListShares("received"),
+        this.bridge.vaultListShares("sent"),
+      ]);
+      if (!this.status?.logged_in) return;
+      this.vaultSharesReceived = Array.isArray(received?.items) ? received.items : [];
+      this.vaultSharesSent = Array.isArray(sent?.items) ? sent.items : [];
+      this.vaultLoaded = true;
+    } catch (err) {
+      this.vaultError = `刷新保险箱分享授权失败：${this.formatVaultError(err)}`;
+    } finally {
+      this.render();
+    }
+  }
+
+  private async publishVaultKey(): Promise<void> {
+    const busyKey = "publish";
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      const result = await this.bridge.vaultPublishKey();
+      if (!this.status?.logged_in) return;
+      if (!result?.published) {
+        throw new Error("Core 未确认公钥包已发布，请稍后重试。");
+      }
+      const signedFingerprint = result.signed_bundle?.bundle?.fingerprint_sha256 ?? "";
+      this.vaultPublishedFingerprint = signedFingerprint || null;
+      this.vaultPublishedAtMs = Date.now();
+      try {
+        const localKey = await this.bridge.vaultLocalKey();
+        this.vaultLocalKey = localKey;
+        if (!signedFingerprint || localKey.fingerprint_sha256 !== signedFingerprint) {
+          this.vaultPublishedFingerprint = null;
+          this.vaultError = "公钥包已发布，但本机当前公钥指纹与刚发布的签名包不一致，请刷新保险箱后核对。";
+        }
+      } catch (refreshErr) {
+        this.vaultError = `公钥包已发布，但刷新本机密钥状态失败：${this.formatVaultError(refreshErr)}`;
+      }
+      this.showToast("抗量子签名公钥包已发布，好友端可刷新并核验你的公钥");
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `发布抗量子公钥失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async uploadVaultFile(): Promise<void> {
+    const busyKey = "upload";
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    const path = this.vaultUploadPath.trim();
+    if (!path) {
+      this.vaultError = "请先填写本机待加密文件的完整路径。";
+      this.render();
+      return;
+    }
+    const displayName = this.vaultUploadName.trim();
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      const result = await this.bridge.vaultUploadFile(path, displayName || undefined);
+      if (!this.status?.logged_in) return;
+      this.vaultUploadPath = "";
+      this.vaultUploadName = "";
+      this.vaultBusyKeys.delete(busyKey);
+      await this.loadDrive();
+      if (!this.status?.logged_in) return;
+      this.showToast(
+        `已加密上传「${result.name}」 · vault_id ${result.vault_id} · 密文 ${formatBytes(result.ciphertext_size)}`,
+      );
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `加密上传失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async downloadVaultFile(fileId: string): Promise<void> {
+    const busyKey = `download-file:${fileId}`;
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    const file = this.driveFiles.find((item) => item.id === fileId);
+    if (!file || !file.is_vault || file.status !== "active") {
+      this.vaultError = "未找到可解密的有效保险箱文件，请刷新云盘后重试。";
+      this.render();
+      return;
+    }
+    const outputPath = this.vaultOutputPath.trim();
+    if (!outputPath) {
+      this.vaultError = "请先在「解密输出路径」中填写本机完整文件路径，再执行解密下载。";
+      this.render();
+      return;
+    }
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      const result = await this.bridge.vaultDownloadFile(fileId, outputPath);
+      if (!this.status?.logged_in) return;
+      const verified = result.report?.integrity_verified === true;
+      this.showToast(
+        `已解密下载「${file.name}」到 ${result.output}${verified ? " · 完整性校验通过" : " · 完整性校验未通过"}`,
+      );
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `解密下载失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async shareVaultFile(fileId: string): Promise<void> {
+    const busyKey = `share-file:${fileId}`;
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    const file = this.driveFiles.find((item) => item.id === fileId);
+    if (!file || !file.is_vault || file.status !== "active") {
+      this.vaultError = "未找到可分享的有效保险箱文件，请刷新云盘后重试。";
+      this.render();
+      return;
+    }
+    const recipientUserId = this.vaultRecipientUserId.trim();
+    const recipientDeviceId = this.vaultRecipientDeviceId.trim();
+    if (!recipientUserId) {
+      this.vaultError =
+        "分享前请先填写接收方用户 ID（UUID）；并确保已刷新该好友的签名公钥且完成指纹核验。";
+      this.render();
+      return;
+    }
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      // 默认 TTL 与“允许未核验接收方公钥=false”沿用 Core 默认值，未核验/未缓存接收方会被拒绝。
+      const result = await this.bridge.vaultShareFile(
+        fileId,
+        recipientUserId,
+        recipientDeviceId || undefined,
+      );
+      if (!this.status?.logged_in) return;
+      await this.refreshVaultShares();
+      if (!this.status?.logged_in) return;
+      const ttlHours = Math.max(1, Math.round(result.ttl_seconds / 3600));
+      this.showToast(
+        `已分享「${file.name}」给 ${result.recipient_user_id} · 有效期 ${ttlHours} 小时 · 已出现在「发出的」列表`,
+      );
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `分享保险箱文件失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async refreshVaultPeerKeys(acceptKeyChange: boolean): Promise<void> {
+    const busyKey = acceptKeyChange ? "accept-key-change" : "refresh-peers";
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    if (acceptKeyChange && !this.vaultKeyChange) {
+      // SECURITY: 只有 Core 明确报告“对端密钥已变更”并经过用户确认后，才允许 acceptKeyChange=true。
+      this.vaultError = "未检测到待确认的对端密钥变更，请先刷新签名公钥。";
+      this.render();
+      return;
+    }
+    const targetUserId = (
+      (acceptKeyChange ? this.vaultKeyChange?.userId : this.vaultPeerUserId.trim()) ??
+      this.vaultPeerUserId.trim()
+    ).trim();
+    if (!targetUserId) {
+      this.vaultError = "请输入好友用户 ID（UUID）后再刷新签名公钥。";
+      this.render();
+      return;
+    }
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      const result = await this.bridge.vaultRefreshPeerKeys(targetUserId, acceptKeyChange);
+      if (!this.status?.logged_in) return;
+      // Core 返回该用户刷新后的全部缓存记录（含被服务端撤销/移除后标记为 revoked 的记录）。
+      // 必须整组替换该用户的旧行，不能只合并非吊销行，否则已被撤销的设备会一直显示为可用。
+      const otherPeers = this.vaultPeers.filter(
+        (record) => record.peer_user_id !== targetUserId,
+      );
+      const refreshedPeers = (result.items ?? []).filter(
+        (record) => record.peer_user_id === targetUserId,
+      );
+      this.vaultPeers = [...otherPeers, ...refreshedPeers].sort(
+        (a, b) =>
+          a.peer_user_id.localeCompare(b.peer_user_id) ||
+          a.peer_device_id.localeCompare(b.peer_device_id),
+      );
+      this.vaultLoaded = true;
+      if (this.vaultKeyChange?.userId === targetUserId) {
+        this.vaultKeyChange = null;
+      }
+      if (!acceptKeyChange) {
+        this.vaultPeerUserId = "";
+      }
+      if (result.key_changed) {
+        this.showToast("已接受公钥变更：旧物理核验状态已清除，请重新核对新指纹并标记核验");
+      } else {
+        this.showToast(
+          `已拉取并验签 ${result.items?.length ?? 0} 条公钥记录；请核对指纹后点击「我已完成指纹核验」`,
+        );
+      }
+    } catch (err) {
+      if (this.status?.logged_in) {
+        if (this.isVaultKeyChangeError(err)) {
+          this.vaultKeyChange = { userId: targetUserId, message: this.formatVaultError(err) };
+          this.vaultError = "";
+        } else {
+          this.vaultError = `${acceptKeyChange ? "接受公钥变更" : "刷新对端签名公钥"}失败：${this.formatVaultError(err)}`;
+        }
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async verifyVaultPeerKey(userId: string, deviceId: string): Promise<void> {
+    const busyKey = `verify-peer:${userId}:${deviceId}`;
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    const record = this.vaultPeers.find(
+      (peer) => peer.peer_user_id === userId && peer.peer_device_id === deviceId,
+    );
+    if (!record) {
+      this.vaultError = "本地缓存中未找到该对端公钥记录，请先刷新签名公钥。";
+      this.render();
+      return;
+    }
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      // 严格使用界面当前展示的 KEM 与签名者指纹提交核验；缓存若已变化，Core 会拒绝。
+      const verified = await this.bridge.vaultVerifyPeerKey(
+        record.peer_user_id,
+        record.peer_device_id,
+        record.kem_fingerprint_sha256,
+        record.signer_fingerprint_sha256,
+      );
+      if (!this.status?.logged_in) return;
+      this.vaultPeers = this.vaultPeers.map((peer) =>
+        peer.peer_user_id === userId && peer.peer_device_id === deviceId ? verified : peer,
+      );
+      this.showToast("已标记为物理核验通过，现在可以向该好友分享保险箱文件");
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `标记指纹核验失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async downloadSharedVaultFile(grantId: string): Promise<void> {
+    const busyKey = `download-grant:${grantId}`;
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    const grant = this.vaultSharesReceived.find((item) => item.id === grantId);
+    if (!grant) {
+      this.vaultError = "未在收到的分享中找到该授权，可能已撤销或过期；请刷新保险箱。";
+      this.render();
+      return;
+    }
+    const outputPath = (this.vaultShareOutputPaths.get(grantId) ?? "").trim();
+    if (!outputPath) {
+      this.vaultError = `请先填写「${grant.file_name}」的解密输出路径（完整文件路径）。`;
+      this.render();
+      return;
+    }
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      const result = await this.bridge.vaultDownloadSharedFile(grantId, outputPath);
+      if (!this.status?.logged_in) return;
+      await this.refreshVaultShares();
+      if (!this.status?.logged_in) return;
+      const verified = result.report?.integrity_verified === true;
+      this.showToast(
+        `已解密好友分享「${result.file_name ?? grant.file_name}」到 ${result.output}${verified ? " · 完整性校验通过" : " · 完整性校验未通过"}`,
+      );
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `下载并解密好友分享失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
+      this.render();
+    }
+  }
+
+  private async revokeVaultShare(grantId: string): Promise<void> {
+    const busyKey = `revoke-grant:${grantId}`;
+    if (this.vaultBusyKeys.has(busyKey)) return;
+    this.vaultBusyKeys.add(busyKey);
+    this.vaultError = "";
+    this.render();
+    try {
+      await this.bridge.vaultRevokeShare(grantId);
+      if (!this.status?.logged_in) return;
+      await this.refreshVaultShares();
+      if (!this.status?.logged_in) return;
+      this.showToast("分享授权已撤销，接收方将无法继续下载解密");
+    } catch (err) {
+      if (this.status?.logged_in) {
+        this.vaultError = `撤销分享授权失败：${this.formatVaultError(err)}`;
+      }
+    } finally {
+      this.vaultBusyKeys.delete(busyKey);
       this.render();
     }
   }
@@ -2380,7 +2851,7 @@ export class YusuoAppShell {
         `;
       })
       .join("");
-    const body = this.driveError
+    const driveBody = this.driveError
       ? `<div class="cloud-error-banner" role="alert"><strong>云盘加载失败：</strong>${escapeHtml(this.driveError)} <button type="button" class="btn-secondary" id="btn-drive-retry">重试</button></div>`
       : !this.driveLoaded
         ? `<p class="settings-empty">正在通过服务端代理读取 5 GB 个人云盘…</p>`
@@ -2407,6 +2878,7 @@ export class YusuoAppShell {
             }
           </div>
         `;
+    const body = `${driveBody}${this.renderVaultPanel()}`;
     return `
       <section class="main-pane" aria-label="5 GB 个人云盘">
         <header class="pane-header">
@@ -2418,6 +2890,369 @@ export class YusuoAppShell {
         </header>
         <div class="page-scroll drive-scroll">${body}</div>
       </section>
+    `;
+  }
+
+  private renderVaultPanel(): string {
+    if (!this.bridge.isTauriRuntime) {
+      // 浏览器预览：只做无副作用的静态展示，不调用任何保险箱命令，也不渲染可触发真实密钥流程的按钮。
+      return `
+        <section class="vault-panel" aria-labelledby="vault-panel-title">
+          <header class="vault-panel-head">
+            <div class="vault-title-group">
+              <span class="vault-mark" aria-hidden="true">🛡️</span>
+              <div>
+                <h2 class="panel-heading" id="vault-panel-title">量子保险箱 <span class="vault-stage-badge">Stage 9</span></h2>
+                <p class="vault-lead">X25519 + ML-KEM-768 信封 · Ed25519 + ML-DSA-65 混合签名 · 4 MiB 分块 AES-256-GCM</p>
+              </div>
+            </div>
+          </header>
+          <div class="panel-section vault-preview-note">
+            <strong>量子保险箱真实流程仅在桌面 Tauri 客户端可用</strong>
+            <p class="vault-caption">当前为浏览器预览模式：不会读取本机密钥、不会执行加解密，也不会创建分享授权。请在桌面客户端登录后进入云盘使用完整流程。</p>
+            <div class="vault-badge-row" aria-hidden="true">
+              <span class="vault-badge vault-badge-brand">本机密钥安全区</span>
+              <span class="vault-badge vault-badge-brand">4 MiB 分块 AES-256-GCM</span>
+              <span class="vault-badge vault-badge-brand">混合签名公钥目录</span>
+              <span class="vault-badge vault-badge-brand">免口令重封装分享</span>
+            </div>
+          </div>
+        </section>
+      `;
+    }
+    return `
+      <section class="vault-panel" aria-labelledby="vault-panel-title">
+        <header class="vault-panel-head">
+          <div class="vault-title-group">
+            <span class="vault-mark" aria-hidden="true">🛡️</span>
+            <div>
+              <h2 class="panel-heading" id="vault-panel-title">量子保险箱 <span class="vault-stage-badge">Stage 9</span></h2>
+              <p class="vault-lead">X25519 + ML-KEM-768 信封 · Ed25519 + ML-DSA-65 混合签名 · 4 MiB 分块 AES-256-GCM · 密文直传服务端代理</p>
+            </div>
+          </div>
+          <button type="button" class="btn-secondary" id="btn-vault-refresh" ${this.vaultLoading ? "disabled" : ""}>${this.vaultLoading ? "刷新中…" : "刷新保险箱"}</button>
+        </header>
+        ${
+          this.vaultError
+            ? `<div class="vault-error-banner" role="alert"><div><strong>保险箱操作未完成：</strong>${escapeHtml(this.vaultError)}</div><button type="button" class="btn-secondary" data-vault-dismiss-error>关闭提示</button></div>`
+            : ""
+        }
+        ${this.renderVaultKeyCard()}
+        ${this.renderVaultUploadCard()}
+        ${this.renderVaultFilesCard()}
+        ${this.renderVaultPeersCard()}
+        ${this.renderVaultSharesCard()}
+      </section>
+    `;
+  }
+
+  private renderVaultKeyCard(): string {
+    const key = this.vaultLocalKey;
+    const publishing = this.vaultBusyKeys.has("publish");
+    const published =
+      key !== null && this.vaultPublishedFingerprint === key.fingerprint_sha256;
+    const statusHtml = key
+      ? `
+        <div class="vault-key-status ${published ? "is-published" : "is-unpublished"}">
+          <span class="vault-badge ${published ? "vault-badge-ok" : "vault-badge-warn"}">${published ? "已发布 · 本次会话" : "未确认发布"}</span>
+          <span class="vault-caption">${
+            published
+              ? `签名 KEM 公钥包已上传至云端目录${this.vaultPublishedAtMs ? `（${escapeHtml(formatDateTime(this.vaultPublishedAtMs))}）` : ""}；好友端可刷新并核验你的公钥。`
+              : "本地公钥已就绪；本次会话尚未发布，点击右侧按钮生成并上传签名公钥包。发布状态仅在本次会话内跟踪，重复发布幂等安全。"
+          }</span>
+        </div>`
+      : `<p class="vault-caption">${
+          this.vaultLoading
+            ? "正在读取本机安全区密钥状态…"
+            : "暂未读取到本机密钥状态，请点击右上角「刷新保险箱」重试。"
+        }</p>`;
+    const keyStoreRow =
+      key && key.key_store
+        ? `<div class="vault-kv-row"><dt>密钥安全区目录</dt><dd><code class="vault-fingerprint">${escapeHtml(key.key_store)}</code></dd></div>`
+        : "";
+    const detailHtml = key
+      ? `
+        <dl class="vault-kv">
+          <div class="vault-kv-row"><dt>本机公钥指纹（SHA-256）</dt><dd><code class="vault-fingerprint">${escapeHtml(key.fingerprint_sha256)}</code></dd></div>
+          <div class="vault-kv-row"><dt>密钥保护</dt><dd><span class="vault-badge vault-badge-brand">${escapeHtml(vaultKeyProtectionLabel(key.key_protection))}</span><span class="vault-kv-raw">${escapeHtml(key.key_protection)}</span></dd></div>
+          <div class="vault-kv-row"><dt>私钥导出</dt><dd>${
+            key.private_key_exported
+              ? `<span class="vault-badge vault-badge-danger">已导出（异常）</span>`
+              : `<span class="vault-badge vault-badge-ok">否 · 仅留存本机安全区</span>`
+          }</dd></div>
+          ${keyStoreRow}
+        </dl>`
+      : "";
+    return `
+      <div class="panel-section vault-key-card">
+        <div class="vault-section-head">
+          <div>
+            <h3 class="vault-subtitle">本机 Vault 密钥状态</h3>
+            <p class="vault-caption">私钥始终留在系统安全区（Windows DPAPI / Unix 0600），不会经网络或页面导出；公钥包使用设备 Ed25519 + ML-DSA-65 混合签名。</p>
+          </div>
+          <button type="button" class="btn-primary" data-vault-publish ${publishing || this.vaultLoading ? "disabled" : ""}>${publishing ? "正在签名并发布…" : "生成/发布抗量子公钥"}</button>
+        </div>
+        ${statusHtml}
+        ${detailHtml}
+      </div>
+    `;
+  }
+
+  private renderVaultUploadCard(): string {
+    const uploading = this.vaultBusyKeys.has("upload");
+    return `
+      <div class="panel-section vault-upload-card">
+        <div class="vault-section-head">
+          <div>
+            <h3 class="vault-subtitle">加密上传新文件</h3>
+            <p class="vault-caption">读取本机文件 → 4 MiB 分块 AES-256-GCM 加密 → 仅密文经服务端代理上传；明文与数据密钥不离开本机。</p>
+          </div>
+        </div>
+        <form id="vault-upload-form" class="vault-upload-form" autocomplete="off">
+          <div class="vault-form-grid">
+            <label class="field-row vault-field-wide">
+              <span class="field-label">本机文件完整路径</span>
+              <input id="vault-upload-path" class="field-control" type="text" spellcheck="false" autocomplete="off" placeholder="例如 C:\\Users\\你\\Documents\\合同.pdf" value="${escapeHtml(this.vaultUploadPath)}" ${uploading ? "disabled" : ""} />
+            </label>
+            <label class="field-row">
+              <span class="field-label">展示名称（可选）</span>
+              <input id="vault-upload-name" class="field-control" type="text" autocomplete="off" placeholder="默认使用原文件名" value="${escapeHtml(this.vaultUploadName)}" ${uploading ? "disabled" : ""} />
+            </label>
+          </div>
+          <div class="vault-actions">
+            <button type="submit" class="btn-primary" ${uploading ? "disabled" : ""}>${uploading ? "正在加密并上传…" : "加密上传到保险箱"}</button>
+            <span class="vault-caption">上传成功后自动刷新云盘列表；大文件由 Core 自动切换分片上传。</span>
+          </div>
+        </form>
+      </div>
+    `;
+  }
+
+  private renderVaultFilesCard(): string {
+    const vaultFiles = this.driveFiles.filter((file) => file.is_vault && file.status === "active");
+    let listHtml: string;
+    if (this.driveError) {
+      listHtml = `<p class="vault-empty">云盘文件列表加载失败，暂时无法选择保险箱文件；请先重试云盘加载。</p>`;
+    } else if (!this.driveLoaded) {
+      listHtml = `<p class="vault-empty">${this.driveLoading ? "正在加载云盘文件列表…" : "正在准备云盘文件列表…"}</p>`;
+    } else if (vaultFiles.length === 0) {
+      listHtml = `<p class="vault-empty">云盘中暂无有效的保险箱文件（is_vault 且 status=active）。可先在上方加密上传，再回来执行解密下载或分享。</p>`;
+    } else {
+      listHtml = vaultFiles
+        .map((file) => {
+          const updatedMs = Date.parse(file.updated_at);
+          const downloading = this.vaultBusyKeys.has(`download-file:${file.id}`);
+          const sharing = this.vaultBusyKeys.has(`share-file:${file.id}`);
+          return `
+            <div class="vault-file-row">
+              <span class="vault-file-icon" aria-hidden="true">🔐</span>
+              <div class="vault-file-main">
+                <span class="vault-file-name">${escapeHtml(file.name)}</span>
+                <span class="vault-file-sub">密文 ${formatBytes(file.size_bytes)} · 状态 ${escapeHtml(file.status)}${Number.isFinite(updatedMs) ? ` · 更新于 ${escapeHtml(formatDateTime(updatedMs))}` : ""}</span>
+              </div>
+              <div class="vault-file-actions">
+                <button type="button" class="btn-primary" data-vault-download-file="${escapeHtml(file.id)}" ${downloading ? "disabled" : ""}>${downloading ? "解密中…" : "解密下载"}</button>
+                <button type="button" class="btn-secondary" data-vault-share-file="${escapeHtml(file.id)}" ${sharing ? "disabled" : ""}>${sharing ? "分享中…" : "分享给已核验好友"}</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+    const showOperations = !this.driveError && vaultFiles.length > 0;
+    return `
+      <div class="panel-section vault-files-card">
+        <div class="vault-section-head">
+          <div>
+            <h3 class="vault-subtitle">我的保险箱文件（${vaultFiles.length}）</h3>
+            <p class="vault-caption">仅列出云盘中 <code class="vault-inline-code">is_vault</code> 且状态为 <code class="vault-inline-code">active</code> 的文件；下方参数为每个文件操作的共用输入。</p>
+          </div>
+        </div>
+        ${
+          showOperations
+            ? `
+          <div class="vault-operation-params">
+            <label class="field-row vault-field-wide">
+              <span class="field-label">解密输出路径（本机完整文件路径）</span>
+              <input id="vault-output-path" class="field-control" type="text" spellcheck="false" autocomplete="off" placeholder="例如 D:\\YusuoVault\\恢复后的文件.pdf" value="${escapeHtml(this.vaultOutputPath)}" />
+        <span class="vault-caption">输出路径必须是尚不存在的新文件；Core 拒绝覆盖已有文件，连续下载不同文件时请修改文件名。</span>
+            </label>
+            <div class="vault-form-grid">
+              <label class="field-row">
+                <span class="field-label">分享接收方用户 ID（UUID）</span>
+                <input id="vault-recipient-user-id" class="field-control" type="text" spellcheck="false" autocomplete="off" placeholder="已核验好友的 user_id" value="${escapeHtml(this.vaultRecipientUserId)}" />
+              </label>
+              <label class="field-row">
+                <span class="field-label">接收方设备 ID（可选，留空自动选择）</span>
+                <input id="vault-recipient-device-id" class="field-control" type="text" spellcheck="false" autocomplete="off" placeholder="仅当好友有多台已核验设备时填写" value="${escapeHtml(this.vaultRecipientDeviceId)}" />
+              </label>
+            </div>
+          </div>`
+            : ""
+        }
+        <div class="vault-file-list">${listHtml}</div>
+        <p class="vault-caption">分享前请先在下方「对端公钥信任」刷新并核验好友指纹；未缓存或未核验的接收方会被 Core 拒绝。分享创建后接收方可在有效期内免口令解密。</p>
+      </div>
+    `;
+  }
+
+  private renderVaultPeersCard(): string {
+    const refreshing = this.vaultBusyKeys.has("refresh-peers");
+    const accepting = this.vaultBusyKeys.has("accept-key-change");
+    const keyChange = this.vaultKeyChange;
+    const keyChangeHtml = keyChange
+      ? `
+        <div class="vault-key-change" role="alert">
+          <strong>检测到对端密钥变更，Core 已阻止覆盖旧信任</strong>
+          <p class="vault-key-change-msg">目标用户 <code class="vault-inline-code">${escapeHtml(keyChange.userId)}</code>：${escapeHtml(keyChange.message)}</p>
+          <p class="vault-caption">只有当你已通过可信渠道重新核对好友的新指纹后，才应接受变更。接受后旧物理核验状态会被清除，必须重新标记核验；未接受前旧缓存保持不变。</p>
+          <div class="vault-actions">
+            <button type="button" class="btn-danger" data-vault-accept-key-change ${accepting || refreshing ? "disabled" : ""}>${accepting ? "正在接受公钥变更…" : "接受公钥变更并重新核验"}</button>
+            <button type="button" class="btn-secondary" data-vault-dismiss-key-change ${accepting ? "disabled" : ""}>暂不接受</button>
+          </div>
+        </div>`
+      : "";
+    const peerHtml =
+      this.vaultPeers.length === 0
+        ? `<p class="vault-empty">${
+            this.vaultLoaded
+              ? "本地 peer_cache 暂无对端公钥记录。在上方输入好友用户 ID 并刷新签名公钥，验签通过后会缓存到这里。"
+              : "正在读取本地对端公钥缓存…"
+          }</p>`
+        : this.vaultPeers
+            .map((record) => {
+              const verifying = this.vaultBusyKeys.has(
+                `verify-peer:${record.peer_user_id}:${record.peer_device_id}`,
+              );
+              const refreshedMs =
+                record.trust_refreshed_at > 0 ? record.trust_refreshed_at * 1000 : NaN;
+              const statusBadge = record.revoked
+                ? `<span class="vault-badge vault-badge-danger">已吊销</span>`
+                : record.physically_verified
+                  ? `<span class="vault-badge vault-badge-ok">已物理核验</span>`
+                  : `<span class="vault-badge vault-badge-warn">待物理核验</span>`;
+              let footHtml: string;
+              if (record.revoked) {
+                footHtml = `<span class="vault-caption">该设备公钥已吊销，不参与分享选择，也不能再标记核验。</span>`;
+              } else if (record.physically_verified) {
+                footHtml = `<span class="vault-caption">已通过可信渠道完成指纹核验，可向该设备分享保险箱文件。</span>`;
+              } else {
+                footHtml = `<span class="vault-caption">请通过可信渠道与好友逐字核对以上两个指纹，一致后再标记核验。</span>
+                  <button type="button" class="btn-secondary" data-vault-verify-user="${escapeHtml(record.peer_user_id)}" data-vault-verify-device="${escapeHtml(record.peer_device_id)}" ${verifying ? "disabled" : ""}>${verifying ? "正在标记核验…" : "我已完成指纹核验"}</button>`;
+              }
+              return `
+                <div class="vault-peer-card ${record.revoked ? "is-revoked" : ""}">
+                  <div class="vault-peer-head">
+                    <div class="vault-badge-row">${statusBadge}</div>
+                    <span class="vault-caption">${Number.isFinite(refreshedMs) ? `缓存刷新于 ${escapeHtml(formatDateTime(refreshedMs))}` : ""}</span>
+                  </div>
+                  <dl class="vault-kv">
+                    <div class="vault-kv-row"><dt>用户 ID</dt><dd><code class="vault-fingerprint">${escapeHtml(record.peer_user_id)}</code></dd></div>
+                    <div class="vault-kv-row"><dt>设备 ID</dt><dd><code class="vault-fingerprint">${escapeHtml(record.peer_device_id)}</code></dd></div>
+                    <div class="vault-kv-row"><dt>KEM 指纹（X25519 + ML-KEM-768）</dt><dd><code class="vault-fingerprint">${escapeHtml(record.kem_fingerprint_sha256)}</code></dd></div>
+                    <div class="vault-kv-row"><dt>签名者指纹（Ed25519 + ML-DSA-65）</dt><dd><code class="vault-fingerprint">${escapeHtml(record.signer_fingerprint_sha256)}</code></dd></div>
+                  </dl>
+                  <div class="vault-peer-foot">${footHtml}</div>
+                </div>
+              `;
+            })
+            .join("");
+    return `
+      <div class="panel-section vault-peers-card">
+        <div class="vault-section-head">
+          <div>
+            <h3 class="vault-subtitle">对端公钥信任（peer_cache）</h3>
+            <p class="vault-caption">从云端目录拉取好友的已签名 KEM 公钥包，Core 先完成 Ed25519 + ML-DSA-65 双重验签再写入本地缓存；指纹变化默认拒绝覆盖旧信任。</p>
+          </div>
+        </div>
+        <form id="vault-peer-form" class="vault-form-row" autocomplete="off">
+          <label class="field-row vault-grow">
+            <span class="field-label">好友用户 ID（UUID）</span>
+            <input id="vault-peer-user-id" class="field-control" type="text" spellcheck="false" autocomplete="off" placeholder="好友的 user_id（例如 3f2c…）" value="${escapeHtml(this.vaultPeerUserId)}" ${refreshing || accepting ? "disabled" : ""} />
+          </label>
+          <button type="submit" class="btn-primary" ${refreshing || accepting ? "disabled" : ""}>${refreshing ? "正在拉取并验签…" : "刷新签名公钥"}</button>
+        </form>
+        ${keyChangeHtml}
+        <div class="vault-peer-list">${peerHtml}</div>
+        <p class="vault-caption">流程：① 输入好友 user_id 并刷新签名公钥 → ② 线下核对两个指纹并点击「我已完成指纹核验」 → ③ 在「我的保险箱文件」填写接收方 user_id 后分享。</p>
+      </div>
+    `;
+  }
+
+  private renderVaultSharesCard(): string {
+    const isReceived = this.vaultShareTab === "received";
+    const items = isReceived ? this.vaultSharesReceived : this.vaultSharesSent;
+    const tabs = `
+      <div class="vault-tabs" role="tablist" aria-label="保险箱分享授权方向">
+        <button type="button" role="tab" class="vault-tab" aria-selected="${isReceived}" data-vault-shares-tab="received">收到的（${this.vaultSharesReceived.length}）</button>
+        <button type="button" role="tab" class="vault-tab" aria-selected="${!isReceived}" data-vault-shares-tab="sent">发出的（${this.vaultSharesSent.length}）</button>
+      </div>`;
+    let listHtml: string;
+    if (items.length === 0) {
+      listHtml = `<p class="vault-empty">${
+        this.vaultLoaded
+          ? isReceived
+            ? "暂无收到的好友分享授权；好友分享后会在有效期内显示在这里。"
+            : "暂无已发出的分享授权。在「我的保险箱文件」中填写已核验的接收方后即可分享。"
+          : "正在读取保险箱分享授权…"
+      }</p>`;
+    } else if (isReceived) {
+      listHtml = this.vaultSharesReceived
+        .map((item) => {
+          const busy = this.vaultBusyKeys.has(`download-grant:${item.id}`);
+          const output = this.vaultShareOutputPaths.get(item.id) ?? "";
+          return `
+            <div class="vault-share-card">
+              <div class="vault-share-head">
+                <span class="vault-file-icon" aria-hidden="true">📥</span>
+                <div class="vault-file-main">
+                  <span class="vault-file-name">${escapeHtml(item.file_name)}</span>
+                  <span class="vault-file-sub">授权 ID <code class="vault-inline-code">${escapeHtml(item.id)}</code> · 授予方 ${escapeHtml(item.grantor_id)}</span>
+                  <span class="vault-file-sub">${formatBytes(item.file_size_bytes)} · 有效期至 ${escapeHtml(formatVaultTimestamp(item.expires_at))} · 信封 ${escapeHtml(item.envelope_version)}</span>
+                </div>
+              </div>
+              <form class="vault-form-row vault-share-download-form" data-vault-share-download-form="${escapeHtml(item.id)}" autocomplete="off">
+                <label class="field-row vault-grow">
+                  <span class="field-label">解密输出路径（本机完整文件路径）</span>
+                  <input class="field-control" type="text" spellcheck="false" autocomplete="off" data-vault-share-output="${escapeHtml(item.id)}" placeholder="例如 D:\\YusuoVault\\${escapeHtml(item.file_name)}" value="${escapeHtml(output)}" ${busy ? "disabled" : ""} />
+                </label>
+                <button type="submit" class="btn-primary" ${busy ? "disabled" : ""}>${busy ? "正在下载并解密…" : "下载并解密"}</button>
+              </form>
+            </div>
+          `;
+        })
+        .join("");
+    } else {
+      listHtml = this.vaultSharesSent
+        .map((item) => {
+          const busy = this.vaultBusyKeys.has(`revoke-grant:${item.id}`);
+          return `
+            <div class="vault-share-card">
+              <div class="vault-share-head">
+                <span class="vault-file-icon" aria-hidden="true">📤</span>
+                <div class="vault-file-main">
+                  <span class="vault-file-name">${escapeHtml(item.file_name)}</span>
+                  <span class="vault-file-sub">授权 ID <code class="vault-inline-code">${escapeHtml(item.id)}</code> · 接收方 ${escapeHtml(item.recipient_id)}</span>
+                  <span class="vault-file-sub">${formatBytes(item.file_size_bytes)} · 有效期至 ${escapeHtml(formatVaultTimestamp(item.expires_at))} · 创建于 ${escapeHtml(formatVaultTimestamp(item.created_at))}</span>
+                </div>
+                <button type="button" class="btn-danger" data-vault-revoke-grant="${escapeHtml(item.id)}" ${busy ? "disabled" : ""}>${busy ? "撤销中…" : "撤销"}</button>
+              </div>
+            </div>
+          `;
+        })
+        .join("");
+    }
+    return `
+      <div class="panel-section vault-shares-card">
+        <div class="vault-section-head">
+          <div>
+            <h3 class="vault-subtitle">分享授权（免口令 · 限时）</h3>
+            <p class="vault-caption">收到的授权在有效期内可用本机私钥解封专属信封并解密同一份密文；发出的授权可随时撤销，撤销后接收方立即失效。</p>
+          </div>
+          ${tabs}
+        </div>
+        <div class="vault-share-list">${listHtml}</div>
+      </div>
     `;
   }
 
@@ -3730,6 +4565,7 @@ export class YusuoAppShell {
     this.root.querySelector<HTMLButtonElement>("#btn-drive-retry")?.addEventListener("click", () => {
       void this.loadDrive();
     });
+    this.bindVaultEvents();
     this.root.querySelector<HTMLButtonElement>("#btn-admin-refresh")?.addEventListener("click", () => {
       void this.loadAdmin();
     });
@@ -4476,6 +5312,121 @@ export class YusuoAppShell {
       const removed = await this.bridge.clearMediaCache();
       await this.refreshAll();
       this.showToast(`已清空 ${removed} 条本地媒体缓存`);
+    });
+  }
+
+  /** Stage 9 量子保险箱：沿用现有逐次渲染后按 data-* 绑定事件的风格。 */
+  private bindVaultEvents(): void {
+    const bindValue = (selector: string, apply: (value: string) => void): void => {
+      const el = this.root.querySelector<HTMLInputElement>(selector);
+      el?.addEventListener("input", () => apply(el.value));
+    };
+    bindValue("#vault-upload-path", (value) => {
+      this.vaultUploadPath = value;
+    });
+    bindValue("#vault-upload-name", (value) => {
+      this.vaultUploadName = value;
+    });
+    bindValue("#vault-output-path", (value) => {
+      this.vaultOutputPath = value;
+    });
+    bindValue("#vault-recipient-user-id", (value) => {
+      this.vaultRecipientUserId = value;
+    });
+    bindValue("#vault-recipient-device-id", (value) => {
+      this.vaultRecipientDeviceId = value;
+    });
+    bindValue("#vault-peer-user-id", (value) => {
+      this.vaultPeerUserId = value;
+    });
+    this.root.querySelectorAll<HTMLInputElement>("[data-vault-share-output]").forEach((input) => {
+      input.addEventListener("input", () => {
+        const grantId = input.dataset.vaultShareOutput;
+        if (grantId) this.vaultShareOutputPaths.set(grantId, input.value);
+      });
+    });
+
+    this.root
+      .querySelector<HTMLButtonElement>("#btn-vault-refresh")
+      ?.addEventListener("click", () => {
+        void this.loadVaultData();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("[data-vault-dismiss-error]")
+      ?.addEventListener("click", () => {
+        this.vaultError = "";
+        this.render();
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("[data-vault-publish]")
+      ?.addEventListener("click", () => {
+        void this.publishVaultKey();
+      });
+    this.root
+      .querySelector<HTMLFormElement>("#vault-upload-form")
+      ?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void this.uploadVaultFile();
+      });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-vault-download-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fileId = btn.dataset.vaultDownloadFile;
+        if (fileId) void this.downloadVaultFile(fileId);
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-vault-share-file]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const fileId = btn.dataset.vaultShareFile;
+        if (fileId) void this.shareVaultFile(fileId);
+      });
+    });
+    this.root
+      .querySelector<HTMLFormElement>("#vault-peer-form")
+      ?.addEventListener("submit", (event) => {
+        event.preventDefault();
+        void this.refreshVaultPeerKeys(false);
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("[data-vault-accept-key-change]")
+      ?.addEventListener("click", () => {
+        void this.refreshVaultPeerKeys(true);
+      });
+    this.root
+      .querySelector<HTMLButtonElement>("[data-vault-dismiss-key-change]")
+      ?.addEventListener("click", () => {
+        this.vaultKeyChange = null;
+        this.render();
+      });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-vault-verify-user]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const userId = btn.dataset.vaultVerifyUser;
+        const deviceId = btn.dataset.vaultVerifyDevice;
+        if (userId && deviceId) void this.verifyVaultPeerKey(userId, deviceId);
+      });
+    });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-vault-shares-tab]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const tab: VaultShareDirection =
+          btn.dataset.vaultSharesTab === "sent" ? "sent" : "received";
+        if (this.vaultShareTab === tab) return;
+        this.vaultShareTab = tab;
+        this.render();
+      });
+    });
+    this.root
+      .querySelectorAll<HTMLFormElement>("[data-vault-share-download-form]")
+      .forEach((form) => {
+        form.addEventListener("submit", (event) => {
+          event.preventDefault();
+          const grantId = form.dataset.vaultShareDownloadForm;
+          if (grantId) void this.downloadSharedVaultFile(grantId);
+        });
+      });
+    this.root.querySelectorAll<HTMLButtonElement>("[data-vault-revoke-grant]").forEach((btn) => {
+      btn.addEventListener("click", () => {
+        const grantId = btn.dataset.vaultRevokeGrant;
+        if (grantId) void this.revokeVaultShare(grantId);
+      });
     });
   }
 }

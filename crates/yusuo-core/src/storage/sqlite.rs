@@ -9,6 +9,8 @@
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use base64::engine::general_purpose::STANDARD as BASE64_STANDARD;
+use base64::Engine as _;
 use chrono::Utc;
 use rusqlite::{params, Connection, OptionalExtension};
 
@@ -18,6 +20,7 @@ use crate::models::{
     LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
     SearchHit, SearchQuery, TlsProfile, UserProfile,
 };
+use crate::vault_trust::{PeerVaultKeyRecord, VaultSignedPublicKeyBundle};
 
 const MAX_PROFILE_AVATAR_DATA_URL_LEN: usize = 720_000;
 
@@ -44,6 +47,117 @@ fn map_favorite_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<LocalFavorite> 
         content_snapshot: row.get(6)?,
         attachment_json: row.get(7)?,
         created_at_ms: row.get(8)?,
+    })
+}
+
+/// `peer_cache` 读取列顺序（与 [`map_raw_peer_key_row`] 的索引一一对应）。
+const PEER_KEY_COLUMNS: &str = "peer_user_id, peer_device_id, ed25519_pub, mldsa65_pub, kem_pub, \
+    physically_verified, last_lan_addrs_json, allow_p2p, trust_refreshed_at, revoked, \
+    signed_bundle_json, kem_fingerprint_sha256, signer_fingerprint_sha256, bundle_issued_at_ms";
+
+/// `peer_cache` 一行原始列值；在 SQLite 闭包外再做签名验签与列间一致性校验。
+struct RawPeerKeyRow {
+    peer_user_id: String,
+    peer_device_id: String,
+    ed25519_pub: Vec<u8>,
+    mldsa65_pub: Vec<u8>,
+    kem_pub: Vec<u8>,
+    physically_verified: bool,
+    last_lan_addrs_json: Option<String>,
+    allow_p2p: bool,
+    trust_refreshed_at: i64,
+    revoked: bool,
+    signed_bundle_json: String,
+    kem_fingerprint_sha256: String,
+    signer_fingerprint_sha256: String,
+    bundle_issued_at_ms: i64,
+}
+
+fn map_raw_peer_key_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<RawPeerKeyRow> {
+    Ok(RawPeerKeyRow {
+        peer_user_id: row.get(0)?,
+        peer_device_id: row.get(1)?,
+        ed25519_pub: row.get(2)?,
+        mldsa65_pub: row.get(3)?,
+        kem_pub: row.get(4)?,
+        physically_verified: row.get::<_, i64>(5)? != 0,
+        last_lan_addrs_json: row.get(6)?,
+        allow_p2p: row.get::<_, i64>(7)? != 0,
+        trust_refreshed_at: row.get(8)?,
+        revoked: row.get::<_, i64>(9)? != 0,
+        signed_bundle_json: row.get(10)?,
+        kem_fingerprint_sha256: row.get(11)?,
+        signer_fingerprint_sha256: row.get(12)?,
+        bundle_issued_at_ms: row.get(13)?,
+    })
+}
+
+fn peer_key_validation_error(context: &str) -> CoreError {
+    CoreError::Validation(format!("peer_cache 记录校验失败：{context}"))
+}
+
+/// 从 `peer_cache` 的已签名公钥包解码出 `X25519_pub || ML-KEM-768_pub` 原始拼接字节。
+///
+/// 只在调用方已确认签名包通过严格解析/验签后使用；长度由内层公钥包校验保证（32 + 1184 = 1216B）。
+fn decode_signed_kem_public_bytes(signed: &VaultSignedPublicKeyBundle) -> CoreResult<Vec<u8>> {
+    let x25519 = BASE64_STANDARD
+        .decode(&signed.bundle.x25519_public_key_b64)
+        .map_err(|_| peer_key_validation_error("内层 X25519 公钥 Base64 无效"))?;
+    let mlkem = BASE64_STANDARD
+        .decode(&signed.bundle.mlkem768_public_key_b64)
+        .map_err(|_| peer_key_validation_error("内层 ML-KEM-768 公钥 Base64 无效"))?;
+    let mut kem_pub = Vec::with_capacity(x25519.len() + mlkem.len());
+    kem_pub.extend_from_slice(&x25519);
+    kem_pub.extend_from_slice(&mlkem);
+    Ok(kem_pub)
+}
+
+/// 将一行原始 `peer_cache` 列值还原为可信记录：重新验签 `signed_bundle_json`，并要求所有索引列
+/// （UUID、指纹、签发时间、签名者公钥、KEM 原始公钥 BLOB）与已认证签名包逐项一致。
+///
+/// 任何不一致都失败关闭（`CoreError::Validation`），不返回未经验证的记录。
+fn decode_peer_key_row(raw: RawPeerKeyRow) -> CoreResult<PeerVaultKeyRecord> {
+    let signed_bundle: VaultSignedPublicKeyBundle =
+        serde_json::from_str(&raw.signed_bundle_json)
+            .map_err(|_| peer_key_validation_error("signed_bundle_json 无法解析"))?;
+    let verified = signed_bundle.verify().map_err(|error| {
+        peer_key_validation_error(&format!("signed_bundle_json 无效（{error}）"))
+    })?;
+
+    if raw.peer_user_id != verified.user_id()
+        || raw.peer_device_id != verified.device_id()
+        || raw.kem_fingerprint_sha256 != verified.kem_fingerprint()
+        || raw.signer_fingerprint_sha256 != verified.signer_fingerprint()
+        || raw.bundle_issued_at_ms != verified.issued_at_ms()
+    {
+        return Err(peer_key_validation_error(
+            "索引列（UUID/指纹/签发时间）与已签名公钥包不一致",
+        ));
+    }
+    if raw.ed25519_pub.as_slice() != verified.signer_public_key.ed25519_bytes()
+        || raw.mldsa65_pub.as_slice() != verified.signer_public_key.mldsa65_bytes()
+    {
+        return Err(peer_key_validation_error(
+            "签名者公钥列与已签名公钥包不一致",
+        ));
+    }
+    if raw.kem_pub != decode_signed_kem_public_bytes(&signed_bundle)? {
+        return Err(peer_key_validation_error("KEM 公钥列与已签名公钥包不一致"));
+    }
+
+    Ok(PeerVaultKeyRecord {
+        peer_user_id: raw.peer_user_id,
+        peer_device_id: raw.peer_device_id,
+        ed25519_pub_b64: signed_bundle.signer_ed25519_pub_b64.clone(),
+        mldsa65_pub_b64: signed_bundle.signer_mldsa65_pub_b64.clone(),
+        signer_fingerprint_sha256: raw.signer_fingerprint_sha256,
+        kem_fingerprint_sha256: raw.kem_fingerprint_sha256,
+        signed_bundle,
+        physically_verified: raw.physically_verified,
+        trust_refreshed_at: raw.trust_refreshed_at,
+        revoked: raw.revoked,
+        allow_p2p: raw.allow_p2p,
+        last_lan_addrs_json: raw.last_lan_addrs_json,
     })
 }
 
@@ -81,6 +195,93 @@ fn capability_from_row(row: CapabilityRow) -> CoreResult<LocalApiCapability> {
         expires_at_ms,
         revoked_at_ms,
     })
+}
+
+/// 按主键读取并完整校验一条 `peer_cache` 记录；不存在返回 `Ok(None)`，记录损坏/被篡改返回错误。
+fn load_peer_key_from(
+    conn: &Connection,
+    peer_user_id: &str,
+    peer_device_id: &str,
+) -> CoreResult<Option<PeerVaultKeyRecord>> {
+    let sql = format!(
+        "SELECT {} FROM peer_cache WHERE peer_user_id = ?1 AND peer_device_id = ?2",
+        PEER_KEY_COLUMNS
+    );
+    let raw = conn
+        .query_row(
+            &sql,
+            params![peer_user_id, peer_device_id],
+            map_raw_peer_key_row,
+        )
+        .optional()?;
+    raw.map(decode_peer_key_row).transpose()
+}
+
+/// 校验并整行写入（UPSERT）一条 `peer_cache` 记录。
+///
+/// 写入前重新对 `record.signed_bundle` 完成完整验签，并要求记录中的 UUID、签名者公钥字符串与指纹
+/// 均与已认证签名包一致；原始 `ed25519_pub`/`mldsa65_pub`/`kem_pub` BLOB 只从该已认证签名包解码，
+/// 绝不信任调用方另行提供的字节。`endorsement_sig` 不在记录模型内，插入为 NULL、更新时保持不变。
+fn write_peer_key(conn: &Connection, record: &PeerVaultKeyRecord, now_ms: i64) -> CoreResult<()> {
+    let verified = record.signed_bundle.verify().map_err(|error| {
+        peer_key_validation_error(&format!("拒绝写入未通过验签的签名公钥包（{error}）"))
+    })?;
+    if record.peer_user_id != verified.user_id()
+        || record.peer_device_id != verified.device_id()
+        || record.ed25519_pub_b64 != record.signed_bundle.signer_ed25519_pub_b64
+        || record.mldsa65_pub_b64 != record.signed_bundle.signer_mldsa65_pub_b64
+        || record.signer_fingerprint_sha256 != verified.signer_fingerprint()
+        || record.kem_fingerprint_sha256 != verified.kem_fingerprint()
+    {
+        return Err(peer_key_validation_error(
+            "待写入记录的标识/公钥/指纹与已签名公钥包不一致",
+        ));
+    }
+    let ed25519_pub = verified.signer_public_key.ed25519_bytes();
+    let mldsa65_pub = verified.signer_public_key.mldsa65_bytes();
+    let kem_pub = decode_signed_kem_public_bytes(&record.signed_bundle)?;
+    let signed_bundle_json = serde_json::to_string(&record.signed_bundle)?;
+
+    conn.execute(
+        "INSERT INTO peer_cache (
+            peer_user_id, peer_device_id, ed25519_pub, mldsa65_pub, kem_pub,
+            physically_verified, last_lan_addrs_json, allow_p2p, trust_refreshed_at,
+            revoked, signed_bundle_json, kem_fingerprint_sha256, signer_fingerprint_sha256,
+            bundle_issued_at_ms, updated_at_ms
+         ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15)
+         ON CONFLICT(peer_user_id, peer_device_id) DO UPDATE SET
+            ed25519_pub = excluded.ed25519_pub,
+            mldsa65_pub = excluded.mldsa65_pub,
+            kem_pub = excluded.kem_pub,
+            physically_verified = excluded.physically_verified,
+            last_lan_addrs_json = excluded.last_lan_addrs_json,
+            allow_p2p = excluded.allow_p2p,
+            trust_refreshed_at = excluded.trust_refreshed_at,
+            revoked = excluded.revoked,
+            signed_bundle_json = excluded.signed_bundle_json,
+            kem_fingerprint_sha256 = excluded.kem_fingerprint_sha256,
+            signer_fingerprint_sha256 = excluded.signer_fingerprint_sha256,
+            bundle_issued_at_ms = excluded.bundle_issued_at_ms,
+            updated_at_ms = excluded.updated_at_ms",
+        params![
+            record.peer_user_id,
+            record.peer_device_id,
+            ed25519_pub,
+            mldsa65_pub,
+            kem_pub,
+            i64::from(record.physically_verified),
+            record.last_lan_addrs_json,
+            i64::from(record.allow_p2p),
+            record.trust_refreshed_at,
+            i64::from(record.revoked),
+            signed_bundle_json,
+            record.kem_fingerprint_sha256,
+            record.signer_fingerprint_sha256,
+            verified.issued_at_ms(),
+            now_ms,
+        ],
+    )?;
+    Ok(())
 }
 
 /// 线程安全的本地 SQLite 存储封装（内部使用单写连接 + WAL 并发读模式）。
@@ -276,6 +477,32 @@ impl LocalStore {
             );
             CREATE INDEX IF NOT EXISTS idx_local_favorites_created
                 ON local_favorites(created_at_ms DESC, id DESC);
+
+            -- WHY: 用户层 P2P peer_cache（见 docs/03-messaging-and-sync/02-p2p-peer-cache.md）：
+            -- 保存对端设备混合签名公钥、已签名的保险箱 KEM 公钥包与本地信任状态。
+            -- 只存公开材料（公钥/签名/指纹/局域网地址），绝不保存私钥、DEK 或任何明文秘密；
+            -- 原始公钥 BLOB 与索引列在写入/读取时都从已验签的 signed_bundle 派生并交叉校验。
+            CREATE TABLE IF NOT EXISTS peer_cache (
+                peer_user_id              TEXT NOT NULL,
+                peer_device_id            TEXT NOT NULL,
+                ed25519_pub               BLOB NOT NULL,
+                mldsa65_pub               BLOB NOT NULL,
+                kem_pub                   BLOB NOT NULL,
+                endorsement_sig           BLOB,
+                physically_verified       INTEGER NOT NULL DEFAULT 0,
+                last_lan_addrs_json       TEXT,
+                allow_p2p                 INTEGER NOT NULL DEFAULT 1,
+                trust_refreshed_at        INTEGER NOT NULL,
+                revoked                   INTEGER NOT NULL DEFAULT 0,
+                signed_bundle_json        TEXT NOT NULL,
+                kem_fingerprint_sha256    TEXT NOT NULL,
+                signer_fingerprint_sha256 TEXT NOT NULL,
+                bundle_issued_at_ms       INTEGER NOT NULL,
+                updated_at_ms             INTEGER NOT NULL,
+                PRIMARY KEY (peer_user_id, peer_device_id)
+            );
+            CREATE INDEX IF NOT EXISTS idx_peer_cache_user
+                ON peer_cache(peer_user_id, revoked, physically_verified, bundle_issued_at_ms DESC);
             ",
         )?;
 
@@ -1654,6 +1881,110 @@ impl LocalStore {
         }
         tx.commit()?;
         Ok(deleted)
+    }
+
+    // -------------------- 用户层 Peer 公钥缓存 (peer_cache) --------------------
+
+    /// 按 `(peer_user_id, peer_device_id)` 读取并完整校验一条对端公钥缓存记录。
+    ///
+    /// 两个标识必须是已规范化的小写 UUID（`vault_trust` 的公开接口会先规范化）。
+    /// 读取时重新验签 `signed_bundle_json` 并核对全部索引列/公钥 BLOB；行不存在返回 `Ok(None)`，
+    /// 行损坏或被篡改返回 `CoreError::Validation`（失败关闭）。
+    pub fn get_peer_key(
+        &self,
+        peer_user_id: &str,
+        peer_device_id: &str,
+    ) -> CoreResult<Option<PeerVaultKeyRecord>> {
+        let conn = self.lock()?;
+        load_peer_key_from(&conn, peer_user_id, peer_device_id)
+    }
+
+    /// 列出全部 `peer_cache` 记录（含已吊销），按 `(peer_user_id, peer_device_id)` 升序。
+    pub fn list_peer_keys(&self) -> CoreResult<Vec<PeerVaultKeyRecord>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {} FROM peer_cache ORDER BY peer_user_id ASC, peer_device_id ASC",
+            PEER_KEY_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map([], map_raw_peer_key_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode_peer_key_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// 列出指定用户（规范化小写 UUID）的全部 `peer_cache` 记录（含已吊销与未物理验证）。
+    ///
+    /// 排序：未吊销优先 → 物理已验证优先 → 签名包 `issued_at_ms` 降序 →
+    /// `trust_refreshed_at` 降序 → `peer_device_id` 升序（完全确定）。
+    pub fn list_peer_keys_for_user(
+        &self,
+        peer_user_id: &str,
+    ) -> CoreResult<Vec<PeerVaultKeyRecord>> {
+        let conn = self.lock()?;
+        let sql = format!(
+            "SELECT {} FROM peer_cache WHERE peer_user_id = ?1
+             ORDER BY revoked ASC, physically_verified DESC, bundle_issued_at_ms DESC,
+                      trust_refreshed_at DESC, peer_device_id ASC",
+            PEER_KEY_COLUMNS
+        );
+        let mut stmt = conn.prepare(&sql)?;
+        let rows = stmt.query_map(params![peer_user_id], map_raw_peer_key_row)?;
+        let mut out = Vec::new();
+        for row in rows {
+            out.push(decode_peer_key_row(row?)?);
+        }
+        Ok(out)
+    }
+
+    /// 整行写入（UPSERT）一条已验签的 `peer_cache` 记录，并记录 `updated_at_ms = now_ms`。
+    ///
+    /// 写入前重新验签并要求记录字段与签名包一致；原始公钥 BLOB 只从已认证签名包解码。
+    /// `endorsement_sig` 不在记录模型内：插入时为 NULL，更新既有行时保持原值。
+    /// 记录不合法或签名包未通过验签时返回 `CoreError::Validation` 且不写库。
+    pub fn upsert_peer_key(&self, record: &PeerVaultKeyRecord, now_ms: i64) -> CoreResult<()> {
+        if now_ms <= 0 {
+            return Err(CoreError::Validation(
+                "peer_cache 写入时间 now_ms 必须为正整数毫秒时间戳".to_string(),
+            ));
+        }
+        let conn = self.lock()?;
+        write_peer_key(&conn, record, now_ms)
+    }
+
+    /// 在单一 SQLite 事务与连接锁内，对指定 `(peer_user_id, peer_device_id)` 行执行原子的
+    /// “读取并校验 → 调用方决策 → 整行写入 / 不写入”。
+    ///
+    /// `decide` 收到当前已存在且已通过完整验签的记录（不存在为 `None`），返回
+    /// `(需要写入的完整记录或 None, 调用方结果)`。返回 `Err` 时事务回滚、不产生任何修改；
+    /// 写入的记录会再次经过 `write_peer_key` 的验签与字段一致性校验，并以 `now_ms` 更新
+    /// `updated_at_ms`。本方法供 `vault_trust` 的缓存刷新/标记/吊销流程串行化读改写使用。
+    pub fn transact_peer_key<F, T>(
+        &self,
+        peer_user_id: &str,
+        peer_device_id: &str,
+        now_ms: i64,
+        decide: F,
+    ) -> CoreResult<T>
+    where
+        F: FnOnce(Option<PeerVaultKeyRecord>) -> CoreResult<(Option<PeerVaultKeyRecord>, T)>,
+    {
+        if now_ms <= 0 {
+            return Err(CoreError::Validation(
+                "peer_cache 写入时间 now_ms 必须为正整数毫秒时间戳".to_string(),
+            ));
+        }
+        let mut conn = self.lock()?;
+        let tx = conn.transaction()?;
+        let existing = load_peer_key_from(&tx, peer_user_id, peer_device_id)?;
+        let (write, outcome) = decide(existing)?;
+        if let Some(record) = write {
+            write_peer_key(&tx, &record, now_ms)?;
+        }
+        tx.commit()?;
+        Ok(outcome)
     }
 }
 

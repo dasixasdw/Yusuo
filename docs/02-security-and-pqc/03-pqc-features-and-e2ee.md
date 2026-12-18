@@ -1,6 +1,6 @@
 # 02-03 抗量子特色功能计划（#1/#3/#4/#6）与可选 E2EE
 
-> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已具备服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载）与**客户端真实密码核心**：X25519+ML-KEM-768 混合 KEM 1292B 信封、4 MiB 分块 AES-256-GCM、Windows 当前用户 DPAPI 私钥保护、`yusuo vault keygen/encrypt/decrypt/rewrap` 离线 CLI、Python↔Rust 互操作向量；但尚未接入云端上传/下载/分享命令、Tauri UI、公钥目录/`peer_cache` 与跨设备恢复，非 Windows 仅 0600 回退，故 #1 仍为部分完成。本地 API 能力令牌已追加真实 Ed25519 + ML-DSA-65 签发/离线验签、精确 scope 强制、实时撤销与 CLI，#6 后端部分完成；Tauri 授权弹窗与持久 OS Keystore 未做。安全面板与 E2EE 仍未实现；E2EE 已改为**失败关闭**：拒绝新建 E2EE 群、拒绝向历史 E2EE 行发送明文/终端命令并加固沙箱互斥，不能把该加固表述为 E2EE 已交付。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+> **实现进展（2026-12-18）**：`.yusuo-proof` v1 核心双签构造/离线验真与 `yusuo proof verify` CLI 已落地（不含 openHiTLS FFI、SLH-DSA、跨设备背书链、服务端签发与 UI 导出）。量子保险箱已完成**单设备全链路**：服务端授权 broker（接收方信封、撤销/过期/删除/拉黑失效、零拷贝 Range 下载）+ 客户端真实密码核心（X25519+ML-KEM-768 1292B 信封、4 MiB 分块 AES-256-GCM、Windows DPAPI 私钥保护、离线 CLI、Python↔Rust 向量）+ **YusuoCore 云端加密上传/下载/重封装分享、本地 API、Tauri 命令与云盘 UI、签名公钥目录/`peer_cache` 物理核验**；真实 FastAPI+SQLite+本地磁盘端到端已通过。仍缺多设备信封扇出/恢复、二维码图形/自动核验、真实 Tauri 桌面人工验收、远端 COS/HTTPS 实网验收；非 Windows 仍为 0600 回退，故 #1 仍为部分完成。设备身份已改为真实 Ed25519 + ML-DSA-65 密钥并由安全区持久化（用于签发 Vault 公钥包）；能力令牌签发种子也已持久化，同一 `kid` 跨重启生效。尚未接入 Tauri 授权弹窗、无密码挑战登录/扫码背书与 Keychain/Keystore/TPM；安全面板与 E2EE 仍未实现；E2EE 已改为**失败关闭**：拒绝新建 E2EE 群、拒绝向历史 E2EE 行发送明文/终端命令并加固沙箱互斥，不能把该加固表述为 E2EE 已交付。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（最新第十三节）。
 
 ## 一、定位与范围
 
@@ -46,8 +46,8 @@
   - 使用用户主 KEM 公钥对（`X25519 + ML-KEM-768`）封装 `DEK` 与认证元数据，生成固定 **1292B** 信封；服务端仅见密文与信封，永远无法还原明文。当前 owner 信封落库 `drive_files.vault_envelope`，接收方专属信封落库 `vault_share_grants.envelope`（不另建 `vault_envelopes` 表）。Rust Core 已在 `crates/yusuo-core/src/vault.rs` 实现真实封装/解封；`aws-lc-rs` 是当前密码实现，openHiTLS FFI 与实验 `Polar-LAC` 信封尚未接入。
 - **免口令跨人加密分享**：
   1. 用户 A 选择分享保险箱文件给好友 B；
-  2. A 客户端在本地解封 `DEK`，将同一 `DEK`/`base_nonce`/认证元数据用 **B 的混合 KEM 公钥**重新封装为专属授权信封 `envelope_for_B` 提交至 `POST /v1/vault/files/{id}/share`。当前 `yusuo vault rewrap` 通过离线交换公钥包并要求 `--expected-recipient-fingerprint` 核验来模拟这一步；从 `peer_cache` 自动读取已验证公钥、ML-DSA-65 签名公钥包与二维码物理核验尚未实现；
-  3. 服务端**零拷贝复用同一份对象存储密文**并授予 B 临时下载权；B 客户端直接用自己私钥解封 `DEK` 本地解密，**全程无需口头传递压缩包密码**。客户端已有离线 `keygen/encrypt/decrypt/rewrap` CLI，但尚未接入云端上传/下载命令与 Tauri UI。
+  2. A 客户端在本地解封 `DEK`，将同一 `DEK`/`base_nonce`/认证元数据用 **B 的混合 KEM 公钥**重新封装为专属授权信封 `envelope_for_B` 提交至 `POST /v1/vault/files/{id}/share`。生产流程（Core/Tauri/本地 API）从 `peer_cache` 选择对端公钥，要求该包由 B 的设备身份 Ed25519+ML-DSA-65 签名且默认已由用户核对 KEM/签名指纹（`physically_verified=true`）；公钥变化默认 409 并要求显式重新核验。离线 `yusuo vault rewrap` 仍保留“离线公钥包 + `--expected-recipient-fingerprint`”方式。二维码图形生成/扫码自动核验尚未实现；
+  3. 服务端**零拷贝复用同一份对象存储密文**并授予 B 临时下载权；B 客户端直接用自己私钥解封 `DEK` 本地解密，**全程无需口头传递压缩包密码**。`YusuoCore` 已接通真实加密上传（单次/分片）、本人下载解密、重封装分享、收到分享下载解密与撤销；本地 API（精确 Scope）与 Tauri 命令/云盘 UI 已接入。仍待多设备信封扇出/跨设备恢复和真实桌面/远端 COS 验收。
 
 ---
 

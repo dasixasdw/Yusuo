@@ -10,9 +10,12 @@ pub mod desktop_api;
 pub mod error;
 pub mod models;
 pub mod proof;
+pub mod secure_store;
 pub mod storage;
 pub mod sync;
 pub mod vault;
+pub mod vault_flow;
+pub mod vault_trust;
 
 pub use crate::core::{CoreConfig, YusuoCore};
 pub use crate::crypto::{
@@ -36,6 +39,7 @@ mod tests {
     use chrono::Utc;
     use tempfile::tempdir;
 
+    use crate::secure_store::SecureSecretStore;
     use crate::{
         CoreConfig, LocalConversation, LocalMessage, PlatformKind, SearchQuery, TlsProfile,
         YusuoCore,
@@ -851,5 +855,121 @@ mod tests {
         core.clear_push_registration()?;
         assert!(core.get_push_registration()?.is_none());
         Ok(())
+    }
+
+    #[test]
+    fn device_identity_is_real_persisted_in_secure_store_and_fails_closed(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let dir = tempdir()?;
+        let core = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        let identity = core.ensure_device_identity()?;
+        assert_eq!(identity["identity_version"], 2);
+        assert_eq!(
+            identity["device_id"]
+                .as_str()
+                .and_then(|value| uuid::Uuid::parse_str(value).ok())
+                .map(|value| value.get_version_num()),
+            Some(7)
+        );
+        assert_eq!(identity["ed25519_pub"].as_str().map(str::len), Some(44));
+        assert_eq!(identity["mldsa65_pub"].as_str().map(str::len), Some(2604));
+        assert_eq!(core.ensure_device_identity()?, identity);
+        let expected_protection = if cfg!(windows) {
+            "windows-dpapi-current-user"
+        } else {
+            "unix-file-mode-0600"
+        };
+        assert_eq!(identity["key_protection"], expected_protection);
+
+        // 安全区真实种子存在且不进入设备注册 JSON / SQLite；Windows 文件内不得出现种子原字节。
+        let secrets = SecureSecretStore::for_data_dir(core.data_dir());
+        let seed = secrets
+            .load(
+                "device_identity_v1",
+                crate::crypto::HYBRID_SIGNING_SEED_BYTES,
+            )?
+            .ok_or("device identity seed missing from secure store")?;
+        #[cfg(windows)]
+        let seed_file = std::fs::read(secrets.root().join("device_identity_v1.secret"))?;
+        let identity_text = identity.to_string();
+        assert!(!identity_text.contains("device_identity_v1"));
+        assert!(!identity_text.contains(&hex::encode(&seed[..])));
+        #[cfg(windows)]
+        {
+            assert!(!seed_file
+                .windows(seed.len())
+                .any(|window| window == &seed[..]));
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(
+                std::fs::metadata(secrets.root().join("device_identity_v1.secret"))?
+                    .permissions()
+                    .mode()
+                    & 0o077,
+                0
+            );
+        }
+
+        // 配置公钥被篡改：即使内存已缓存密钥，也必须拒绝。
+        let original_config = core
+            .store()
+            .get_config("device.identity")?
+            .ok_or("missing identity config")?;
+        let mut tampered: serde_json::Value = serde_json::from_str(&original_config)?;
+        tampered["ed25519_pub"] = serde_json::Value::String("A".repeat(44));
+        core.store()
+            .set_config("device.identity", &tampered.to_string())?;
+        assert!(core.ensure_device_identity().is_err());
+        core.store()
+            .set_config("device.identity", &original_config)?;
+        assert_eq!(core.ensure_device_identity()?, identity);
+
+        // 模拟进程重启：安全区种子缺失时必须失败关闭，不得静默轮换出新的设备身份。
+        let seed_path = secrets.root().join("device_identity_v1.secret");
+        std::fs::remove_file(&seed_path)?;
+        let restarted = YusuoCore::init(CoreConfig::new(
+            dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        assert!(restarted.ensure_device_identity().is_err());
+        assert!(!seed_path.exists());
+
+        // 旧版结构占位身份被真实身份替换，旧占位 device_id 不复用（服务端禁止同 ID 静默换公钥）。
+        let legacy_dir = tempdir()?;
+        let legacy = YusuoCore::init(CoreConfig::new(
+            legacy_dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        let legacy_id = "01900000-0000-7000-8000-000000000001";
+        let legacy_identity = serde_json::json!({
+            "device_id": legacy_id,
+            "platform": "windows",
+            "device_name": "legacy-placeholder",
+            "ed25519_pub": base64_encode_bytes_for_test(&[7_u8; 32]),
+            "mldsa65_pub": base64_encode_bytes_for_test(&[9_u8; 1952]),
+            "allow_p2p": true,
+        });
+        legacy
+            .store()
+            .set_config("device.identity", &legacy_identity.to_string())?;
+        let migrated = legacy.ensure_device_identity()?;
+        assert_eq!(migrated["identity_version"], 2);
+        assert_ne!(migrated["device_id"].as_str(), Some(legacy_id));
+        assert_eq!(migrated["platform"], "windows");
+        assert_eq!(legacy.ensure_device_identity()?, migrated);
+        Ok(())
+    }
+
+    fn base64_encode_bytes_for_test(bytes: &[u8]) -> String {
+        use base64::Engine as _;
+        base64::engine::general_purpose::STANDARD.encode(bytes)
     }
 }

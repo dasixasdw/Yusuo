@@ -47,6 +47,7 @@ def test_alembic_upgrade_downgrade_roundtrip(test_settings: Settings) -> None:
         "drive_files",
         "chat_attachments",
         "vault_share_grants",
+        "vault_key_bundles",
         "sync_events",
         "friendships",
         "user_blocks",
