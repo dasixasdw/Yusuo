@@ -31,7 +31,7 @@ fn load_or_create_is_idempotent_protected_and_corruption_fails_closed(
             .windows(first.len())
             .any(|window| window == &first[..]));
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         use std::os::unix::fs::PermissionsExt;
         assert!(file_bytes.starts_with(SECRET_FILE_MAGIC));
@@ -39,6 +39,28 @@ fn load_or_create_is_idempotent_protected_and_corruption_fails_closed(
             fs::metadata(&path)?.permissions().mode() & 0o077,
             0,
             "机密文件不得向 group/other 开放"
+        );
+        assert_eq!(
+            fs::metadata(secrets.root())?.permissions().mode() & 0o077,
+            0,
+            "机密目录不得向 group/other 开放"
+        );
+    }
+    #[cfg(target_os = "android")]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        assert!(file_bytes.starts_with(SECRET_ANDROID_MAGIC));
+        assert!(!file_bytes.starts_with(SECRET_FILE_MAGIC));
+        assert!(!file_bytes.starts_with(SECRET_DPAPI_MAGIC));
+        // Android 文件只能是 Android Keystore 密文封装，绝不能包含种子原始字节。
+        assert!(!file_bytes
+            .windows(first.len())
+            .any(|window| window == &first[..]));
+        // 0600/0700 仍作为纵深防御保留，但不再是机密的保护机制。
+        assert_eq!(
+            fs::metadata(&path)?.permissions().mode() & 0o077,
+            0,
+            "机密密文文件不得向 group/other 开放"
         );
         assert_eq!(
             fs::metadata(secrets.root())?.permissions().mode() & 0o077,
@@ -129,4 +151,74 @@ fn unix_secret_store_rejects_loose_permissions() -> Result<(), Box<dyn std::erro
     fs::set_permissions(secrets.root(), fs::Permissions::from_mode(0o700))?;
     assert!(secrets.load("device_identity_v1", 64)?.is_some());
     Ok(())
+}
+
+#[test]
+fn protection_mode_label_matches_platform_backend() {
+    let secrets = SecureSecretStore::new(Path::new("unused-for-label-check"));
+    #[cfg(windows)]
+    {
+        assert_eq!(secrets.protection_mode(), "windows-dpapi-current-user");
+        assert_eq!(
+            secrets.protection_mode(),
+            yusuo_platform::user_secret_protection_label()
+        );
+        assert!(yusuo_platform::user_secret_protection_available());
+    }
+    #[cfg(target_os = "android")]
+    {
+        assert_eq!(secrets.protection_mode(), "android-keystore-aes-gcm");
+        assert_eq!(
+            secrets.protection_mode(),
+            yusuo_platform::user_secret_protection_label()
+        );
+        assert!(yusuo_platform::user_secret_protection_available());
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
+        assert_eq!(secrets.protection_mode(), "unix-file-mode-0600");
+        assert!(!yusuo_platform::user_secret_protection_available());
+    }
+}
+
+/// Android 加载策略的纯格式单元测试：可在主机（非 Android）运行，不依赖 JNI/Keystore 运行时。
+#[test]
+fn android_keystore_format_policy_accepts_only_android_magic() {
+    let blob = [0x01_u8, 0x0a, 0x0b, 0x0c, 0x0d];
+    let wrapped = android_keystore_file_bytes(&blob);
+    assert!(wrapped.starts_with(SECRET_ANDROID_MAGIC));
+    assert_eq!(android_keystore_payload(&wrapped).ok(), Some(&blob[..]));
+
+    // 0600 明文回退文件（即使带未密钥 SHA-256 校验）也不得被 Android 加载路径接受。
+    let plaintext_fallback = [
+        SECRET_FILE_MAGIC,
+        b"plaintext-device-seed".as_slice(),
+        &[0_u8; 32],
+    ]
+    .concat();
+    assert!(plaintext_fallback.starts_with(SECRET_FILE_MAGIC));
+    assert!(android_keystore_payload(&plaintext_fallback).is_err());
+
+    // Windows DPAPI 文件同样被 Android 明确拒绝。
+    let dpapi_file = [SECRET_DPAPI_MAGIC, b"dpapi-ciphertext".as_slice()].concat();
+    assert!(android_keystore_payload(&dpapi_file).is_err());
+
+    // 原始明文、未知魔数、空负载均拒绝。
+    assert!(android_keystore_payload(b"plaintext-device-seed").is_err());
+    assert!(android_keystore_payload(b"YUSUO-SECURE-SECRET-V1-UNKNOWN\npayload").is_err());
+    assert!(android_keystore_payload(b"").is_err());
+    assert!(android_keystore_payload(SECRET_ANDROID_MAGIC).is_err());
+
+    // 三种保护格式魔数必须互不相同，避免跨平台误认。
+    assert_ne!(SECRET_ANDROID_MAGIC, SECRET_FILE_MAGIC);
+    assert_ne!(SECRET_ANDROID_MAGIC, SECRET_DPAPI_MAGIC);
+    assert_ne!(SECRET_DPAPI_MAGIC, SECRET_FILE_MAGIC);
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn non_android_loaders_reject_android_keystore_magic() {
+    // Windows 分支在调用 DPAPI 前按魔数拒绝；非 Android Unix 的 FILE 分支同样拒绝未知魔数。
+    let android_file = [SECRET_ANDROID_MAGIC, b"not-a-real-keystore-blob".as_slice()].concat();
+    assert!(unprotect_secret_payload("device_identity_v1", &android_file).is_err());
 }

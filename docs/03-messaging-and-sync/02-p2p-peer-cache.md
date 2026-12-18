@@ -1,6 +1,6 @@
 # 03-02 用户层 Peer 缓存与三级无服务器 P2P 直连设计
 
-> **实现进展（2026-12-18）**：已落地本地 SQLite `peer_cache`、ML-DSA-65 + Ed25519 签名 Vault KEM 公钥包、TOFU/物理核验/密钥变更冲突/选择逻辑与服务端签名公钥目录，并用于量子保险箱分享接收方公钥。**P2P 传输尚未实现**：mDNS 隐私指纹、STUN 信令、QUIC 直连、24h 自动吊销刷新与 2 秒服务端回退均未接入；`allow_p2p`/LAN 地址字段仅预留。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) 第十三节。
+> **实现进展（2026-12-18）**：已落地本地 SQLite `peer_cache`、ML-DSA-65 + Ed25519 签名 Vault KEM 公钥包、TOFU/物理核验/密钥变更冲突/选择逻辑与服务端签名公钥目录，并用于量子保险箱分享接收方公钥。**V1.0 增量（第十四节）** 已实现手动邀请的经认证 **QUIC 单文件直传**（`yusuo p2p listen/send`、`yusuo-core::p2p`）：双方 `physically_verified`/未吊销/`allow_p2p` + Ed25519/ML-DSA-65 双向签名 + TLS exporter 通道绑定 + 流式 SHA-256/硬链接不覆盖发布。**仍未实现**：mDNS 匿名发现、STUN 信令、WAN 打洞、24h 自动吊销刷新、2 秒服务端自动回退、聊天消息/HLC/撤回/断点续传/UI；共享静态 TLS 证书不是身份锚点（只作传输加密，主动中继已被通道绑定阻止）。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) 第十四节。
 
 ## 一、定位与技术栈选型
 

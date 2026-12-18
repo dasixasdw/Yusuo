@@ -5,7 +5,8 @@
 > **结论先行**：本轮完成了 Stage 9 的密码学信任根增量，但 **Stage 9 整体尚未通过出口验收**。  
 > 已落地的是真实 FIPS 204 ML-DSA-65 + Ed25519 验签/签名原语，以及可独立运行的 v1 联署存证离线验真链路；
 > `openHiTLS + PQCP` 网关、Polar-LAC 双 TLS 切换、设备挑战登录/扫码背书全链路、P2P 与其余 Stage 9 交付物仍未完成，详见第五节与第十三节。
-> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌**、**E2EE/沙箱失败关闭加固**、**量子保险箱客户端真实分块加密/混合 KEM 信封**，以及第十三节的 **Vault 云端/本地 API/Tauri 产品化、签名公钥目录/peer_cache、真实设备身份与持久化能力签发密钥**（第五节表格保留最初审计状态，最新状态以第八至十三节为准）。
+> 后续已追加 **量子保险箱服务端授权 broker**、**本地 API 混合签名能力令牌**、**E2EE/沙箱失败关闭加固**、**量子保险箱客户端真实分块加密/混合 KEM 信封**，以及第十三节的 **Vault 云端/本地 API/Tauri 产品化、签名公钥目录/peer_cache、真实设备身份与持久化能力签发密钥**（第五节表格保留最初审计状态，最新状态以第八至十四节为准）。
+> **V1.0 增量**（第十四节）：在线 `yusuo vault` CLI、经认证的 QUIC P2P 文件直传、Android Keystore 保护；按用户决定，其余未完成 Stage 9 项暂缓，版本冻结为 `1.0.0`（发布说明见 [04-v1.0-release-notes.md](./04-v1.0-release-notes.md)）。
 
 ## 一、推进背景与审计发现
 
@@ -601,3 +602,106 @@ cargo run -p yusuo-cli --example stage9_vault_cloud_smoke --offline -- <server_u
 - **文档与路线图**：`docs/README.md`、`07-01`、`06-01`、`06-02`、`02-02`、`02-03`、`01-01`、`01-02`、`05-01`、`00-01`、`00-02` 与本节均已标注或改写为 Windows + Android 口径；iOS XCFramework、APNs、Secure Enclave/Keychain、Share Extension、iOS App Store 与 macOS Terminal 不再列入计划。历史 CI 成功记录保留作沿革证据，不代表后续承诺。
 - **未删除的运行时代码**：服务端数据库中 `platform IN ('windows','macos','ios','android')` 历史兼容约束与移动/桌面 cfg 分支保留，不构成继续支持 iOS/macOS 的承诺；后续可单独做清理迁移，避免本轮破坏既有数据与 Android 构建。
 - **影响**：取消 macOS runner 依赖后，Mobile CI 不再因等待昂贵/排队中的 macOS runner 阻塞；Android 新提交可独立执行与验收。iOS/macOS 若未来重启，需要重新立项、恢复 CI 与安全区/验收设计，不能沿用本次“已完成”表述。
+
+## 十四、V1.0 增量：在线 `yusuo vault` CLI、经认证 QUIC P2P 与 Android Keystore（2026-12-18）
+
+> 用户新的优先级：**在线 `yusuo vault` CLI 与 P2P 传输优先实现 → Android 接入 Keystore/TPM → 其他暂时放弃，准备收工发布 V1.0**。本节记录实际交付与边界；版本冻结为 `1.0.0`，发布状态、产物缺口与上线清单以 [V1.0.0 发布说明](./04-v1.0-release-notes.md) 为准。
+
+### 1. 已交付
+
+#### 1.1 在线 `yusuo vault` CLI 与本地 API 登录
+
+- 现有 `yusuo vault keygen/encrypt/decrypt/rewrap` 离线子命令保留；新增在线子命令（默认经 `server.json` 发现本机 Core，使用 Owner 令牌；`--json` 全局有效）：
+
+```text
+yusuo vault login --username <USERNAME> [--password <PASSWORD> | --password-stdin]
+yusuo vault logout
+yusuo vault key
+yusuo vault key publish
+yusuo vault peers
+yusuo vault peers refresh --user-id <UUID> [--accept-key-change]
+yusuo vault peers verify --user-id <UUID> --device-id <UUID> --kem-fingerprint <HEX> [--signer-fingerprint <HEX>]
+yusuo vault upload <PATH> [--name <NAME>]
+yusuo vault download <FILE_ID> <OUTPUT_PATH>
+yusuo vault share <FILE_ID> --recipient-user-id <UUID> [--recipient-device-id <UUID>] [--allow-unverified] [--ttl-seconds <U64>]
+yusuo vault shares [--direction received|sent]
+yusuo vault revoke <GRANT_ID>
+yusuo vault download-share <GRANT_ID> <OUTPUT_PATH>
+```
+
+  - `peers verify` 的 `--kem-fingerprint` / `--signer-fingerprint` 同时支持 API 字段别名 `--expected-kem-fingerprint-sha256` / `--expected-signer-fingerprint-sha256`。
+  - `--password-stdin` 只剥离行尾 CR/LF、保留其余空白；推荐脚本使用。`--password` 兼容但会暴露在进程参数中（帮助文本明确警告）；不提供口令时直接报错，不回显/记录口令；登录成功只输出 `SystemStatus`（不含 access token）。
+  - 错误输出为 HTTP 状态 + 服务端 JSON 错误体；若响应体意外出现 discovery Owner 令牌或登录口令则替换为 `[REDACTED]`；`grant_id` 作为单个路径段 URL 编码。
+  - 在线动作与离线动作一样，`--data-dir` 默认沿用 `dirs::data_local_dir()/Yusuo/data`；Tauri 的 `app_local_data_dir()` 仍未统一，在线命令需连接运行中的 Core 而非直接读 Tauri 数据目录（见边界）。
+- 本地 API 新增 Owner-only 认证路由：
+  - `POST /v1/auth/login`：严格 `{"username","password"}`（`deny_unknown_fields`）；Owner 校验先于请求体解析，能力令牌始终得到 `403 AUTH_FORBIDDEN_SCOPE`/`required_scope="owner-only"`；口令由 `Zeroizing<String>` 持有，成功/失败审计 `auth.local_login` 仅记录截断到 128 字符的用户名，绝不包含口令或云端令牌；成功返回与 `/v1/system/status` 相同的 `SystemStatus`。
+  - `POST /v1/auth/logout`：Owner-only，调用 `Core::logout` 并返回最新状态；审计 `auth.local_logout`；未登录时幂等。
+  - 新增路由测试覆盖：能力令牌（含全部 8 个可委派 Scope）被拒且零云端调用；非法/缺字段/多余字段请求 400/422；错口令 401；正确登录/注销 200 且云端收到正确 Bearer；审计 DB 与 `/v1/audit-logs` 均不含口令/Owner 令牌/云令牌；200 字符用户名审计截断为 128。
+
+#### 1.2 经认证的 QUIC P2P 文件直传（`yusuo-core::p2p`）
+
+- 新增 `crates/yusuo-core/src/p2p.rs`（+ `p2p/README.md`、`p2p/tests.rs`、共享静态传输证书/私钥 DER）与 CLI 顶层 `yusuo p2p` 命令：
+
+```text
+yusuo p2p listen --data-dir <DIR> --root <RECEIVE_DIR> [--bind 0.0.0.0:0] [--invite-host <HOST>] [--invite-out <new_invite.json>] [--max-files <N>] [--max-file-bytes <BYTES>]
+yusuo p2p send <FILE> --data-dir <DIR> --invite <invite.json> [--addr <host:port>] [--name <SAFE_NAME>]
+# 或：yusuo p2p send <FILE> --data-dir <DIR> --peer-device-id <UUID> --addr <host:port>
+```
+
+  - **真实传输**：`quinn 0.11` QUIC（ALPN `yusuo-p2p-v1`，TLS 1.3），一次连接一个文件；手动邀请（`device_id` + `host:port` 列表 + 端口）经可信渠道交给发送方，云端/服务端在传输时完全不参与。`--max-files` 只统计成功落盘数；失败/被拒连接不计数并继续监听。
+  - **双向应用层认证（抗量子）**：双方必须在本机 `peer_cache` 中拥有对端的 `physically_verified=true`、`revoked=false`、`allow_p2p=true` 记录，且本机设备身份 `allow_p2p=true`；监听端按 ClientHello 声明 `sender_device_id` 查本机缓存，发送端按邀请 `device_id` 查本机缓存。使用真实 Ed25519 + ML-DSA-65 对绑定协议版本、双方 device_id、双方 32B CSPRNG nonce 的 transcript 签名；`server`/`client` 角色域分离；文件清单（文件名/大小/SHA-256）与接收方 `Done` 确认（实际落盘名/大小/SHA-256）也由双方混合密钥签名。未验证/吊销/禁止 P2P/未知设备、坏签名/角色混淆/重放 nonce 在接收文件前拒绝。
+  - **TLS 通道绑定（阻止主动中间人中继）**：QUIC 建立后双方各自调用 `Connection::export_keying_material(32B, b"YUSUO-P2P-CHANNEL-BINDING-V1", b"")`，把 exporter 十六进制加入 transcript；任何终止/重建 TLS 的中继者得到不同 exporter，无法把一条连接上签出的握手签名转用到另一条连接。导出失败或全零材料失败关闭。
+  - **文件落盘安全**：文件名为单一安全基础名（拒绝路径分隔符、`..`、NUL、Windows 保留名、过长等）；接收目录创建并规范化；随机独占临时文件（`create_new`）、256 KiB 有界分块流式写入与增量 SHA-256；大小/摘要校验通过后硬链接原子发布，同名冲突确定性命名为 `stem (n).ext`，绝不覆盖已有文件/符号链接/目录；失败清理临时文件。默认单文件上限 2 GiB；握手 20s、单块/控制帧 IO 30s、单文件总时长 1h，可配置。
+  - **共享静态 TLS 证书的边界**：`transport_cert.der`/`transport_key.der` 为仓库内公开的共享自签传输材料，客户端跳过 CA/主机名校验，**TLS 本身不是身份锚点**；身份由上述应用层混合签名与 `peer_cache` 固定公钥保证。通道绑定后主动中继被阻止；仍存在 DoS/丢包、流量分析、受信对端混合私钥泄露后的冒充风险，以及 QUIC/TLS 自身实现风险。不是每设备证书/硬件绑定。
+  - **V1.0 范围裁剪**：无 mDNS 匿名发现、无 STUN/信令/WAN 打洞、无 2 秒服务端自动回退、无 24h 自动吊销刷新、无聊天消息/HLC/撤回/多文件复用/断点续传/UI。邀请地址顺序：显式 `--invite-host` → 探测到的局域网 IPv4 → 回环 `127.0.0.1:<port>`；远端发送方应使用邀请中靠前的局域网地址或显式 `--addr`。
+
+#### 1.3 Android Keystore 保护
+
+- 新增 Kotlin 桥 `apps/client/src-tauri/gen/android/app/src/main/java/online/yusuo/client/YusuoKeystore.kt`：`AndroidKeyStore` 内 AES-256-GCM 密钥（`yusuo_v1_<name>`；设备支持时优先 StrongBox，`StrongBoxUnavailableException` 等回退到 TEE/常规 AndroidKeyStore）；密钥不可导出、无需用户认证；随机 IV（12B）、128-bit GCM tag；blob `[version=1][IV][ciphertext||tag]`；篡改/错误别名/错误版本/截断一律失败，不静默创建新密钥。
+- 新增 `crates/yusuo-platform/src/android_keystore.rs`：JNI 从 `ndk_context::android_context()` 取 JavaVM，每次调用 attach 当前线程；**通过 app Context `getClassLoader().loadClass("online.yusuo.client.YusuoKeystore")`** 获取类（避免 native 线程 FindClass 的 classloader 问题）；调用静态 `encrypt/decrypt`；Java 异常清除后映射为固定错误码（不泄露秘密/异常文本）；JNI 不可用/上下文未初始化/Keystore 失败均失败关闭，不自动回退 0600。
+- `yusuo-platform` 新增 `protect_named_user_secret`/`unprotect_named_user_secret`（每机密别名）；`user_secret_protection_available()`/label 在 Android 为 `android-keystore-aes-gcm`；Windows DPAPI 与其它 Unix 行为保持。
+- `secure_store.rs` 与 `vault.rs` 增加 Android 专用文件魔数（`YUSUO-SECURE-SECRET-V1-ANDROID-KEYSTORE\n`、`YUSUO-VAULT-KEYSTORE-V1-ANDROID-KEYSTORE\n`），Android 上**拒绝** `...-FILE` 明文回退与 DPAPI 魔数；`protection_mode()` 与设备身份 `key_protection` 均自动显示 `android-keystore-aes-gcm`。设备身份种子、能力签发种子、Vault KEM 私钥（按指纹独立别名）均经 Android Keystore 保护；0600/0700 权限检查保留为纵深防御。
+- 新增 `androidTest/.../YusuoKeystoreInstrumentedTest.kt`（roundtrip/随机 IV/别名隔离/篡改/错误版本/缺密钥失败关闭等）；**仅编译通过，未在真机/模拟器运行**。无可用模拟器/设备，StrongBox→TEE 实际运行时回退亦未真机验收。
+- **TPM 未实现**：本增量只完成 Android Keystore；Windows 仍为当前用户 DPAPI（不是 TPM/硬件不可导出密钥），Linux 仍为 0600 开发回退。按用户“其他暂时放弃”的指示，TPM 与 Windows Keychain 等不纳入 V1.0。
+
+#### 1.4 V1.0.0 版本冻结与发布准备
+
+- 版本统一 `1.0.0`：`Cargo.toml` workspace / `Cargo.lock` 四个包、`apps/client/package.json`、`tauri.conf.json`、`apps/server/pyproject.toml`、`uv.lock`、`yusuo_server` `__version__`/默认 `app_version`、`openapi.json` `info.version`、客户端版本回退值；Android 生成文件在最终构建时刷新（`versionName=1.0.0`、`versionCode=1000000`）。
+- 发布说明见 [04-v1.0-release-notes.md](./04-v1.0-release-notes.md)；根 `README.md`、官网 `apps/site` 平台卡片/映射、`scripts/sync_github_release.py` 已收窄为 Windows + Android；历史博客加 2026-12-18 更正说明。
+- **尚未发布**：无 `v1.0.0` 标签、无 GitHub Release、无 Windows 安装包、无 Android 正式签名 APK/AAB、无发布签名密钥/`SHA256SUMS`、无 ML-DSA 发行签名；`sync-site-release.yml` 只同步清单，不构建产物。详见发布说明第四、五节。V1.0 是“源码/版本/文档与 CI 就绪 + 明确未签名/未发布缺口”的发布前冻结，不虚报已上线。
+
+### 2. 验证证据
+
+#### 2.1 在线 CLI 真实云端端到端（31 个检查点，全部通过）
+
+隔离 FastAPI（SQLite + LocalDiskStorage）+ 两个真实 `yusuo serve --headless` Core（独立数据目录/发现文件）+ 真实 `yusuo.exe` 子进程，完整验证：未登录查看本机 key；未登录发布 401；缺/错口令报错且不回显；Alice/Bob `vault login --password-stdin`/`--password`；双方 `key publish`；Alice `peers refresh` → `peers verify`（KEM/签名指纹）→ `peers refresh --accept-key-change` 保留核验；`upload` 314,573B 文件（明文 SHA-256 一致）；`download`（SHA-256 一致）；`share --ttl-seconds 3600`（接收方已核验）；sent/received `shares`；Bob `download-share`（SHA-256 一致）；Alice `revoke` 后 Bob 列表为空、`download-share` 404 且无输出文件；`logout` 后 `key publish` 401、`status` 显示未登录。进程、端口与全部临时目录已清理。
+
+#### 2.2 P2P 真实双进程 CLI 直传（无云调用，通过）
+
+新增可复现示例 `apps/cli/examples/stage9_p2p_cli_smoke.rs`（不进 CI）：两个隔离数据目录写入真实设备身份与互相物理核验的 `peer_cache`，真实启动 `yusuo p2p listen --invite-out` 子进程，再以 `yusuo p2p send --invite` 发送 1,200,037B 多块文件；监听端成功接收并退出，收发双方 `size_bytes`/`sha256_hex` 一致、落盘字节一致。本次实测 `sha256=d7f079e8…355f9e`；`cloud_calls=0`。运行：
+
+```powershell
+cargo build -p yusuo-cli --offline
+cargo run -p yusuo-cli --example stage9_p2p_cli_smoke --offline -- target\stage9-p2p-cli-run
+```
+
+#### 2.3 自动化测试与 Android 构建（最终门禁）
+
+- Rust workspace：**90 passed**（CLI **12**、client **3**、core **74**、platform **1**）；WSL Ubuntu `cargo test -p yusuo-core --features desktop-api` **77 passed**（Linux 多 3 个 `cfg(unix)` 测试：Vault 权限、安全存储权限、P2P 符号链接不覆盖）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features`、Android `cargo clippy -p yusuo-platform -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过。
+- P2P 新增 15 个测试（Windows 运行 15；Linux/Android 另多 1 个 `cfg(unix)` symlink 测试）；`cargo test -p yusuo-core p2p` 过滤输出 16 passed（含 1 个名称匹配的 `vault_trust` 测试）。覆盖多块文件、空/连续文件、未验证/吊销/未知发送方、超限、坏签名、nonce 重放、哈希/大小不符清理、符号链接不覆盖、通道绑定错误/中继拒绝等。
+- 服务端：**51 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；`openapi.json` 重新生成仅 `info.version=1.0.0` 变化；`uv lock --offline --check` 通过。
+- 前端/站点：`pnpm run build` 通过（`yusuo-client@1.0.0`，11 modules）；`node --check apps/site/js/app.js`、`py_compile scripts/sync_github_release.py` 与 JSON 解析通过。
+- Android：`cargo check/clippy -p yusuo-platform --target aarch64-linux-android`、`cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过；`pnpm tauri android build --debug --target aarch64` 本地成功产出 debug APK（universal，~200MB）并编译 androidTest Kotlin；Final APK 版本以最终 CI Mobile 运行为准。
+- Host：新增 Android 格式/魔数/平台标签测试、P2P 16 测试、CLI 解析/请求契约/口令脱敏测试、本地 API 认证路由测试；全部通过（见最终提交 CI）。
+
+#### 2.4 GitHub Actions 远端复核（提交 `<待推送>`）
+
+待最终集成提交推送后补充 Server / Client & Rust Core / Mobile CI 链接与结果；在真实结果出来前不虚报通过。
+
+### 3. V1.0 明确暂缓/未完成项（按用户“其他暂时放弃”）
+
+- P2P：仅手动邀请的已认证 QUIC 单文件直传；无 mDNS/STUN/WAN 打洞/服务端信令/自动回退/自动刷新/聊天消息/HLC/撤回/断点续传/UI。共享静态 TLS 证书不是身份锚点；通道绑定阻止主动中继，但 DoS/流量分析/受信对端设备密钥泄露风险仍在。
+- Android：仅编译与 APK 构建验证；无真机/模拟器运行，StrongBox/TEE 实际回退、重启解锁、Keystore 密钥不可用失败关闭与 instrumentation 测试均未在设备上执行；**TPM 未实现**，Windows 仍为 DPAPI。
+- Vault：仍为单接收设备信封；无多设备扇出/跨设备恢复/密钥轮换 UI/二维码自动核验；对账仅在显式刷新发生；未 pin `vault_id`/密文清单；离线 CLI 与 Tauri 默认数据目录未统一；真实云端 E2E 为本地 FastAPI+SQLite+LocalDiskStorage，非生产 HTTPS/PG/COS；Tauri 仍缺真实桌面窗口人工点验。
+- 其他 Stage 9：openHiTLS/PQCP 网关、E2EE（仍失败关闭）、#3 安全面板、`.yusuo-proof` 服务端时间戳/UI、设备挑战登录/扫码背书/高危二次签名、多设备/QR、Remote-SSH 实测、Release 签名/更新器验签、TPM 均暂缓；Stage 9 整体未通过出口验收，不得把 V1.0 产品版本号表述为 Stage 9 全部完成。
+- 发布：无签名材料、无安装包产物、无 GitHub Release/标签；正式发布前须补齐签名/产物/发布工作流或明确以源码 Tag + 未签名预览发布，并更新发布说明。

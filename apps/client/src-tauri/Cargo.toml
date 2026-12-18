@@ -4,10 +4,10 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "语梭 Yusuo Tauri v2 统一桌面端 (Windows/macOS/Linux) 与移动端 (Android/iOS) 宿主"
+description = "语梭 Yusuo Tauri v2 统一 Windows 桌面端与 Android 移动端宿主（Linux 仅本地/CI 构建兼容；iOS/macOS 计划已取消）"
 
 [lib]
-# WHY: Tauri v2 要求 staticlib + cdylib + rlib 同时支持桌面可执行文件、Android .so 与 iOS XCFramework 静态链接
+# WHY: Tauri v2 要求 staticlib + cdylib + rlib 同时支持桌面可执行文件与 Android .so 静态链接（历史 cfg 保留 iOS 兼容，但非交付目标）
 name = "yusuo_client_lib"
 crate-type = ["staticlib", "cdylib", "rlib"]
 

@@ -1,8 +1,9 @@
-//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / vault / proof verify / sandbox shell & proxy / serve / mcp stdio)。
+//! 模块职责: 语梭 Yusuo 桌面命令行入口 (status / chat / search / vault / p2p / proof verify / sandbox shell & proxy / serve / mcp stdio)。
 //! 关键依赖: clap, reqwest, tokio-tungstenite, crossterm, yusuo-core (desktop-api)。
 //! 安全不变量: 所有本地 HTTP 调用从仅当前用户可读的 server.json 读取令牌，绝不通过命令行参数明文传令牌。
 //! 运维关联: PowerShell 7 / Bash 均可通过 `--json` 与 `ConvertFrom-Json` / `jq` 管道无缝自动化。
 
+use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
@@ -10,6 +11,7 @@ use std::time::Duration;
 use clap::{Parser, Subcommand};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode, size as terminal_size};
 use futures_util::{SinkExt, StreamExt};
+use reqwest::Method;
 use serde_json::{json, Value};
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 use tokio_tungstenite::tungstenite::Message;
@@ -21,6 +23,7 @@ use yusuo_core::desktop_api::discovery::{
 };
 use yusuo_core::desktop_api::mcp::{handle_mcp_request, McpJsonRpcRequest};
 use yusuo_core::desktop_api::server::start_local_api_server;
+use yusuo_core::p2p::{P2pInvite, P2pReceiveConfig};
 use yusuo_core::proof::verify_proof_file;
 use yusuo_core::vault::{
     decrypt_file, encrypt_file, parse_envelope_container, rewrap_envelope, VaultEnvelopeDocument,
@@ -79,10 +82,15 @@ enum Commands {
         #[command(subcommand)]
         action: CapabilityAction,
     },
-    /// 离线量子保险箱：真实 X25519+ML-KEM-768 信封、4 MiB 分块 AES-256-GCM 与接收方重封装。
+    /// 量子保险箱：离线文件加解密（keygen / encrypt / decrypt / rewrap），以及经本机 Core 的在线云保险箱操作（login / key / peers / upload / download / share / shares / revoke / download-share）。
     Vault {
         #[command(subcommand)]
         action: VaultAction,
+    },
+    /// 经认证的 QUIC P2P 文件直传（手动邀请；双方需已在 peer_cache 物理核验，无云端中转）。
+    P2p {
+        #[command(subcommand)]
+        action: P2pAction,
     },
     /// 远程办公沙箱：本地全双工 PTY 终端、tmux 结对/围观与 SSH 隧道入口。
     Sandbox {
@@ -177,7 +185,9 @@ enum CapabilityAction {
     },
 }
 
-/// 量子保险箱 v1 的离线文件操作；不读取 server.json、不联网，也不要求已登录。
+/// 量子保险箱 v1 操作：离线文件加解密（keygen / encrypt / decrypt / rewrap）不读取 server.json、不联网、
+/// 不要求已登录；在线云保险箱操作（login / logout / key / peers / upload / download / share / shares /
+/// revoke / download-share）经运行中的本机 Core 本地 API 执行，需要已登录的 Core 会话。
 #[derive(Debug, Subcommand)]
 enum VaultAction {
     /// 幂等生成/读取本机保险箱 KEM 主密钥，并可导出公开公钥包供好友重封装信封。
@@ -234,6 +244,171 @@ enum VaultAction {
         /// 本机数据目录（定位 vault/keys 密钥库）。
         #[arg(long)]
         data_dir: Option<PathBuf>,
+    },
+    /// 通过本机 Core 登录云端账号（Owner-only 本地 API；口令绝不回显，推荐经 --password-stdin 传入）。
+    Login {
+        /// 云端账号用户名。
+        #[arg(long)]
+        username: String,
+        /// 云端账号口令（会暴露在进程参数中；脚本/自动化请改用 --password-stdin）。
+        #[arg(long, conflicts_with = "password_stdin")]
+        password: Option<String>,
+        /// 从标准输入读取一行口令（仅去除行尾 CR/LF，不裁剪其他空白，不回显）。
+        #[arg(long, conflicts_with = "password")]
+        password_stdin: bool,
+    },
+    /// 注销本机 Core 当前云端登录会话（本地数据保留）。
+    Logout,
+    /// 查看本机保险箱 KEM 公钥状态（`publish` 子命令将其发布到云端）。
+    Key {
+        #[command(subcommand)]
+        action: Option<VaultKeyAction>,
+    },
+    /// 查看本机缓存的对端保险箱公钥（`refresh` 从云端同步，`verify` 记录物理核验指纹）。
+    Peers {
+        #[command(subcommand)]
+        action: Option<VaultPeersAction>,
+    },
+    /// 加密并上传文件到云端保险箱（需已登录；路径由本机 Core 进程解析，强烈建议传绝对路径）。
+    Upload {
+        /// 待加密上传的本地文件路径（相对路径相对于本机 Core 的工作目录，而不是 CLI 工作目录）。
+        path: PathBuf,
+        /// 云端显示文件名（省略则取路径中的文件名）。
+        #[arg(long)]
+        name: Option<String>,
+    },
+    /// 从云端保险箱下载并解密文件到本机指定输出路径（输出路径必须不存在，建议传绝对路径）。
+    Download {
+        /// 云端保险箱文件 UUID。
+        file_id: String,
+        /// 输出明文路径（相对路径相对于本机 Core 的工作目录，而不是 CLI 工作目录）。
+        output_path: PathBuf,
+    },
+    /// 将保险箱文件分享给接收方（需已缓存接收方公钥；放宽未核验公钥仅 Owner 可执行）。
+    Share {
+        /// 云端保险箱文件 UUID。
+        file_id: String,
+        /// 接收方用户 UUID。
+        #[arg(long)]
+        recipient_user_id: String,
+        /// 可选指定接收方设备 UUID。
+        #[arg(long)]
+        recipient_device_id: Option<String>,
+        /// 允许使用尚未物理核验的接收方公钥（放宽信任策略，Owner-only）。
+        #[arg(long)]
+        allow_unverified: bool,
+        /// 分享授权有效期（秒；省略则采用 Core 默认值）。
+        #[arg(long)]
+        ttl_seconds: Option<u64>,
+    },
+    /// 列出保险箱分享授权（默认收到的分享 received；--direction sent 查看自己发出的）。
+    Shares {
+        /// 分享方向：received（收到的）或 sent（发出的）。
+        #[arg(long, default_value = "received", value_parser = ["received", "sent"])]
+        direction: String,
+    },
+    /// 撤销指定的保险箱分享授权。
+    Revoke {
+        /// 分享授权 UUID。
+        grant_id: String,
+    },
+    /// 下载并解密他人分享给我的保险箱文件到本机指定输出路径（输出路径必须不存在，建议传绝对路径）。
+    DownloadShare {
+        /// 分享授权 UUID。
+        grant_id: String,
+        /// 输出明文路径（相对路径相对于本机 Core 的工作目录，而不是 CLI 工作目录）。
+        output_path: PathBuf,
+    },
+}
+
+/// 在线查看/发布本机保险箱 KEM 公钥。
+#[derive(Debug, Subcommand)]
+enum VaultKeyAction {
+    /// 将本机保险箱 KEM 公钥发布到云端（需已登录）。
+    Publish,
+}
+
+/// 在线同步或物理核验对端保险箱公钥。
+#[derive(Debug, Subcommand)]
+enum VaultPeersAction {
+    /// 从云端刷新指定用户的设备公钥缓存；对端公钥变更默认拒绝，需 --accept-key-change 显式确认。
+    Refresh {
+        /// 对端用户 UUID。
+        #[arg(long)]
+        user_id: String,
+        /// 明确接受对端公钥变更（会清除其物理核验状态，仅 Owner 可执行；请先经可信渠道重新核对指纹）。
+        #[arg(long)]
+        accept_key_change: bool,
+    },
+    /// 用经可信渠道核实的指纹把指定设备公钥标记为“已物理核验”（Owner-only）。
+    Verify {
+        /// 对端用户 UUID。
+        #[arg(long)]
+        user_id: String,
+        /// 对端设备 UUID。
+        #[arg(long)]
+        device_id: String,
+        /// 经可信渠道核实的 64 位十六进制 KEM 公钥指纹。
+        #[arg(
+            long = "kem-fingerprint",
+            visible_alias = "expected-kem-fingerprint-sha256"
+        )]
+        kem_fingerprint: String,
+        /// 可选：经可信渠道核实的 64 位十六进制签名公钥（Ed25519 + ML-DSA-65）指纹。
+        #[arg(
+            long = "signer-fingerprint",
+            visible_alias = "expected-signer-fingerprint-sha256"
+        )]
+        signer_fingerprint: Option<String>,
+    },
+}
+
+/// P2P 直连文件传输子命令（服务端仅用于此前的好友与公钥同步；传输时不经过云端）。
+#[derive(Debug, Subcommand)]
+enum P2pAction {
+    /// 作为接收端监听 QUIC，接收来自已物理核验好友的单个/多个文件；绑定后立即输出邀请 JSON。
+    Listen {
+        /// 本机数据目录（需含设备身份与已物理核验的 peer_cache；通常与线上 Core/Tauri 相同）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 接收文件落盘目录（自动创建；已有同名文件会改名保存，绝不覆盖）。
+        #[arg(long)]
+        root: PathBuf,
+        /// UDP 监听地址；默认全部 IPv4 接口的随机端口。仅本机测试可显式 127.0.0.1:0。
+        #[arg(long, default_value = "0.0.0.0:0")]
+        bind: SocketAddr,
+        /// 可选：在邀请 addresses 中补充的对外主机名或 IP（不含端口）。
+        #[arg(long)]
+        invite_host: Option<String>,
+        /// 将邀请 JSON 写入该新文件（必须不存在；便于发送方 --invite 读取）。
+        #[arg(long)]
+        invite_out: Option<PathBuf>,
+        /// 成功接收多少个文件后退出（被拒绝/失败的连接不计数）；默认 1。
+        #[arg(long, default_value_t = 1)]
+        max_files: usize,
+        /// 可选单文件最大字节数（默认 2 GiB；0 非法）。
+        #[arg(long)]
+        max_file_bytes: Option<u64>,
+    },
+    /// 向互信接收方发送单个文件；接收方地址来自其手动邀请文件或显式参数。
+    Send {
+        /// 待发送的本地文件（建议绝对路径；文件名非法时用 --name 指定安全基础名）。
+        file: PathBuf,
+        /// 本机数据目录（需含设备身份与已物理核验的接收方 peer_cache）。
+        #[arg(long)]
+        data_dir: Option<PathBuf>,
+        /// 接收方的邀请 JSON 文件（含 device_id 与 addresses）；与 --peer-device-id/--addr 二选一。
+        #[arg(long)]
+        invite: Option<PathBuf>,
+        /// 接收方设备 UUID（邀请未提供时必须显式给出，且必须已在 peer_cache 物理核验）。
+        #[arg(long)]
+        peer_device_id: Option<String>,
+        /// 接收方 QUIC 地址 host:port（覆盖邀请中的首个地址，便于选择局域网/回环地址）。
+        #[arg(long)]
+        addr: Option<String>,
+        /// 可选覆盖发送文件名（安全单一基础名；缺省使用源文件基础名）。
+        #[arg(long)]
+        name: Option<String>,
     },
 }
 
@@ -302,6 +477,75 @@ fn resolve_vault_data_dir(
         Some(path) => Ok(path),
         None => default_data_dir(),
     }
+}
+
+/// 解析 P2P 发送目标：邀请文件提供接收方 device_id 与候选地址；显式参数可覆盖地址/校验设备。
+/// 邀请不是信任锚：Core 发送前仍要求该 device_id 在 peer_cache 中已物理核验、未吊销且允许 P2P。
+fn resolve_p2p_send_target(
+    invite_path: Option<&Path>,
+    peer_device_id: Option<&str>,
+    addr_override: Option<&str>,
+) -> Result<(String, SocketAddr), Box<dyn std::error::Error>> {
+    use std::net::ToSocketAddrs;
+
+    let invite = match invite_path {
+        Some(path) => {
+            let text = std::fs::read_to_string(path)
+                .map_err(|error| format!("无法读取 P2P 邀请文件 {}：{error}", path.display()))?;
+            Some(P2pInvite::from_json(&text)?)
+        }
+        None => None,
+    };
+    let explicit_device = peer_device_id
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let chosen_device = match (&invite, explicit_device) {
+        (Some(invite), Some(explicit)) => {
+            if explicit != invite.device_id {
+                return Err(format!(
+                    "--peer-device-id（{explicit}）与邀请文件中的 device_id（{}）不一致",
+                    invite.device_id
+                )
+                .into());
+            }
+            invite.device_id.clone()
+        }
+        (Some(invite), None) => invite.device_id.clone(),
+        (None, Some(explicit)) => explicit.to_string(),
+        (None, None) => {
+            return Err(
+                "缺少接收方身份：请提供 --invite <邀请文件>，或同时提供 --peer-device-id 与 --addr"
+                    .into(),
+            );
+        }
+    };
+    let chosen_addr = addr_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string)
+        .or_else(|| {
+            invite
+                .as_ref()
+                .and_then(|value| value.addresses.first().cloned())
+        })
+        .ok_or("缺少接收方地址：邀请文件没有可用地址，请用 --addr host:port 指定")?;
+    let mut resolved = chosen_addr
+        .to_socket_addrs()
+        .map_err(|error| format!("无法解析 P2P 接收方地址 {chosen_addr}：{error}"))?;
+    let socket_addr = resolved
+        .next()
+        .ok_or_else(|| format!("P2P 接收方地址 {chosen_addr} 未解析出任何套接字地址"))?;
+    Ok((chosen_device, socket_addr))
+}
+
+fn init_p2p_core(data_dir: Option<PathBuf>) -> Result<YusuoCore, Box<dyn std::error::Error>> {
+    let data_dir = resolve_vault_data_dir(data_dir)?;
+    // P2P 传输不访问云端；server_url 仅用于初始化 Core 配置，真正信任来自本机 peer_cache 与设备身份。
+    Ok(YusuoCore::init(CoreConfig::new(
+        data_dir,
+        "https://yusuo.online",
+        PlatformKind::Desktop,
+    ))?)
 }
 
 fn staging_path_for(final_path: &Path, tag: &str) -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -389,6 +633,171 @@ fn encode_query_component(value: &str) -> String {
         }
     }
     encoded
+}
+
+/// 仅去除标准输入口令行尾的 CR/LF；保留行首/行尾空格及口令中的其他字符。
+fn normalize_password_stdin_line(raw: &str) -> &str {
+    raw.trim_end_matches(['\r', '\n'])
+}
+
+/// 解析 `vault login` 的口令来源：`--password` 与 `--password-stdin` 二选一。
+///
+/// SECURITY: 返回的口令只用于组装发往本机 Owner-only 本地 API 的请求体，绝不打印、回显或写入日志。
+fn resolve_login_password(
+    password: Option<String>,
+    password_stdin: bool,
+) -> Result<String, Box<dyn std::error::Error>> {
+    match (password, password_stdin) {
+        (Some(password), false) => Ok(password),
+        (None, true) => {
+            use std::io::BufRead as _;
+            let mut line = String::new();
+            let read = std::io::stdin().lock().read_line(&mut line)?;
+            if read == 0 {
+                return Err("标准输入未提供口令：请用 `--password-stdin` 传入一行口令".into());
+            }
+            Ok(normalize_password_stdin_line(&line).to_string())
+        }
+        (Some(_), true) => Err("`--password` 与 `--password-stdin` 不能同时使用".into()),
+        (None, false) => Err(
+            "未提供口令：请使用 `--password-stdin` 从标准输入读取一行口令（推荐），或使用 `--password <口令>`（会暴露在进程参数中）"
+                .into(),
+        ),
+    }
+}
+
+/// 构造 `POST /v1/vault/peers/refresh` 请求体（`accept_key_change` 始终显式给出）。
+fn vault_refresh_peer_body(user_id: &str, accept_key_change: bool) -> Value {
+    json!({
+        "user_id": user_id,
+        "accept_key_change": accept_key_change,
+    })
+}
+
+/// 构造 `POST /v1/vault/peers/verify` 请求体；未提供签名指纹时不发送该可选字段。
+fn vault_verify_peer_body(
+    user_id: &str,
+    device_id: &str,
+    kem_fingerprint: &str,
+    signer_fingerprint: Option<&str>,
+) -> Value {
+    let mut body = json!({
+        "user_id": user_id,
+        "device_id": device_id,
+        "expected_kem_fingerprint_sha256": kem_fingerprint,
+    });
+    if let Some(signer_fingerprint) = signer_fingerprint {
+        body["expected_signer_fingerprint_sha256"] = json!(signer_fingerprint);
+    }
+    body
+}
+
+/// 构造 `POST /v1/vault/shares` 请求体；未启用的信任放宽与未提供的可选字段不下发对应键。
+fn vault_share_request_body(
+    file_id: &str,
+    recipient_user_id: &str,
+    recipient_device_id: Option<&str>,
+    allow_unverified: bool,
+    ttl_seconds: Option<u64>,
+) -> Value {
+    let mut body = json!({
+        "file_id": file_id,
+        "recipient_user_id": recipient_user_id,
+    });
+    if let Some(recipient_device_id) = recipient_device_id {
+        body["recipient_device_id"] = json!(recipient_device_id);
+    }
+    if allow_unverified {
+        body["allow_unverified_recipient_key"] = json!(true);
+    }
+    if let Some(ttl_seconds) = ttl_seconds {
+        body["ttl_seconds"] = json!(ttl_seconds);
+    }
+    body
+}
+
+/// 构造撤销分享授权的本地 API 路径（grant_id 作为单个路径段做 URL 编码）。
+fn vault_share_path(grant_id: &str) -> String {
+    format!("/v1/vault/shares/{}", encode_query_component(grant_id))
+}
+
+/// 构造下载分享文件的本地 API 路径（grant_id 作为单个路径段做 URL 编码）。
+fn vault_share_download_path(grant_id: &str) -> String {
+    format!(
+        "/v1/vault/shares/{}/download",
+        encode_query_component(grant_id)
+    )
+}
+
+/// 向运行中的本机 Core 本地 API 发送 Owner 令牌请求，返回 HTTP 状态码与原始响应文本。
+async fn send_local_api(
+    client: &reqwest::Client,
+    disc: &ServerDiscoveryInfo,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+) -> Result<(reqwest::StatusCode, String), Box<dyn std::error::Error>> {
+    let mut req = client
+        .request(method, format!("{}{}", disc.base_url(), path))
+        .header("X-Yusuo-Token", &disc.token);
+    if let Some(payload) = body {
+        req = req.json(&payload);
+    }
+    let resp = req.send().await?;
+    let status = resp.status();
+    let text = resp.text().await?;
+    Ok((status, text))
+}
+
+/// 构造带 HTTP 状态与服务器响应体的错误；已知秘密（发现令牌、口令）一律替换为 `[REDACTED]`。
+fn local_api_error(
+    action: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+    secrets: &[&str],
+) -> Box<dyn std::error::Error> {
+    let mut sanitized = body.to_string();
+    for secret in secrets {
+        if !secret.is_empty() {
+            sanitized = sanitized.replace(secret, "[REDACTED]");
+        }
+    }
+    format!("{action}失败（HTTP {status}）：{sanitized}").into()
+}
+
+/// 解析本地 API 的 JSON 响应；空响应体视为 JSON null。
+fn parse_local_api_json(
+    action: &str,
+    status: reqwest::StatusCode,
+    body: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    if body.trim().is_empty() {
+        return Ok(Value::Null);
+    }
+    serde_json::from_str(body).map_err(|error| {
+        format!("{action}返回了无法解析的 JSON 响应（HTTP {status}）：{error}").into()
+    })
+}
+
+/// 以 Owner 令牌调用本地 API：非 2xx 时返回包含 HTTP 状态与服务器响应体的错误（令牌已脱敏）。
+async fn local_api_json(
+    client: &reqwest::Client,
+    disc: &ServerDiscoveryInfo,
+    method: Method,
+    path: &str,
+    body: Option<Value>,
+    action: &str,
+) -> Result<Value, Box<dyn std::error::Error>> {
+    let (status, text) = send_local_api(client, disc, method, path, body).await?;
+    if !status.is_success() {
+        return Err(local_api_error(
+            action,
+            status,
+            &text,
+            &[disc.token.as_str()],
+        ));
+    }
+    parse_local_api_json(action, status, &text)
 }
 
 async fn local_status_value(
@@ -886,6 +1295,348 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                     cli.json,
                 )?;
             }
+            VaultAction::Login {
+                username,
+                password,
+                password_stdin,
+            } => {
+                // SECURITY: 先解析口令（缺失时给出明确指引），再访问本地发现文件；口令绝不打印。
+                let password = resolve_login_password(password, password_stdin)?;
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let (status, text) = send_local_api(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    "/v1/auth/login",
+                    Some(json!({ "username": username, "password": password })),
+                )
+                .await?;
+                if !status.is_success() {
+                    return Err(local_api_error(
+                        "本地登录",
+                        status,
+                        &text,
+                        &[disc.token.as_str(), password.as_str()],
+                    ));
+                }
+                let value = parse_local_api_json("本地登录", status, &text)?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Logout => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    "/v1/auth/logout",
+                    None,
+                    "本地登出",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Key { action } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let (method, path, action_label) = match action {
+                    None => (Method::GET, "/v1/vault/key", "读取本机保险箱公钥"),
+                    Some(VaultKeyAction::Publish) => {
+                        (Method::POST, "/v1/vault/key/publish", "发布保险箱公钥")
+                    }
+                };
+                let value =
+                    local_api_json(&client, &disc, method, path, None, action_label).await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Peers { action } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = match action {
+                    None => {
+                        local_api_json(
+                            &client,
+                            &disc,
+                            Method::GET,
+                            "/v1/vault/peers",
+                            None,
+                            "列出对端保险箱公钥",
+                        )
+                        .await?
+                    }
+                    Some(VaultPeersAction::Refresh {
+                        user_id,
+                        accept_key_change,
+                    }) => {
+                        local_api_json(
+                            &client,
+                            &disc,
+                            Method::POST,
+                            "/v1/vault/peers/refresh",
+                            Some(vault_refresh_peer_body(&user_id, accept_key_change)),
+                            "刷新对端保险箱公钥",
+                        )
+                        .await?
+                    }
+                    Some(VaultPeersAction::Verify {
+                        user_id,
+                        device_id,
+                        kem_fingerprint,
+                        signer_fingerprint,
+                    }) => {
+                        local_api_json(
+                            &client,
+                            &disc,
+                            Method::POST,
+                            "/v1/vault/peers/verify",
+                            Some(vault_verify_peer_body(
+                                &user_id,
+                                &device_id,
+                                &kem_fingerprint,
+                                signer_fingerprint.as_deref(),
+                            )),
+                            "记录对端保险箱公钥物理核验",
+                        )
+                        .await?
+                    }
+                };
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Upload { path, name } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let mut body = json!({ "path": path.to_string_lossy() });
+                if let Some(name) = name {
+                    body["name"] = json!(name);
+                }
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    "/v1/vault/files/upload",
+                    Some(body),
+                    "上传保险箱文件",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Download {
+                file_id,
+                output_path,
+            } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    "/v1/vault/files/download",
+                    Some(json!({
+                        "file_id": file_id,
+                        "output_path": output_path.to_string_lossy(),
+                    })),
+                    "下载保险箱文件",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Share {
+                file_id,
+                recipient_user_id,
+                recipient_device_id,
+                allow_unverified,
+                ttl_seconds,
+            } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    "/v1/vault/shares",
+                    Some(vault_share_request_body(
+                        &file_id,
+                        &recipient_user_id,
+                        recipient_device_id.as_deref(),
+                        allow_unverified,
+                        ttl_seconds,
+                    )),
+                    "创建保险箱分享",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Shares { direction } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::GET,
+                    &format!(
+                        "/v1/vault/shares?direction={}",
+                        encode_query_component(&direction)
+                    ),
+                    None,
+                    "列出保险箱分享",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::Revoke { grant_id } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::DELETE,
+                    &vault_share_path(&grant_id),
+                    None,
+                    "撤销保险箱分享",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+            VaultAction::DownloadShare {
+                grant_id,
+                output_path,
+            } => {
+                let disc = load_discovery(cli.discovery_file)?;
+                let client = build_local_http_client()?;
+                let value = local_api_json(
+                    &client,
+                    &disc,
+                    Method::POST,
+                    &vault_share_download_path(&grant_id),
+                    Some(json!({ "output_path": output_path.to_string_lossy() })),
+                    "下载保险箱分享文件",
+                )
+                .await?;
+                print_output(&value, cli.json)?;
+            }
+        },
+        Commands::P2p { action } => match action {
+            P2pAction::Listen {
+                data_dir,
+                root,
+                bind,
+                invite_host,
+                invite_out,
+                max_files,
+                max_file_bytes,
+            } => {
+                let core = init_p2p_core(data_dir)?;
+                if max_files == 0 {
+                    return Err("--max-files 必须大于等于 1".into());
+                }
+                if let Some(limit) = max_file_bytes {
+                    if limit == 0 {
+                        return Err("--max-file-bytes 必须大于 0".into());
+                    }
+                }
+                if let Some(path) = &invite_out {
+                    if path.exists() {
+                        return Err(
+                            format!("邀请输出文件已存在，拒绝覆盖：{}", path.display()).into()
+                        );
+                    }
+                    if let Some(parent) =
+                        path.parent().filter(|value| !value.as_os_str().is_empty())
+                    {
+                        if !parent.is_dir() {
+                            return Err(format!(
+                                "邀请输出文件所在目录不存在：{}",
+                                parent.display()
+                            )
+                            .into());
+                        }
+                    }
+                }
+                let mut config = P2pReceiveConfig::new(bind, &root, max_files);
+                config.invite_host = invite_host;
+                if let Some(limit) = max_file_bytes {
+                    config.max_file_size_bytes = limit;
+                }
+                let invite_error: Arc<std::sync::Mutex<Option<String>>> =
+                    Arc::new(std::sync::Mutex::new(None));
+                let callback_error = Arc::clone(&invite_error);
+                let callback_invite_out = invite_out.clone();
+                let as_json = cli.json;
+                let outcomes = core
+                    .p2p_receive_files_with_config(config, move |invite: &P2pInvite| {
+                        let text = if as_json {
+                            invite.to_json()
+                        } else {
+                            invite.to_json_pretty()
+                        };
+                        match text {
+                            Ok(text) => {
+                                println!("{text}");
+                                // WHY: 自动化脚本通过 stdout 解析邀请后立即启动发送方；必须显式刷新，避免管道缓冲。
+                                let _ = std::io::Write::flush(&mut std::io::stdout());
+                                if let Some(path) = &callback_invite_out {
+                                    let write_result = std::fs::OpenOptions::new()
+                                        .write(true)
+                                        .create_new(true)
+                                        .open(path)
+                                        .and_then(|mut file| {
+                                            std::io::Write::write_all(
+                                                &mut file,
+                                                format!("{text}\n").as_bytes(),
+                                            )
+                                        });
+                                    if let Err(error) = write_result {
+                                        if let Ok(mut slot) = callback_error.lock() {
+                                            *slot = Some(format!(
+                                                "写入 P2P 邀请文件 {} 失败：{error}",
+                                                path.display()
+                                            ));
+                                        }
+                                    }
+                                }
+                            }
+                            Err(error) => {
+                                if let Ok(mut slot) = callback_error.lock() {
+                                    *slot = Some(format!("序列化 P2P 邀请失败：{error}"));
+                                }
+                            }
+                        }
+                    })
+                    .await?;
+                let invite_write_error = invite_error.lock().ok().and_then(|slot| slot.clone());
+                if let Some(error) = invite_write_error {
+                    return Err(error.into());
+                }
+                let value = json!({
+                    "status": "complete",
+                    "received": outcomes,
+                });
+                print_output(&value, cli.json)?;
+            }
+            P2pAction::Send {
+                file,
+                data_dir,
+                invite,
+                peer_device_id,
+                addr,
+                name,
+            } => {
+                let core = init_p2p_core(data_dir)?;
+                let (recipient_device_id, socket_addr) = resolve_p2p_send_target(
+                    invite.as_deref(),
+                    peer_device_id.as_deref(),
+                    addr.as_deref(),
+                )?;
+                let outcome = core
+                    .p2p_send_file(&recipient_device_id, socket_addr, &file, name.as_deref())
+                    .await?;
+                let mut value = serde_json::to_value(outcome)?;
+                if let Some(object) = value.as_object_mut() {
+                    object.insert("status".to_string(), Value::String("sent".to_string()));
+                }
+                print_output(&value, cli.json)?;
+            }
         },
         Commands::Sandbox { action } => {
             let disc = load_discovery(cli.discovery_file)?;
@@ -1024,11 +1775,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 #[cfg(test)]
 mod tests {
     use super::{
-        build_websocket_url, publish_new_file_no_clobber, staging_path_for, write_new_cli_output,
-        write_raw_private_new, CapabilityAction, Cli, Commands, ProofAction, SandboxAction,
-        VaultAction,
+        build_websocket_url, local_api_error, normalize_password_stdin_line,
+        publish_new_file_no_clobber, resolve_login_password, resolve_p2p_send_target,
+        staging_path_for, vault_refresh_peer_body, vault_share_download_path, vault_share_path,
+        vault_share_request_body, vault_verify_peer_body, write_new_cli_output,
+        write_raw_private_new, CapabilityAction, Cli, Commands, P2pAction, ProofAction,
+        SandboxAction, VaultAction, VaultKeyAction, VaultPeersAction,
     };
     use clap::Parser;
+    use serde_json::json;
+    use std::net::SocketAddr;
+    use std::path::PathBuf;
 
     #[test]
     fn parses_sandbox_shell_pair_watch_and_proxy_modes() -> Result<(), Box<dyn std::error::Error>> {
@@ -1357,6 +2114,702 @@ mod tests {
             .read_dir()?
             .filter_map(std::result::Result::ok)
             .all(|entry| !entry.file_name().to_string_lossy().ends_with(".staged")));
+        Ok(())
+    }
+
+    #[test]
+    fn parses_vault_online_login_logout_key_and_peers_commands(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let login = Cli::try_parse_from([
+            "yusuo",
+            "--json",
+            "--discovery-file",
+            "custom-server.json",
+            "vault",
+            "login",
+            "--username",
+            "alice",
+            "--password-stdin",
+        ])?;
+        assert!(login.json);
+        assert_eq!(
+            login.discovery_file,
+            Some(std::path::PathBuf::from("custom-server.json"))
+        );
+        match login.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Login {
+                        username,
+                        password,
+                        password_stdin,
+                    },
+            } => {
+                assert_eq!(username, "alice");
+                assert_eq!(password, None);
+                assert!(password_stdin);
+            }
+            _ => return Err("expected vault login --password-stdin".into()),
+        }
+
+        let login_with_password = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "inline-secret",
+        ])?;
+        match login_with_password.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Login {
+                        username,
+                        password,
+                        password_stdin,
+                    },
+            } => {
+                assert_eq!(username, "alice");
+                assert_eq!(password.as_deref(), Some("inline-secret"));
+                assert!(!password_stdin);
+            }
+            _ => return Err("expected vault login --password".into()),
+        }
+
+        // 两种口令来源互斥；用户名缺失直接拒绝；只给 --username 时由运行时给出明确的补口令指引。
+        assert!(Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "login",
+            "--username",
+            "alice",
+            "--password",
+            "inline-secret",
+            "--password-stdin",
+        ])
+        .is_err());
+        assert!(Cli::try_parse_from(["yusuo", "vault", "login", "--username", "alice"]).is_ok());
+        assert!(Cli::try_parse_from(["yusuo", "vault", "login", "--password-stdin"]).is_err());
+
+        let logout = Cli::try_parse_from(["yusuo", "vault", "logout"])?;
+        assert!(matches!(
+            logout.command,
+            Commands::Vault {
+                action: VaultAction::Logout
+            }
+        ));
+
+        // 省略子命令时 `vault key` 读取本机公钥状态；`vault key publish` 上传公钥。
+        let key = Cli::try_parse_from(["yusuo", "vault", "key"])?;
+        match key.command {
+            Commands::Vault {
+                action: VaultAction::Key { action },
+            } => assert!(action.is_none()),
+            _ => return Err("expected vault key".into()),
+        }
+        let key_publish = Cli::try_parse_from(["yusuo", "vault", "key", "publish"])?;
+        match key_publish.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Key {
+                        action: Some(VaultKeyAction::Publish),
+                    },
+            } => {}
+            _ => return Err("expected vault key publish".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "key", "unknown"]).is_err());
+
+        // 省略子命令时 `vault peers` 列出缓存；`refresh` / `verify` 走子命令。
+        let peers = Cli::try_parse_from(["yusuo", "vault", "peers"])?;
+        match peers.command {
+            Commands::Vault {
+                action: VaultAction::Peers { action },
+            } => assert!(action.is_none()),
+            _ => return Err("expected vault peers".into()),
+        }
+        let refresh = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "refresh",
+            "--user-id",
+            "01900000-0000-7000-8000-000000000001",
+        ])?;
+        match refresh.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Peers {
+                        action:
+                            Some(VaultPeersAction::Refresh {
+                                user_id,
+                                accept_key_change,
+                            }),
+                    },
+            } => {
+                assert_eq!(user_id, "01900000-0000-7000-8000-000000000001");
+                assert!(!accept_key_change);
+            }
+            _ => return Err("expected vault peers refresh".into()),
+        }
+        let refresh_accept = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "refresh",
+            "--user-id",
+            "01900000-0000-7000-8000-000000000001",
+            "--accept-key-change",
+        ])?;
+        match refresh_accept.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Peers {
+                        action:
+                            Some(VaultPeersAction::Refresh {
+                                accept_key_change, ..
+                            }),
+                    },
+            } => assert!(accept_key_change),
+            _ => return Err("expected vault peers refresh --accept-key-change".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "peers", "refresh"]).is_err());
+
+        let kem = "a".repeat(64);
+        let signer = "b".repeat(64);
+        let verify = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "verify",
+            "--user-id",
+            "user-uuid",
+            "--device-id",
+            "device-uuid",
+            "--kem-fingerprint",
+            kem.as_str(),
+            "--signer-fingerprint",
+            signer.as_str(),
+        ])?;
+        match verify.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Peers {
+                        action:
+                            Some(VaultPeersAction::Verify {
+                                user_id,
+                                device_id,
+                                kem_fingerprint,
+                                signer_fingerprint,
+                            }),
+                    },
+            } => {
+                assert_eq!(user_id, "user-uuid");
+                assert_eq!(device_id, "device-uuid");
+                assert_eq!(kem_fingerprint, kem);
+                assert_eq!(signer_fingerprint.as_deref(), Some(signer.as_str()));
+            }
+            _ => return Err("expected vault peers verify".into()),
+        }
+
+        // 长别名与简洁旗标等价：脚本可直接使用本地 API 字段名 `--expected-*-fingerprint-sha256`。
+        let verify_alias = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "verify",
+            "--user-id",
+            "user-uuid",
+            "--device-id",
+            "device-uuid",
+            "--expected-kem-fingerprint-sha256",
+            kem.as_str(),
+            "--expected-signer-fingerprint-sha256",
+            signer.as_str(),
+        ])?;
+        match verify_alias.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Peers {
+                        action:
+                            Some(VaultPeersAction::Verify {
+                                kem_fingerprint,
+                                signer_fingerprint,
+                                ..
+                            }),
+                    },
+            } => {
+                assert_eq!(kem_fingerprint, kem);
+                assert_eq!(signer_fingerprint.as_deref(), Some(signer.as_str()));
+            }
+            _ => return Err("expected vault peers verify with API field aliases".into()),
+        }
+        let verify_without_signer = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "verify",
+            "--user-id",
+            "user-uuid",
+            "--device-id",
+            "device-uuid",
+            "--kem-fingerprint",
+            kem.as_str(),
+        ])?;
+        match verify_without_signer.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Peers {
+                        action:
+                            Some(VaultPeersAction::Verify {
+                                signer_fingerprint, ..
+                            }),
+                    },
+            } => assert!(signer_fingerprint.is_none()),
+            _ => return Err("expected vault peers verify without signer fingerprint".into()),
+        }
+        assert!(Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "peers",
+            "verify",
+            "--user-id",
+            "user-uuid",
+            "--device-id",
+            "device-uuid",
+        ])
+        .is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn parses_vault_online_upload_download_share_shares_revoke_and_download_share(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let upload = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "upload",
+            "C:\\data\\report.pdf",
+            "--name",
+            "季度报告.pdf",
+        ])?;
+        match upload.command {
+            Commands::Vault {
+                action: VaultAction::Upload { path, name },
+            } => {
+                assert_eq!(path, std::path::PathBuf::from("C:\\data\\report.pdf"));
+                assert_eq!(name.as_deref(), Some("季度报告.pdf"));
+            }
+            _ => return Err("expected vault upload".into()),
+        }
+        let upload_relative =
+            Cli::try_parse_from(["yusuo", "vault", "upload", "relative/report.pdf"])?;
+        match upload_relative.command {
+            Commands::Vault {
+                action: VaultAction::Upload { path, name },
+            } => {
+                assert_eq!(path, std::path::PathBuf::from("relative/report.pdf"));
+                assert_eq!(name, None);
+            }
+            _ => return Err("expected vault upload without name".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "upload"]).is_err());
+
+        let download = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "download",
+            "file-uuid",
+            "out/restored.bin",
+        ])?;
+        match download.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Download {
+                        file_id,
+                        output_path,
+                    },
+            } => {
+                assert_eq!(file_id, "file-uuid");
+                assert_eq!(output_path, std::path::PathBuf::from("out/restored.bin"));
+            }
+            _ => return Err("expected vault download".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "download", "file-uuid"]).is_err());
+
+        let share = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "share",
+            "file-uuid",
+            "--recipient-user-id",
+            "user-uuid",
+            "--recipient-device-id",
+            "device-uuid",
+            "--allow-unverified",
+            "--ttl-seconds",
+            "3600",
+        ])?;
+        match share.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Share {
+                        file_id,
+                        recipient_user_id,
+                        recipient_device_id,
+                        allow_unverified,
+                        ttl_seconds,
+                    },
+            } => {
+                assert_eq!(file_id, "file-uuid");
+                assert_eq!(recipient_user_id, "user-uuid");
+                assert_eq!(recipient_device_id.as_deref(), Some("device-uuid"));
+                assert!(allow_unverified);
+                assert_eq!(ttl_seconds, Some(3600));
+            }
+            _ => return Err("expected vault share".into()),
+        }
+        let share_minimal = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "share",
+            "file-uuid",
+            "--recipient-user-id",
+            "user-uuid",
+        ])?;
+        match share_minimal.command {
+            Commands::Vault {
+                action:
+                    VaultAction::Share {
+                        recipient_device_id,
+                        allow_unverified,
+                        ttl_seconds,
+                        ..
+                    },
+            } => {
+                assert_eq!(recipient_device_id, None);
+                assert!(!allow_unverified);
+                assert_eq!(ttl_seconds, None);
+            }
+            _ => return Err("expected minimal vault share".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "share", "file-uuid"]).is_err());
+        assert!(Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "share",
+            "file-uuid",
+            "--recipient-user-id",
+            "user-uuid",
+            "--ttl-seconds",
+            "not-a-number",
+        ])
+        .is_err());
+
+        let shares_default = Cli::try_parse_from(["yusuo", "vault", "shares"])?;
+        match shares_default.command {
+            Commands::Vault {
+                action: VaultAction::Shares { direction },
+            } => assert_eq!(direction, "received"),
+            _ => return Err("expected vault shares".into()),
+        }
+        let shares_sent = Cli::try_parse_from(["yusuo", "vault", "shares", "--direction", "sent"])?;
+        match shares_sent.command {
+            Commands::Vault {
+                action: VaultAction::Shares { direction },
+            } => assert_eq!(direction, "sent"),
+            _ => return Err("expected vault shares --direction sent".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "shares", "--direction", "all"]).is_err());
+
+        let revoke = Cli::try_parse_from(["yusuo", "vault", "revoke", "grant-uuid"])?;
+        match revoke.command {
+            Commands::Vault {
+                action: VaultAction::Revoke { grant_id },
+            } => assert_eq!(grant_id, "grant-uuid"),
+            _ => return Err("expected vault revoke".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "revoke"]).is_err());
+
+        let download_share = Cli::try_parse_from([
+            "yusuo",
+            "vault",
+            "download-share",
+            "grant-uuid",
+            "out/shared.bin",
+        ])?;
+        match download_share.command {
+            Commands::Vault {
+                action:
+                    VaultAction::DownloadShare {
+                        grant_id,
+                        output_path,
+                    },
+            } => {
+                assert_eq!(grant_id, "grant-uuid");
+                assert_eq!(output_path, std::path::PathBuf::from("out/shared.bin"));
+            }
+            _ => return Err("expected vault download-share".into()),
+        }
+        assert!(Cli::try_parse_from(["yusuo", "vault", "download-share", "grant-uuid"]).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn vault_login_password_helpers_and_local_api_error_redaction_never_expose_secrets(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(normalize_password_stdin_line("secret\r\n"), "secret");
+        assert_eq!(normalize_password_stdin_line("secret\n"), "secret");
+        assert_eq!(normalize_password_stdin_line("secret\r"), "secret");
+        assert_eq!(normalize_password_stdin_line("secret"), "secret");
+        // 只裁剪行尾 CR/LF：保留首尾空格与口令中的其他空白字符。
+        assert_eq!(normalize_password_stdin_line("  pa ss \n"), "  pa ss ");
+        assert_eq!(normalize_password_stdin_line(""), "");
+
+        assert_eq!(
+            resolve_login_password(Some("inline-secret".to_string()), false)?,
+            "inline-secret"
+        );
+        let missing = resolve_login_password(None, false)
+            .err()
+            .ok_or("expected missing-password error")?;
+        let missing_text = missing.to_string();
+        assert!(missing_text.contains("--password-stdin"), "{missing_text}");
+        assert!(missing_text.contains("--password"), "{missing_text}");
+        assert!(resolve_login_password(Some("inline-secret".to_string()), true).is_err());
+
+        // 错误信息必须包含 HTTP 状态与服务器响应体，同时把发现令牌与口令替换为 [REDACTED]。
+        let token = "ysloc_TEST_DISCOVERY_TOKEN_0123456789";
+        let password = "TEST_ONLY_login-passphrase-2026";
+        let body = json!({
+            "code": "AUTH_UNAUTHORIZED",
+            "message": format!("bad credential {password} token {token}"),
+            "details": {},
+        })
+        .to_string();
+        let error = local_api_error(
+            "本地登录",
+            reqwest::StatusCode::UNAUTHORIZED,
+            &body,
+            &[token, password],
+        )
+        .to_string();
+        assert!(error.contains("HTTP 401"), "{error}");
+        assert!(error.contains("AUTH_UNAUTHORIZED"), "{error}");
+        assert!(error.contains("[REDACTED]"), "{error}");
+        assert!(!error.contains(token), "{error}");
+        assert!(!error.contains(password), "{error}");
+        Ok(())
+    }
+
+    #[test]
+    fn vault_online_request_bodies_and_paths_match_local_api_contract(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(
+            vault_refresh_peer_body("user-uuid", false),
+            json!({"user_id": "user-uuid", "accept_key_change": false})
+        );
+        assert_eq!(
+            vault_refresh_peer_body("user-uuid", true),
+            json!({"user_id": "user-uuid", "accept_key_change": true})
+        );
+
+        let kem = "a".repeat(64);
+        let signer = "b".repeat(64);
+        let verify_without_signer = vault_verify_peer_body("user-uuid", "device-uuid", &kem, None);
+        assert_eq!(
+            verify_without_signer,
+            json!({
+                "user_id": "user-uuid",
+                "device_id": "device-uuid",
+                "expected_kem_fingerprint_sha256": kem,
+            })
+        );
+        assert!(verify_without_signer
+            .get("expected_signer_fingerprint_sha256")
+            .is_none());
+        let verify_with_signer =
+            vault_verify_peer_body("user-uuid", "device-uuid", &kem, Some(&signer));
+        assert_eq!(
+            verify_with_signer["expected_signer_fingerprint_sha256"],
+            json!(signer)
+        );
+
+        let minimal_share = vault_share_request_body("file-uuid", "user-uuid", None, false, None);
+        assert_eq!(
+            minimal_share,
+            json!({"file_id": "file-uuid", "recipient_user_id": "user-uuid"})
+        );
+        for omitted in [
+            "recipient_device_id",
+            "allow_unverified_recipient_key",
+            "ttl_seconds",
+        ] {
+            assert!(minimal_share.get(omitted).is_none(), "{omitted}");
+        }
+        let full_share = vault_share_request_body(
+            "file-uuid",
+            "user-uuid",
+            Some("device-uuid"),
+            true,
+            Some(3600),
+        );
+        assert_eq!(
+            full_share,
+            json!({
+                "file_id": "file-uuid",
+                "recipient_user_id": "user-uuid",
+                "recipient_device_id": "device-uuid",
+                "allow_unverified_recipient_key": true,
+                "ttl_seconds": 3600,
+            })
+        );
+
+        // grant_id 作为单个路径段做 URL 编码；普通 UUID 原样保留。
+        let grant_uuid = "01900000-0000-7000-8000-000000000001";
+        assert_eq!(
+            vault_share_path(grant_uuid),
+            format!("/v1/vault/shares/{grant_uuid}")
+        );
+        assert_eq!(
+            vault_share_download_path(grant_uuid),
+            format!("/v1/vault/shares/{grant_uuid}/download")
+        );
+        assert_eq!(
+            vault_share_path("grant/with space?x=1"),
+            "/v1/vault/shares/grant%2Fwith%20space%3Fx%3D1"
+        );
+        assert_eq!(
+            vault_share_download_path("grant/with space?x=1"),
+            "/v1/vault/shares/grant%2Fwith%20space%3Fx%3D1/download"
+        );
+        Ok(())
+    }
+
+    #[test]
+    fn parses_p2p_listen_and_send_commands() -> Result<(), Box<dyn std::error::Error>> {
+        let listen = Cli::try_parse_from([
+            "yusuo",
+            "p2p",
+            "listen",
+            "--data-dir",
+            "p2p-data",
+            "--root",
+            "inbox",
+            "--bind",
+            "0.0.0.0:40404",
+            "--invite-host",
+            "192.168.1.10",
+            "--invite-out",
+            "invite.json",
+            "--max-files",
+            "2",
+            "--max-file-bytes",
+            "1048576",
+        ])?;
+        match listen.command {
+            Commands::P2p {
+                action:
+                    P2pAction::Listen {
+                        data_dir,
+                        root,
+                        bind,
+                        invite_host,
+                        invite_out,
+                        max_files,
+                        max_file_bytes,
+                    },
+            } => {
+                assert_eq!(data_dir, Some(PathBuf::from("p2p-data")));
+                assert_eq!(root, PathBuf::from("inbox"));
+                assert_eq!(bind, "0.0.0.0:40404".parse::<SocketAddr>()?);
+                assert_eq!(invite_host.as_deref(), Some("192.168.1.10"));
+                assert_eq!(invite_out, Some(PathBuf::from("invite.json")));
+                assert_eq!(max_files, 2);
+                assert_eq!(max_file_bytes, Some(1_048_576));
+            }
+            _ => return Err("expected p2p listen".into()),
+        }
+
+        let send = Cli::try_parse_from([
+            "yusuo",
+            "--json",
+            "p2p",
+            "send",
+            "payload.bin",
+            "--data-dir",
+            "p2p-data",
+            "--invite",
+            "invite.json",
+            "--addr",
+            "127.0.0.1:40404",
+            "--name",
+            "renamed.bin",
+        ])?;
+        assert!(send.json);
+        match send.command {
+            Commands::P2p {
+                action:
+                    P2pAction::Send {
+                        file,
+                        data_dir,
+                        invite,
+                        peer_device_id,
+                        addr,
+                        name,
+                    },
+            } => {
+                assert_eq!(file, PathBuf::from("payload.bin"));
+                assert_eq!(data_dir, Some(PathBuf::from("p2p-data")));
+                assert_eq!(invite, Some(PathBuf::from("invite.json")));
+                assert_eq!(peer_device_id, None);
+                assert_eq!(addr.as_deref(), Some("127.0.0.1:40404"));
+                assert_eq!(name.as_deref(), Some("renamed.bin"));
+            }
+            _ => return Err("expected p2p send".into()),
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn p2p_send_target_prefers_invite_and_rejects_mismatches(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        let directory = tempfile::tempdir()?;
+        let invite_path = directory.path().join("invite.json");
+        let device_id = "01900000-0000-7000-8000-000000000011";
+        std::fs::write(
+            &invite_path,
+            json!({
+                "version": 1,
+                "protocol": "yusuo-p2p-v1",
+                "device_id": device_id,
+                "addresses": ["127.0.0.1:34567"],
+                "port": 34567,
+            })
+            .to_string(),
+        )?;
+        let (resolved_device, resolved_addr) =
+            resolve_p2p_send_target(Some(&invite_path), None, None)?;
+        assert_eq!(resolved_device, device_id);
+        assert_eq!(resolved_addr, "127.0.0.1:34567".parse::<SocketAddr>()?);
+
+        // 显式 --addr 覆盖邀请地址；显式 device_id 与邀请一致时允许。
+        let (resolved_device, resolved_addr) =
+            resolve_p2p_send_target(Some(&invite_path), Some(device_id), Some("127.0.0.1:40000"))?;
+        assert_eq!(resolved_device, device_id);
+        assert_eq!(resolved_addr, "127.0.0.1:40000".parse::<SocketAddr>()?);
+        // 设备不一致、缺少身份、地址非法都必须失败。
+        assert!(resolve_p2p_send_target(
+            Some(&invite_path),
+            Some("01900000-0000-7000-8000-000000000012"),
+            None,
+        )
+        .is_err());
+        assert!(resolve_p2p_send_target(None, None, Some("127.0.0.1:40000")).is_err());
+        assert!(resolve_p2p_send_target(None, Some(device_id), None).is_err());
+        assert!(
+            resolve_p2p_send_target(None, Some(device_id), Some("not-a-socket-address")).is_err()
+        );
         Ok(())
     }
 }

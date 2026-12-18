@@ -10,6 +10,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
+use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderValue, StatusCode};
 use axum::middleware;
@@ -26,6 +27,7 @@ use tokio::net::TcpListener;
 use tokio::sync::oneshot;
 use tokio_stream::wrappers::BroadcastStream;
 use tokio_stream::StreamExt;
+use zeroize::Zeroizing;
 
 use crate::core::YusuoCore;
 use crate::crypto::HYBRID_SIGNING_SEED_BYTES;
@@ -134,6 +136,16 @@ struct VaultListSharesQuery {
 #[serde(deny_unknown_fields)]
 struct VaultDownloadShareBody {
     output_path: String,
+}
+
+/// 本地 API 登录请求体：严格限定为 `username` + `password`，任何多余字段一律拒绝。
+///
+/// SECURITY: 故意不派生 `Debug`，避免口令进入日志或调试输出；处理器用 `Zeroizing<String>` 持有口令。
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct LocalLoginBody {
+    username: String,
+    password: String,
 }
 
 /// 生成 256-bit URL 安全本地 API 令牌。
@@ -245,6 +257,8 @@ fn build_local_api_router_with_authority(
         LocalApiSecurityState::new(raw_token, bound_port, core.clone(), authority.clone());
 
     Router::new()
+        .route("/v1/auth/login", post(handle_auth_login))
+        .route("/v1/auth/logout", post(handle_auth_logout))
         .route("/v1/system/status", get(handle_system_status))
         .route("/v1/conversations", get(handle_list_conversations))
         .route(
@@ -321,6 +335,70 @@ async fn handle_system_status(
     match core.system_status() {
         Ok(status) => Json(status).into_response(),
         Err(err) => core_err_to_response(err),
+    }
+}
+
+/// `POST /v1/auth/login`：用云端账号口令登录本地 Core 会话，成功返回与 `/v1/system/status` 相同的 `SystemStatus`。
+///
+/// SECURITY: 仅持有 server.json 全权限的本机所有者可调用；受限能力令牌无论具备多少业务 Scope
+/// 都返回 403 `AUTH_FORBIDDEN_SCOPE`（`required_scope = "owner-only"`）。口令以 `Zeroizing<String>`
+/// 持有，成功、失败或提前返回时自动清零；审计只记录截断到 128 字符的用户名，绝不记录口令。
+async fn handle_auth_login(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+    body: Result<Json<LocalLoginBody>, JsonRejection>,
+) -> Response {
+    // WHY: 先做 Owner 校验再消费请求体，确保受限能力令牌无论请求体是否合法都先得到 403 owner-only，
+    // 不会因为反序列化错误而提前泄露字段校验信息或绕过审计。
+    if let Err(response) = require_owner(&core, &principal, "/v1/auth/login") {
+        return response;
+    }
+    let Json(body) = match body {
+        Ok(body) => body,
+        Err(rejection) => return rejection.into_response(),
+    };
+    let LocalLoginBody { username, password } = body;
+    let password = Zeroizing::new(password);
+    let audit_target = username.trim();
+    match core.login_with_password(&username, password.as_str()).await {
+        Ok(status) => {
+            audit_local_action(&core, &principal, "auth.local_login", audit_target, true);
+            Json(status).into_response()
+        }
+        Err(err) => {
+            audit_local_action(&core, &principal, "auth.local_login", audit_target, false);
+            core_err_to_response(err)
+        }
+    }
+}
+
+/// `POST /v1/auth/logout`：注销本地 Core 当前云端会话（Owner-only；不读取请求体），返回最新 `SystemStatus`。
+///
+/// SECURITY: 能力令牌不能替所有者登出；审计目标优先记录登出前的用户名，未登录时为 `local_session`。
+async fn handle_auth_logout(
+    State(core): State<Arc<YusuoCore>>,
+    Extension(principal): Extension<LocalApiPrincipal>,
+) -> Response {
+    if let Err(response) = require_owner(&core, &principal, "/v1/auth/logout") {
+        return response;
+    }
+    let previous_username = core
+        .system_status()
+        .ok()
+        .and_then(|status| status.current_username);
+    let audit_target = previous_username.as_deref().unwrap_or("local_session");
+    match core.logout().await {
+        Ok(()) => {
+            audit_local_action(&core, &principal, "auth.local_logout", audit_target, true);
+            match core.system_status() {
+                Ok(status) => Json(status).into_response(),
+                Err(err) => core_err_to_response(err),
+            }
+        }
+        Err(err) => {
+            audit_local_action(&core, &principal, "auth.local_logout", audit_target, false);
+            core_err_to_response(err)
+        }
     }
 }
 
@@ -666,7 +744,8 @@ async fn handle_revoke_capability(
     Json(revoked).into_response()
 }
 
-fn audit_vault_action(
+/// 记录本地 API 审计（含认证与保险箱动作）：目标截断到 128 字符；调用方不得把口令等秘密作为 target。
+fn audit_local_action(
     core: &YusuoCore,
     principal: &LocalApiPrincipal,
     action: &str,
@@ -709,11 +788,11 @@ async fn handle_vault_publish_key(
     }
     match core.publish_vault_key().await {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.key_publish", "vault_key", true);
+            audit_local_action(&core, &principal, "vault.key_publish", "vault_key", true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(&core, &principal, "vault.key_publish", "vault_key", false);
+            audit_local_action(&core, &principal, "vault.key_publish", "vault_key", false);
             core_err_to_response(err)
         }
     }
@@ -761,11 +840,11 @@ async fn handle_vault_refresh_peer_keys(
         .await
     {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.peer_refresh", &body.user_id, true);
+            audit_local_action(&core, &principal, "vault.peer_refresh", &body.user_id, true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.peer_refresh",
@@ -793,7 +872,7 @@ async fn handle_vault_verify_peer_key(
         body.expected_signer_fingerprint_sha256.as_deref(),
     ) {
         Ok(record) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.peer_verify",
@@ -803,7 +882,7 @@ async fn handle_vault_verify_peer_key(
             Json(record).into_response()
         }
         Err(err) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.peer_verify",
@@ -838,11 +917,11 @@ async fn handle_vault_upload_file(
         .await
     {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.file_upload", &audit_target, true);
+            audit_local_action(&core, &principal, "vault.file_upload", &audit_target, true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(&core, &principal, "vault.file_upload", &audit_target, false);
+            audit_local_action(&core, &principal, "vault.file_upload", &audit_target, false);
             core_err_to_response(err)
         }
     }
@@ -862,7 +941,7 @@ async fn handle_vault_download_file(
         .await
     {
         Ok(value) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.file_download",
@@ -872,7 +951,7 @@ async fn handle_vault_download_file(
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.file_download",
@@ -915,11 +994,11 @@ async fn handle_vault_share_file(
         .await
     {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.share_create", &body.file_id, true);
+            audit_local_action(&core, &principal, "vault.share_create", &body.file_id, true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(
+            audit_local_action(
                 &core,
                 &principal,
                 "vault.share_create",
@@ -962,11 +1041,11 @@ async fn handle_vault_revoke_share(
     }
     match core.vault_revoke_share(&grant_id).await {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.share_revoke", &grant_id, true);
+            audit_local_action(&core, &principal, "vault.share_revoke", &grant_id, true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(&core, &principal, "vault.share_revoke", &grant_id, false);
+            audit_local_action(&core, &principal, "vault.share_revoke", &grant_id, false);
             core_err_to_response(err)
         }
     }
@@ -987,11 +1066,11 @@ async fn handle_vault_download_shared_file(
         .await
     {
         Ok(value) => {
-            audit_vault_action(&core, &principal, "vault.shared_download", &grant_id, true);
+            audit_local_action(&core, &principal, "vault.shared_download", &grant_id, true);
             Json(value).into_response()
         }
         Err(err) => {
-            audit_vault_action(&core, &principal, "vault.shared_download", &grant_id, false);
+            audit_local_action(&core, &principal, "vault.shared_download", &grant_id, false);
             core_err_to_response(err)
         }
     }

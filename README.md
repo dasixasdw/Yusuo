@@ -1,6 +1,8 @@
 # 语梭 Yusuo
 
-面向 **桌面端（Windows / macOS）** 与 **移动端（iOS / Android）** 的本地优先通信软件。
+面向 **Windows 桌面端** 与 **Android 移动端** 的本地优先通信软件。iOS 与 macOS 支持计划已于 2026-12-18 取消，后续开发、CI 与验收仅面向 Windows 桌面端 + Android 移动端。
+
+> **V1.0.0 发布准备中**：V1.0 在 Stage 0–8 基础平台与 Stage 9 产品化量子保险箱之上，增量聚焦在线 `yusuo vault` CLI、经认证的 QUIC P2P 直传与 Android Keystore 保护（实现与验收进行中）。当前仓库尚未发布安装包；版本范围、交付状态、已知边界与发布清单以 [V1.0.0 发布说明（草稿）](./docs/07-roadmap-and-testing/04-v1.0-release-notes.md) 为准。
 
 官网 **[yusuo.online](https://yusuo.online)** 作为官方发布页与开发日志静态站，内置离散量子粒子语梭图标，并自动同步本仓库最新 GitHub Tag 与 Release 安装包。
 
@@ -36,6 +38,7 @@ Yusuo/
 │   ├── sync_github_release.py        # 零依赖同步 GitHub 最新 Release / Tag 脚本
 │   └── server_sync_site.sh           # 服务器端原子拉取 GitHub 并自动带 commit 版本戳部署
 ├── .github/workflows/
+│   ├── client-ci.yml / mobile-ci.yml / server-ci.yml  # 质量门禁（mobile-ci 仅 Android debug APK）
 │   └── sync-site-release.yml         # 推送 v* 标签或定时自动更新官网版本清单
 ├── source/svg/                       # 语梭品牌图标源文件
 └── LICENSE                           # Apache License 2.0

@@ -3492,7 +3492,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "0.1.0")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.0.0")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3753,7 +3753,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-              <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "0.1.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.0.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>

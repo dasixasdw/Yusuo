@@ -7,16 +7,12 @@ const CACHE_TTL_MS = 10 * 60 * 1000;
 
 const PLATFORM_LABELS = {
   windows: "Windows",
-  macos: "macOS",
   android: "Android",
-  ios: "iOS",
 };
 
 const PLATFORM_PATTERNS = {
   windows: [/\.(msi|exe)$/i, /(win|windows).*\.(zip|msix|7z)$/i],
-  macos: [/\.(dmg|pkg)$/i, /(mac|macos|darwin|osx).*\.(zip|tar\.gz)$/i],
   android: [/\.(apk|aab)$/i],
-  ios: [/\.ipa$/i],
 };
 
 const SANDBOX_DEMOS = {
@@ -581,8 +577,6 @@ function detectVisitorPlatform() {
   const combined = `${platformHint} ${ua}`;
 
   if (/android/i.test(combined)) return "android";
-  if (/iphone|ipad|ipod/i.test(combined)) return "ios";
-  if (/mac/i.test(combined)) return "macos";
   if (/win/i.test(combined)) return "windows";
   return null;
 }
@@ -678,7 +672,7 @@ async function fetchLiveFromGitHub(repo) {
 
   if (relRes.ok) {
     const rel = await relRes.json();
-    const platforms = { windows: null, macos: null, android: null, ios: null };
+    const platforms = { windows: null, android: null };
     const assets = [];
 
     for (const asset of rel.assets || []) {
@@ -730,7 +724,7 @@ async function fetchLiveFromGitHub(repo) {
       tags_url: `${baseHtml}/tags`,
       body: `已从 GitHub 同步最新标签 ${latest.name}（commit ${latest.commit_sha}）。发布附带安装包的 Release 后，各平台下载按钮将自动启用。`,
       recent_tags: recentTags,
-      platforms: { windows: null, macos: null, android: null, ios: null },
+      platforms: { windows: null, android: null },
       assets: [],
     };
   }
@@ -747,9 +741,9 @@ async function fetchLiveFromGitHub(repo) {
       prerelease: false,
       html_url: `${baseHtml}/releases`,
       tags_url: `${baseHtml}/tags`,
-      body: "已连通 GitHub 仓库，当前正处于 P0 服务端底座开发准备期，尚未推送首个发行版 Tag。发布首个 Release 后安装包会自动同步到此处。",
+      body: "已连通 GitHub 仓库，V1.0.0 发行版正在准备中，尚未推送首个发行版 Tag。发布首个 Release 后 Windows 与 Android 安装包会自动同步到此处。",
       recent_tags: [],
-      platforms: { windows: null, macos: null, android: null, ios: null },
+      platforms: { windows: null, android: null },
       assets: [],
     };
   }
@@ -827,10 +821,8 @@ function renderRelease(manifest, statusText, statusState) {
   }
 
   const pendingCopy = {
-    windows: "P1 阶段推出首个安装包",
-    macos: "P1 阶段推出首个安装包",
-    android: "P2 阶段随移动端同步发布",
-    ios: "P2 阶段开放 TestFlight",
+    windows: "V1.0.0 安装包待发布",
+    android: "V1.0.0 安装包待发布",
   };
 
   for (const card of platformGrid.querySelectorAll(".platform-card[data-platform]")) {

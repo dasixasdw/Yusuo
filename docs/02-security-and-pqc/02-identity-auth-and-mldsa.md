@@ -2,7 +2,7 @@
 
 > **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；交付与验收范围为 **Windows 桌面端 + Android 移动端**。以下包含 macOS/iOS 的条目仅作历史设计或既有数据库兼容值，不再实施/验收。
 
-> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。`YusuoCore::ensure_device_identity` 已改为真实设备密钥并由 `SecureSecretStore` 持久化（Windows 当前用户 DPAPI；非 Windows 经权限/属主校验的 0600 回退），设备身份现已用于签发 Vault KEM 公钥包。无密码设备挑战登录/续期、扫码背书链、高危二次签名与设备吊销广播尚未接入；Windows 以外当前仍不是硬件安全区（Android Keystore 待接入；iOS/macOS 支持计划已取消），且两者**不是 openHiTLS**。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（第十三节）。
+> **实现进展（2026-12-18）**：服务端混合验签已由结构占位升级为 `cryptography 51.0.1` 的真实 FIPS 204 ML-DSA-65 验签，Rust Core 已新增基于 `aws-lc-rs 1.19` 的真实 Ed25519 + ML-DSA-65 原语。`YusuoCore::ensure_device_identity` 已改为真实设备密钥并由 `SecureSecretStore` 持久化，设备身份现已用于签发 Vault KEM 公钥包；**V1.0 新增 Android Keystore**（AES-256-GCM，优先 StrongBox/TEE 回退，保护设备身份、能力签发与 Vault KEM 私钥；`android-keystore-aes-gcm`，失败关闭；尚未真机运行验收）；Windows 仍为当前用户 DPAPI（非 TPM），Linux 为本地/CI 0600 回退。无密码设备挑战登录/续期、扫码背书链、高危二次签名与设备吊销广播尚未接入；TPM 与 iOS/macOS（已取消）未实现；**不是 openHiTLS**。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)（第十三、十四节）。
 
 ## 一、定位与核心安全原则
 
@@ -21,7 +21,7 @@
 | **混合签名算法** | **`Ed25519`（32B 公钥 / 64B 签名） + `ML-DSA-65`（1,952B 公钥 / 3,309B 签名）** | 均由 **`openHiTLS`** 提供统一实现，服务端通过 Python CFFI/ctypes 绑定（重计算走 `asyncio.to_thread`），客户端由 Rust Core 静态链接 |
 | **对称会话令牌** | 256-bit 随机不透明令牌（`secrets.token_urlsafe(32)`）+ 服务端存 `SHA-256(token)` | 15 分钟 TTL，可按设备/会话毫秒级吊销 |
 | **口令哈希（主账号兜底）** | **Argon2id**（`argon2-cffi`，`time_cost=3, memory_cost=65536, parallelism=2`） | 仅用于首次注册/新设备首次绑定/账号找回 |
-| **客户端私钥安全存储** | Windows **DPAPI / TPM**（当前已实现 DPAPI 当前用户）、Android **Keystore**（待接入）；当前 Android/Linux 开发构建为经校验的 0600 软件回退（iOS/macOS 支持计划已取消） | 目标为设备私钥不以明文落盘、永不上传服务器；Windows DPAPI 与非 Windows 0600 回退边界见进展记录第十三节 |
+| **客户端私钥安全存储** | Windows **DPAPI**（当前用户；TPM 未实现）、Android **Keystore**（V1.0 已实现 AES-256-GCM，优先 StrongBox/TEE 回退；待真机运行验证）；Linux 开发构建为经校验的 0600 软件回退（iOS/macOS 支持计划已取消） | 设备身份、能力签发与 Vault KEM 私钥在 Android 上以 Keystore 包装密钥保护、失败关闭、不静默回退明文；Windows/Linux 边界见进展记录第十三、十四节 |
 
 ---
 

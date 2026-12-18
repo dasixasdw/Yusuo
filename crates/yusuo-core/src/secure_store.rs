@@ -1,9 +1,11 @@
 //! 模块职责: 提供跨平台的少量高价值本机机密（设备身份种子、能力令牌签发种子）保护存储。
-//! 关键依赖: aws-lc-rs CSPRNG、zeroize、yusuo-platform（Windows DPAPI / Unix geteuid）。
+//! 关键依赖: aws-lc-rs CSPRNG、zeroize、yusuo-platform（Windows DPAPI / Android Keystore / Unix geteuid）。
 //! 安全不变量:
-//!   1. Windows 使用当前用户作用域 DPAPI；非 Windows 使用经属主/权限校验的 0600 回退，绝不冒充 OS Keychain。
-//!   2. 机密文件完整暂存后以硬链接原子发布；读取发现损坏/权限异常/保护格式不符时失败关闭，不静默轮换。
-//!   3. 仅持久化调用方指定的种子；错误与日志绝不输出机密字节。
+//!   1. Windows 使用当前用户作用域 DPAPI；Android 使用 Android Keystore 中不可导出的 AES-256-GCM 密钥
+//!      （每个机密一个独立别名）；其他 Unix 使用经属主/权限校验的 0600 回退，绝不冒充 OS Keychain。
+//!   2. Android 只接受 Android Keystore 魔数：明文 FILE 回退与 Windows DPAPI 文件一律拒绝，绝不静默降级。
+//!   3. 机密文件完整暂存后以硬链接原子发布；读取发现损坏/权限异常/保护格式不符时失败关闭，不静默轮换。
+//!   4. 仅持久化调用方指定的种子；错误与日志绝不输出机密字节。
 //!
 //! 运维关联: `core.rs` 的设备身份与 `desktop_api` 的能力签发权威共享本存储；Vault KEM 密钥库仍由 `vault.rs` 独立管理。
 
@@ -13,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand;
-#[cfg(not(windows))]
+#[cfg(not(any(windows, target_os = "android")))]
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
@@ -22,6 +24,9 @@ use crate::error::{CoreError, CoreResult};
 
 const SECRET_DPAPI_MAGIC: &[u8] = b"YUSUO-SECURE-SECRET-V1-DPAPI\n";
 const SECRET_FILE_MAGIC: &[u8] = b"YUSUO-SECURE-SECRET-V1-FILE\n";
+// 仅 Android 运行路径与单元测试需要；主机非测试构建不编译，避免 dead_code 告警。
+#[cfg(any(target_os = "android", test))]
+const SECRET_ANDROID_MAGIC: &[u8] = b"YUSUO-SECURE-SECRET-V1-ANDROID-KEYSTORE\n";
 const SECRET_LOCK_WAIT: Duration = Duration::from_secs(10);
 const SECRET_LOCK_STALE: Duration = Duration::from_secs(120);
 const SECRET_NAME_MAX_BYTES: usize = 64;
@@ -81,6 +86,8 @@ impl SecureSecretStore {
     pub fn protection_mode(&self) -> &'static str {
         if cfg!(windows) {
             "windows-dpapi-current-user"
+        } else if cfg!(target_os = "android") {
+            "android-keystore-aes-gcm"
         } else {
             "unix-file-mode-0600"
         }
@@ -111,7 +118,7 @@ impl SecureSecretStore {
         verify_private_root_policy(&self.root)?;
         verify_secret_file_policy(&path)?;
         let file_bytes = Zeroizing::new(fs::read(&path)?);
-        let plaintext = unprotect_secret_payload(&file_bytes)?;
+        let plaintext = unprotect_secret_payload(name, &file_bytes)?;
         if plaintext.len() != expected_len {
             return Err(secret_error("机密文件解密后长度与预期不符"));
         }
@@ -138,7 +145,7 @@ impl SecureSecretStore {
         rand::fill(&mut secret[..]).map_err(|_| {
             CoreError::Validation("操作系统 CSPRNG 生成安全存储机密失败".to_string())
         })?;
-        let protected = Zeroizing::new(protect_secret_payload(&secret)?);
+        let protected = Zeroizing::new(protect_secret_payload(name, &secret)?);
         let path = self.secret_path(name);
         match write_new_private_atomic(&path, &protected) {
             Ok(()) => Ok(secret),
@@ -303,7 +310,8 @@ fn verify_secret_file_policy(_path: &Path) -> CoreResult<()> {
 }
 
 #[cfg(windows)]
-fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
+fn protect_secret_payload(name: &str, secret: &[u8]) -> CoreResult<Vec<u8>> {
+    let _ = name;
     let protected = yusuo_platform::protect_user_secret(secret).map_err(|error| {
         CoreError::Validation(format!("Windows DPAPI 保护本机机密失败：{error}"))
     })?;
@@ -313,8 +321,19 @@ fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
     Ok(file_bytes)
 }
 
-#[cfg(not(windows))]
-fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
+#[cfg(target_os = "android")]
+fn protect_secret_payload(name: &str, secret: &[u8]) -> CoreResult<Vec<u8>> {
+    // SECURITY: 每个逻辑机密使用独立 Android Keystore 别名（yusuo_v1_<name>）；此处失败必须向上报错，
+    // 由调用方失败关闭，绝不回退为 0600 明文文件。
+    let protected = yusuo_platform::protect_named_user_secret(name, secret).map_err(|error| {
+        CoreError::Validation(format!("Android Keystore 保护本机机密失败：{error}"))
+    })?;
+    Ok(android_keystore_file_bytes(&protected))
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn protect_secret_payload(name: &str, secret: &[u8]) -> CoreResult<Vec<u8>> {
+    let _ = name;
     let digest = Sha256::digest(secret);
     let mut file_bytes = Vec::with_capacity(SECRET_FILE_MAGIC.len() + secret.len() + digest.len());
     file_bytes.extend_from_slice(SECRET_FILE_MAGIC);
@@ -326,7 +345,8 @@ fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unprotect_secret_payload(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+fn unprotect_secret_payload(name: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let _ = name;
     if file_bytes.starts_with(SECRET_FILE_MAGIC) {
         return Err(secret_error("机密文件未受 Windows DPAPI 保护，拒绝使用"));
     }
@@ -341,8 +361,21 @@ fn unprotect_secret_payload(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>>
     Ok(Zeroizing::new(plaintext))
 }
 
-#[cfg(not(windows))]
-fn unprotect_secret_payload(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+#[cfg(target_os = "android")]
+fn unprotect_secret_payload(name: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let protected = android_keystore_payload(file_bytes)?;
+    let plaintext =
+        yusuo_platform::unprotect_named_user_secret(name, protected).map_err(|error| {
+            CoreError::Validation(format!(
+                "Android Keystore 解封本机机密失败（密钥不可用、文件损坏或被篡改）：{error}"
+            ))
+        })?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn unprotect_secret_payload(name: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let _ = name;
     if file_bytes.starts_with(SECRET_DPAPI_MAGIC) {
         return Err(secret_error("当前平台不支持 Windows DPAPI 机密文件"));
     }
@@ -360,6 +393,37 @@ fn unprotect_secret_payload(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>>
         ));
     }
     Ok(Zeroizing::new(payload.to_vec()))
+}
+
+/// 把 Android Keystore 返回的版本化密文块封装为带 Android 魔数的机密文件字节。
+#[cfg(any(target_os = "android", test))]
+fn android_keystore_file_bytes(protected: &[u8]) -> Vec<u8> {
+    let mut file_bytes = Vec::with_capacity(SECRET_ANDROID_MAGIC.len() + protected.len());
+    file_bytes.extend_from_slice(SECRET_ANDROID_MAGIC);
+    file_bytes.extend_from_slice(protected);
+    file_bytes
+}
+
+/// Android 加载策略：只接受 Android Keystore 魔数，明确拒绝 0600 明文回退与 Windows DPAPI 文件。
+///
+/// 该纯格式策略在主机测试中同样编译并受测，确保 Android 不会把其他平台的保护格式误当作有效机密。
+#[cfg(any(target_os = "android", test))]
+fn android_keystore_payload(file_bytes: &[u8]) -> CoreResult<&[u8]> {
+    if file_bytes.starts_with(SECRET_FILE_MAGIC) {
+        return Err(secret_error(
+            "Android 上拒绝使用未受 Android Keystore 保护的明文回退机密文件",
+        ));
+    }
+    if file_bytes.starts_with(SECRET_DPAPI_MAGIC) {
+        return Err(secret_error("Android 不支持 Windows DPAPI 机密文件"));
+    }
+    let payload = file_bytes
+        .strip_prefix(SECRET_ANDROID_MAGIC)
+        .ok_or_else(|| secret_error("机密文件头无效（期望 Android Keystore 保护格式）"))?;
+    if payload.is_empty() {
+        return Err(secret_error("Android Keystore 密文负载为空"));
+    }
+    Ok(payload)
 }
 
 #[cfg(test)]

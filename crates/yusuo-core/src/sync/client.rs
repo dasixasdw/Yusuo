@@ -64,12 +64,12 @@ impl CloudApiClient {
         let http = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(30))
-            .user_agent("YusuoCore/0.1.0")
+            .user_agent(format!("YusuoCore/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         let http_transfer = Client::builder()
             .connect_timeout(Duration::from_secs(10))
             .timeout(Duration::from_secs(1800))
-            .user_agent("YusuoCore/0.1.0")
+            .user_agent(format!("YusuoCore/{}", env!("CARGO_PKG_VERSION")))
             .build()?;
         Ok(Self {
             http,

@@ -3,11 +3,15 @@
 //! 安全不变量: 能力令牌缺 Scope 时必须在业务副作用发生前返回 403，撤销/轮换后下一次请求必须 401。
 
 use std::path::Path;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use axum::body::Body;
+use axum::extract::State;
 use axum::http::{Request, StatusCode};
-use axum::Router;
+use axum::response::{IntoResponse, Response};
+use axum::routing::post;
+use axum::{Json, Router};
 use base64::engine::general_purpose::STANDARD;
 use base64::Engine as _;
 use serde_json::{json, Value};
@@ -123,6 +127,95 @@ fn token_of(issued: &Value) -> Result<&str, Box<dyn std::error::Error>> {
     issued["token"]
         .as_str()
         .ok_or_else(|| "issuance response missing token".into())
+}
+
+const TEST_LOGIN_PASSWORD: &str = "TEST_ONLY_local-auth-passphrase-2026";
+const FAKE_CLOUD_ACCESS_TOKEN: &str = "cloud-access-token-TEST-ONLY-0123456789";
+const FAKE_CLOUD_USER_ID: &str = "01900000-0000-7000-8000-0000000000aa";
+
+/// 本地假云端状态：记录登录/登出请求是否真的到达云端，用于证明拒绝路径没有任何远端副作用。
+#[derive(Default)]
+struct FakeCloudState {
+    login_attempts: AtomicUsize,
+    logout_attempts: AtomicUsize,
+    logout_bearer_ok: AtomicBool,
+}
+
+async fn fake_cloud_login(
+    State(state): State<Arc<FakeCloudState>>,
+    Json(body): Json<Value>,
+) -> Response {
+    state.login_attempts.fetch_add(1, Ordering::SeqCst);
+    let valid = body.get("username").and_then(Value::as_str) == Some("alice")
+        && body.get("password").and_then(Value::as_str) == Some(TEST_LOGIN_PASSWORD);
+    if valid {
+        (
+            StatusCode::OK,
+            Json(json!({
+                "access_token": FAKE_CLOUD_ACCESS_TOKEN,
+                "expires_in_seconds": 900,
+                "user": {
+                    "id": FAKE_CLOUD_USER_ID,
+                    "username": "alice",
+                    "role": "user",
+                    "display_name": "Alice",
+                    "must_change_password": false,
+                },
+            })),
+        )
+            .into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "code": "AUTH_INVALID_CREDENTIALS",
+                "message": "invalid username or password",
+            })),
+        )
+            .into_response()
+    }
+}
+
+async fn fake_cloud_logout(
+    State(state): State<Arc<FakeCloudState>>,
+    headers: axum::http::HeaderMap,
+) -> Response {
+    state.logout_attempts.fetch_add(1, Ordering::SeqCst);
+    let authorized = headers
+        .get("authorization")
+        .and_then(|value| value.to_str().ok())
+        .map(|value| value == format!("Bearer {FAKE_CLOUD_ACCESS_TOKEN}"))
+        .unwrap_or(false);
+    state.logout_bearer_ok.store(authorized, Ordering::SeqCst);
+    if authorized {
+        (StatusCode::OK, Json(json!({"ok": true}))).into_response()
+    } else {
+        (
+            StatusCode::UNAUTHORIZED,
+            Json(json!({
+                "code": "AUTH_UNAUTHORIZED",
+                "message": "missing bearer token",
+            })),
+        )
+            .into_response()
+    }
+}
+
+/// 在 127.0.0.1 随机端口启动仅实现 password/login 与 logout 的假云端，供本地认证路由做真实往返测试。
+async fn spawn_fake_cloud(
+) -> Result<(String, Arc<FakeCloudState>, tokio::task::JoinHandle<()>), Box<dyn std::error::Error>>
+{
+    let state = Arc::new(FakeCloudState::default());
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await?;
+    let addr = listener.local_addr()?;
+    let app = Router::new()
+        .route("/v1/auth/password/login", post(fake_cloud_login))
+        .route("/v1/auth/logout", post(fake_cloud_logout))
+        .with_state(state.clone());
+    let handle = tokio::spawn(async move {
+        let _ = axum::serve(listener, app).await;
+    });
+    Ok((format!("http://{addr}"), state, handle))
 }
 
 #[tokio::test]
@@ -802,5 +895,296 @@ fn capability_metadata_storage_enforces_expiry_and_sticky_revocation(
         .ok_or("missing capability")?;
     assert_eq!(persisted.scopes, vec!["chat:read"]);
     assert_eq!(persisted.client_id, "storage-test");
+    Ok(())
+}
+
+#[tokio::test]
+async fn local_auth_routes_are_owner_only_validated_and_audit_never_contains_password(
+) -> Result<(), Box<dyn std::error::Error>> {
+    let dir = tempdir()?;
+    let (cloud_url, cloud, cloud_handle) = spawn_fake_cloud().await?;
+    let core = Arc::new(YusuoCore::init(CoreConfig::new(
+        dir.path().to_path_buf(),
+        cloud_url.clone(),
+        PlatformKind::Desktop,
+    ))?);
+    let router = build_local_api_router(core.clone(), OWNER_TOKEN, 0)?;
+
+    // 既有 `/v1/system/status` 在新增认证路由后保持可用，且初始为未登录。
+    let (status, before_login) = send_json(
+        &router,
+        request("GET", "/v1/system/status", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(before_login["logged_in"], false);
+
+    // 能力令牌即使携带全部可委派 Scope，也不能登录/登出（Owner-only）；非法请求体同样先得到 403。
+    let issued = issue(
+        &router,
+        "auth-escalation-agent",
+        &[
+            "system:status",
+            "chat:read",
+            "vault:key:publish",
+            "vault:peer:read",
+            "vault:peer:sync",
+            "vault:share:create",
+            "vault:share:read",
+            "vault:share:revoke",
+        ],
+        3600,
+    )
+    .await?;
+    let capability_token = token_of(&issued)?;
+    let valid_login_body = json!({"username": "alice", "password": TEST_LOGIN_PASSWORD});
+    for (method, uri, body) in [
+        ("POST", "/v1/auth/login", Some(valid_login_body.clone())),
+        (
+            "POST",
+            "/v1/auth/login",
+            Some(json!({"username": "alice", "password": TEST_LOGIN_PASSWORD, "extra": true})),
+        ),
+        ("POST", "/v1/auth/logout", None),
+    ] {
+        let (status, denied) =
+            send_json(&router, request(method, uri, capability_token, body)?).await?;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {denied}");
+        assert_eq!(denied["code"], "AUTH_FORBIDDEN_SCOPE");
+        assert_eq!(denied["details"]["required_scope"], "owner-only");
+    }
+    assert_eq!(cloud.login_attempts.load(Ordering::SeqCst), 0);
+    assert_eq!(cloud.logout_attempts.load(Ordering::SeqCst), 0);
+    assert!(!core.system_status()?.logged_in);
+
+    // 严格请求体：缺字段、未知字段、错误类型与非 JSON 均在进入 Core 前被 400/422 拒绝。
+    let malformed_bodies = [
+        json!({"username": "alice"}),
+        json!({"password": TEST_LOGIN_PASSWORD}),
+        json!({"username": "alice", "password": TEST_LOGIN_PASSWORD, "extra": true}),
+        json!({"username": "alice", "password": TEST_LOGIN_PASSWORD, "role": "super_admin"}),
+        json!({"username": "alice", "password": 12345}),
+        json!({"username": ["alice"], "password": TEST_LOGIN_PASSWORD}),
+        json!({}),
+    ];
+    for bad_body in malformed_bodies {
+        let (status, rejected) = send_json(
+            &router,
+            request(
+                "POST",
+                "/v1/auth/login",
+                OWNER_TOKEN,
+                Some(bad_body.clone()),
+            )?,
+        )
+        .await?;
+        assert!(
+            matches!(
+                status,
+                StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+            ),
+            "malformed login body {bad_body} returned unexpected status {status}: {rejected}"
+        );
+        assert!(!rejected.to_string().contains(TEST_LOGIN_PASSWORD));
+    }
+    let raw_malformed = Request::builder()
+        .method("POST")
+        .uri("/v1/auth/login")
+        .header("host", "127.0.0.1")
+        .header("x-yusuo-token", OWNER_TOKEN)
+        .header("content-type", "application/json")
+        .body(Body::from("{not-valid-json"))?;
+    let (status, _) = send_json(&router, raw_malformed).await?;
+    assert!(
+        matches!(
+            status,
+            StatusCode::BAD_REQUEST | StatusCode::UNPROCESSABLE_ENTITY
+        ),
+        "malformed raw JSON returned unexpected status {status}"
+    );
+    assert_eq!(cloud.login_attempts.load(Ordering::SeqCst), 0);
+    assert!(!core.system_status()?.logged_in);
+
+    // Owner + 合法请求体确实到达 Core 与云端：错误口令得到 401（不是 403），且响应不回显任何秘密。
+    let wrong_password = "TEST_ONLY_wrong-password-2026";
+    let (status, failed) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/auth/login",
+            OWNER_TOKEN,
+            Some(json!({"username": "alice", "password": wrong_password})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED, "wrong password: {failed}");
+    assert_eq!(failed["code"], "AUTH_INVALID_CREDENTIALS");
+    assert!(!failed.to_string().contains(wrong_password));
+    assert!(!failed.to_string().contains(TEST_LOGIN_PASSWORD));
+    assert!(!failed.to_string().contains(FAKE_CLOUD_ACCESS_TOKEN));
+    assert_eq!(cloud.login_attempts.load(Ordering::SeqCst), 1);
+    assert!(!core.system_status()?.logged_in);
+
+    // 审计：失败登录记 auth.local_login(denied, target=alice)；能力拒绝记 auth.scope_denied；绝无口令。
+    let (status, audit_after_failure) = send_json(
+        &router,
+        request("GET", "/v1/audit-logs", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let failure_audit_text = audit_after_failure.to_string();
+    assert!(!failure_audit_text.contains(TEST_LOGIN_PASSWORD));
+    assert!(!failure_audit_text.contains(wrong_password));
+    assert!(!failure_audit_text.contains(FAKE_CLOUD_ACCESS_TOKEN));
+    let failed_items = audit_after_failure["items"]
+        .as_array()
+        .ok_or("missing audit items")?;
+    assert!(failed_items.iter().any(|item| {
+        item["action"] == "auth.local_login"
+            && item["allowed"] == false
+            && item["target_id"] == "alice"
+            && item["caller"] == "local_api"
+    }));
+    assert!(failed_items.iter().any(|item| {
+        item["action"] == "auth.scope_denied"
+            && item["allowed"] == false
+            && item["target_id"] == "/v1/auth/login"
+    }));
+    assert!(!failed_items
+        .iter()
+        .any(|item| item["action"] == "auth.local_logout"));
+
+    // Owner 正确口令登录：返回与 `/v1/system/status` 相同的 SystemStatus，且不回显口令/云端令牌。
+    let (status, login_body) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/auth/login",
+            OWNER_TOKEN,
+            Some(valid_login_body),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "owner login failed: {login_body}");
+    assert_eq!(login_body["logged_in"], true);
+    assert_eq!(login_body["current_username"], "alice");
+    assert_eq!(login_body["current_role"], "user");
+    assert_eq!(login_body["display_name"], "Alice");
+    assert_eq!(login_body["must_change_password"], false);
+    assert_eq!(login_body["server_url"], cloud_url);
+    assert!(login_body["token_expires_at_ms"].as_i64().is_some());
+    assert!(!login_body.to_string().contains(TEST_LOGIN_PASSWORD));
+    assert!(!login_body.to_string().contains(FAKE_CLOUD_ACCESS_TOKEN));
+    assert_eq!(cloud.login_attempts.load(Ordering::SeqCst), 2);
+    let (status, status_after_login) = send_json(
+        &router,
+        request("GET", "/v1/system/status", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(
+        login_body, status_after_login,
+        "login 响应应与 /v1/system/status 的 SystemStatus 完全一致"
+    );
+    let (status, audit_after_login) = send_json(
+        &router,
+        request("GET", "/v1/audit-logs", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let success_items = audit_after_login["items"]
+        .as_array()
+        .ok_or("missing audit items")?;
+    assert!(success_items.iter().any(|item| {
+        item["action"] == "auth.local_login"
+            && item["allowed"] == true
+            && item["target_id"] == "alice"
+            && item["caller"] == "local_api"
+    }));
+    let audit_text = audit_after_login.to_string();
+    assert!(!audit_text.contains(TEST_LOGIN_PASSWORD));
+    assert!(!audit_text.contains(wrong_password));
+    assert!(!audit_text.contains(FAKE_CLOUD_ACCESS_TOKEN));
+    assert!(!audit_text.contains(OWNER_TOKEN));
+
+    // Owner 登出：云端确实收到 Bearer 注销请求，返回最新 SystemStatus（logged_in=false）。
+    let (status, logout_body) = send_json(
+        &router,
+        request("POST", "/v1/auth/logout", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK, "owner logout failed: {logout_body}");
+    assert_eq!(logout_body["logged_in"], false);
+    assert_eq!(logout_body["current_username"], Value::Null);
+    assert_eq!(cloud.logout_attempts.load(Ordering::SeqCst), 1);
+    assert!(cloud.logout_bearer_ok.load(Ordering::SeqCst));
+    let (status, status_after_logout) = send_json(
+        &router,
+        request("GET", "/v1/system/status", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logout_body, status_after_logout);
+    // 重复登出保持幂等：本地已无会话令牌，不再访问云端。
+    let (status, logout_again) = send_json(
+        &router,
+        request("POST", "/v1/auth/logout", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    assert_eq!(logout_again["logged_in"], false);
+    assert_eq!(cloud.logout_attempts.load(Ordering::SeqCst), 1);
+
+    // 超长用户名：审计目标截断到 128 字符，且错误审计绝不包含口令。
+    let long_username = "u".repeat(200);
+    let long_password = "TEST_ONLY_long-username-probe-2026";
+    let (status, _) = send_json(
+        &router,
+        request(
+            "POST",
+            "/v1/auth/login",
+            OWNER_TOKEN,
+            Some(json!({"username": long_username, "password": long_password})),
+        )?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::UNAUTHORIZED);
+    let (status, audit_final) = send_json(
+        &router,
+        request("GET", "/v1/audit-logs", OWNER_TOKEN, None)?,
+    )
+    .await?;
+    assert_eq!(status, StatusCode::OK);
+    let final_text = audit_final.to_string();
+    assert!(!final_text.contains(long_password));
+    assert!(!final_text.contains(TEST_LOGIN_PASSWORD));
+    assert!(!final_text.contains(wrong_password));
+    let expected_truncated_target = "u".repeat(128);
+    let final_items = audit_final["items"]
+        .as_array()
+        .ok_or("missing audit items")?;
+    assert!(final_items.iter().any(|item| {
+        item["action"] == "auth.local_login"
+            && item["allowed"] == false
+            && item["target_id"].as_str() == Some(expected_truncated_target.as_str())
+    }));
+    assert!(final_items.iter().any(|item| {
+        item["action"] == "auth.local_logout"
+            && item["allowed"] == true
+            && item["target_id"] == "alice"
+    }));
+    assert!(final_items.iter().any(|item| {
+        item["action"] == "auth.local_logout"
+            && item["allowed"] == true
+            && item["target_id"] == "local_session"
+    }));
+    // 审计原始表同样不落任何口令。
+    let persisted_audit = core.list_local_audit_logs(200)?;
+    let persisted_text = serde_json::to_string(&persisted_audit)?;
+    assert!(!persisted_text.contains(TEST_LOGIN_PASSWORD));
+    assert!(!persisted_text.contains(long_password));
+    assert!(!persisted_text.contains(wrong_password));
+
+    cloud_handle.abort();
     Ok(())
 }

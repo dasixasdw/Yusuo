@@ -426,11 +426,13 @@ fn key_store_is_idempotent_persistent_and_uses_platform_protection(
 
     let secret_path = reopened.secret_path(&fingerprint);
     let secret_file = read_bytes(&secret_path)?;
-    #[cfg(windows)]
+    #[cfg(any(windows, target_os = "android"))]
     let secret_payload = keypair.serialize_secret_bytes();
     assert_eq!(reopened.protection_mode(), {
         if cfg!(windows) {
             "windows-dpapi-current-user"
+        } else if cfg!(target_os = "android") {
+            "android-keystore-aes-gcm"
         } else {
             "unix-file-mode-0600"
         }
@@ -444,9 +446,27 @@ fn key_store_is_idempotent_persistent_and_uses_platform_protection(
             .windows(secret_payload.len())
             .any(|window| window == &secret_payload[..]));
     }
-    #[cfg(unix)]
+    #[cfg(all(unix, not(target_os = "android")))]
     {
         assert!(secret_file.starts_with(KEYSTORE_FILE_MAGIC));
+        assert_private_file_mode(&secret_path)?;
+        assert_private_file_mode(&reopened.public_path(&fingerprint))?;
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(
+            fs::metadata(reopened.root())?.permissions().mode() & 0o077,
+            0
+        );
+    }
+    #[cfg(target_os = "android")]
+    {
+        assert!(secret_file.starts_with(KEYSTORE_ANDROID_MAGIC));
+        assert!(!secret_file.starts_with(KEYSTORE_FILE_MAGIC));
+        assert!(!secret_file.starts_with(KEYSTORE_DPAPI_MAGIC));
+        // 文件只能是 Android Keystore 密文封装，不得包含 KEM 私钥原始字节。
+        assert!(!secret_file
+            .windows(secret_payload.len())
+            .any(|window| window == &secret_payload[..]));
+        // 0600/0700 仍作为纵深防御保留，但不再是私钥的保护机制。
         assert_private_file_mode(&secret_path)?;
         assert_private_file_mode(&reopened.public_path(&fingerprint))?;
         use std::os::unix::fs::PermissionsExt;
@@ -684,4 +704,57 @@ fn opens_cross_language_vault_fixture() -> Result<(), Box<dyn std::error::Error>
     assert!(decrypt_file(&tampered_path, &tampered_out, &envelope, &keypair).is_err());
     assert!(!tampered_out.exists());
     Ok(())
+}
+
+/// Android 加载策略的纯格式单元测试：可在主机（非 Android）运行，不依赖 JNI/Keystore 运行时。
+#[test]
+fn android_key_material_format_policy_accepts_only_android_magic() {
+    let blob = [0x01_u8, 0x0a, 0x0b, 0x0c, 0x0d];
+    let wrapped = android_key_material_file_bytes(&blob);
+    assert!(wrapped.starts_with(KEYSTORE_ANDROID_MAGIC));
+    assert_eq!(android_key_material_payload(&wrapped).ok(), Some(&blob[..]));
+
+    // 0600 明文 FILE 私钥文件必须被 Android 拒绝（即使它仍是其他平台的合法格式）。
+    let file_fallback = [KEYSTORE_FILE_MAGIC, b"raw-kem-secret".as_slice()].concat();
+    assert!(file_fallback.starts_with(KEYSTORE_FILE_MAGIC));
+    assert!(android_key_material_payload(&file_fallback).is_err());
+
+    // Windows DPAPI 保险箱私钥文件同样被 Android 明确拒绝。
+    let dpapi_file = [KEYSTORE_DPAPI_MAGIC, b"dpapi-ciphertext".as_slice()].concat();
+    assert!(android_key_material_payload(&dpapi_file).is_err());
+
+    // 原始明文、未知魔数与空负载均拒绝。
+    assert!(android_key_material_payload(b"raw-kem-secret").is_err());
+    assert!(android_key_material_payload(b"YUSUO-VAULT-KEYSTORE-V1-UNKNOWN\npayload").is_err());
+    assert!(android_key_material_payload(KEYSTORE_ANDROID_MAGIC).is_err());
+
+    // 三种保护格式魔数必须互不相同，避免跨平台误认。
+    assert_ne!(KEYSTORE_ANDROID_MAGIC, KEYSTORE_FILE_MAGIC);
+    assert_ne!(KEYSTORE_ANDROID_MAGIC, KEYSTORE_DPAPI_MAGIC);
+    assert_ne!(KEYSTORE_DPAPI_MAGIC, KEYSTORE_FILE_MAGIC);
+
+    // 每个指纹映射到不同且符合平台名称约束的 Keystore 别名片段（实际别名再加 yusuo_v1_ 前缀）。
+    let alias_a = vault_key_material_secret_name("0123456789abcdef");
+    let alias_b = vault_key_material_secret_name("fedcba9876543210");
+    assert_ne!(alias_a, alias_b);
+    assert!("yusuo_v1_".len() + alias_a.len() <= 96);
+    assert!(alias_a
+        .bytes()
+        .all(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'_'));
+}
+
+#[cfg(not(target_os = "android"))]
+#[test]
+fn non_android_key_material_loaders_reject_android_magic() {
+    // Windows 分支在调用 DPAPI 前按魔数拒绝；非 Android Unix 的 FILE 分支同样拒绝未知魔数。
+    let android_file = [
+        KEYSTORE_ANDROID_MAGIC,
+        b"not-a-real-keystore-blob".as_slice(),
+    ]
+    .concat();
+    assert!(unprotect_key_material(
+        "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef",
+        &android_file
+    )
+    .is_err());
 }

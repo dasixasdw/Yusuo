@@ -55,6 +55,13 @@
     "summary": "从个人开发者的维护成本与原生体验出发，把网站收敛为项目展示与开发手记，桌面端与移动端共享同一份 Rust 核心，实现离线全文搜索与局域网零服务器 QUIC 直连。",
     "sections": [
       {
+        "heading": "更正说明（2026-12-18）：平台范围与 P2P 交付状态",
+        "paragraphs": [
+          "本文写于 2026-12-17，其中“Windows、macOS、iOS 与 Android 四端”以及 mDNS/STUN/QUIC 局域网直连、跨公网打洞等描述属于当时的规划，不代表当前交付状态。2026-12-18 已取消 iOS 与 macOS 支持计划，当前交付目标仅保留 Windows 桌面端与 Android 移动端。",
+          "截至 V1.0.0 发布准备阶段，P2P 侧此前仅落地签名公钥目录、本地 peer_cache 与物理核验；mDNS 隐私指纹、STUN 信令、WAN 打洞与 2 秒服务端回退均未交付。V1.0 的 P2P 增量只包含经认证的 QUIC 直传（不含 mDNS/STUN/WAN 打洞），其最终落地状态以仓库提交与 CI 为准。"
+        ]
+      },
+      {
         "heading": "网页留给展示与记录，通信交给共享 Rust 核心",
         "paragraphs": [
           "早期我也想过顺手做一个 Web 聊天端，但很快发现一旦引入离线缓存、大文件断点续传、openHiTLS 密码库与 P2P QUIC，浏览器沙箱会变成整套架构最拖后腿的木板。于是我把 yusuo.online 收敛为个人项目展示、开发手记与安装包同步页，通信端聚焦 Windows、macOS、iOS 与 Android。",

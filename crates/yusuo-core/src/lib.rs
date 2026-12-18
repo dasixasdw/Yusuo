@@ -9,6 +9,7 @@ pub mod crypto;
 pub mod desktop_api;
 pub mod error;
 pub mod models;
+pub mod p2p;
 pub mod proof;
 pub mod secure_store;
 pub mod storage;
@@ -880,6 +881,8 @@ mod tests {
         assert_eq!(core.ensure_device_identity()?, identity);
         let expected_protection = if cfg!(windows) {
             "windows-dpapi-current-user"
+        } else if cfg!(target_os = "android") {
+            "android-keystore-aes-gcm"
         } else {
             "unix-file-mode-0600"
         };

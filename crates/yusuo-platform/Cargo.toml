@@ -4,17 +4,21 @@ version.workspace = true
 edition.workspace = true
 license.workspace = true
 repository.workspace = true
-description = "语梭 Yusuo 平台安全区适配：当前实现 Windows 用户作用域 DPAPI 机密保护"
+description = "语梭 Yusuo 平台安全区适配：Windows 用户作用域 DPAPI 与 Android Keystore AES-256-GCM 机密保护"
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.61", features = ["Win32_Foundation", "Win32_Security_Cryptography"] }
 zeroize = "1"
 
+[target.'cfg(target_os = "android")'.dependencies]
+jni = "0.21"
+ndk-context = "0.1"
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
 # WHY: 本 crate 是 workspace `unsafe_code = "forbid"` 的唯一例外，仅承载经审计的
-# Windows DPAPI 与 Unix 当前有效用户查询 FFI；核心业务与密码学代码仍继承 workspace 的 forbid。
+# Windows DPAPI、Android Keystore JNI 与 Unix 当前有效用户查询 FFI；核心业务与密码学代码仍继承 workspace 的 forbid。
 [lints.rust]
 unsafe_code = "deny"
 

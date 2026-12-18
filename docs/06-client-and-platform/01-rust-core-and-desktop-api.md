@@ -2,7 +2,7 @@
 
 > **平台范围决定（2026-12-18）**：iOS 与 macOS 支持计划已取消；后续客户端交付与 CI 仅覆盖 **Windows 桌面端 + Android 移动端**。文中保留的 iOS/macOS 兼容 cfg、代码注释与历史选型仅作沿革，不再作为开发/验收目标。
 
-> **实现进展（2026-12-18）**：桌面本地 API 已具备真实 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`）、精确 Scope 强制（含 6 个可委派 Vault Scope；原始路径文件操作、物理核验与信任放宽仅 Owner）、Owner-only 管理 API 与 CLI。签发种子已迁入 `SecureSecretStore`（Windows DPAPI；非 Windows 校验后的 0600 回退），同一 `kid` 跨重启复用，撤销状态持续生效；旧 `server.json` 随机令牌仍为全权限 Owner，Tauri 授权弹窗尚未实现。Vault 已完整接入 `YusuoCore`（加密上传/下载/分享/撤销/peer_cache）、11 条本地 API 路由、11 个 Tauri 命令与云盘 UI；设备身份为真实混合密钥并用于签发 Vault 公钥包。真实 FastAPI+SQLite+本地磁盘端到端通过；仍缺多设备扇出、真实 Tauri 人工点验、远端 COS 验收与非 Windows OS Keystore。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md)。
+> **实现进展（2026-12-18）**：桌面本地 API 已具备真实 AWS-LC Ed25519 + ML-DSA-65 能力令牌（`yscap1`）、精确 Scope 强制（含 6 个可委派 Vault Scope；原始路径文件操作、物理核验与信任放宽仅 Owner）、Owner-only 管理 API 与 CLI。签发种子已迁入 `SecureSecretStore`，同一 `kid` 跨重启复用、撤销持续生效；V1.0 新增 Owner-only `POST /v1/auth/login|logout`，使 `yusuo vault login` 可登录无界面 Core 并由在线 CLI 操作完整 Vault 云端流程。Vault 已接入 `YusuoCore`、11 条本地 API 路由、11 个 Tauri 命令与云盘 UI；设备身份为真实混合密钥并用于签发 Vault 公钥包。**Android Keystore（V1.0）**：`android-keystore-aes-gcm` 保护设备身份/能力/Vault 私钥，失败关闭，非 TPM；Windows 仍为 DPAPI，Linux 为本地/CI 回退。**P2P（V1.0）**：`yusuo-core::p2p` + `yusuo p2p listen/send` 实现手动邀请的经认证 QUIC 单文件直传（通道绑定、混合签名、流式 SHA-256、不覆盖发布）。仍缺多设备扇出、真实 Tauri 人工点验、远端 COS、P2P mDNS/STUN/WAN/聊天、真机 Keystore 运行与 TPM。详见 [Stage 9 进展记录](../07-roadmap-and-testing/03-stage9-progress-2026-12-18.md) 第十三/十四节及 [V1.0 发布说明](../07-roadmap-and-testing/04-v1.0-release-notes.md)。
 
 ## 一、定位与核心设计
 
@@ -117,11 +117,25 @@ yusuo --json vault keygen --data-dir .\vault-data --public-out .\vault-pub.json
 yusuo --json vault encrypt .\report.pdf --output .\report.yvlt --envelope-out .\owner-envelope.json --data-dir .\vault-data
 yusuo --json vault decrypt .\report.yvlt --envelope .\owner-envelope.json --output .\report.restored.pdf --data-dir .\vault-data
 yusuo --json vault rewrap --envelope .\owner-envelope.json --recipient-public-key .\bob-vault-pub.json --expected-recipient-fingerprint <64位hex> --output .\bob-envelope.json
+yusuo vault login --username <name> --password-stdin
+yusuo vault key publish
+yusuo vault peers refresh --user-id <uuid>
+yusuo vault peers verify --user-id <uuid> --device-id <uuid> --kem-fingerprint <hex> [--signer-fingerprint <hex>]
+yusuo vault upload <absolute-path> [--name <name>]
+yusuo vault download <file-id> <new-output-path>
+yusuo vault share <file-id> --recipient-user-id <uuid> [--ttl-seconds 3600]
+yusuo vault shares [--direction received|sent]
+yusuo vault download-share <grant-id> <new-output-path>
+yusuo vault revoke <grant-id>
+yusuo vault logout
+yusuo p2p listen --data-dir <dir> --root <receive-dir> --invite-out <new-invite.json> [--max-files 1]
+yusuo p2p send <file> --data-dir <dir> --invite <invite.json> [--addr host:port]
 yusuo sandbox shell <group_id> [--pair [name] | --watch [name]]
 yusuo sandbox proxy <group_id>                 # OpenSSH ProxyCommand (VS Code / Cursor Remote-SSH)
 yusuo serve --headless
 ```
-- **说明**：上面 `files upload --vault` 仍是规划中的 CLI 云端快捷入口；当前在线 Vault 上传/下载/分享由 Tauri 云盘“Stage 9 量子保险箱”面板与本地 API 提供，CLI `vault` 子命令仍是纯离线文件工具（`encrypt` 产物需按 HTTP API 提交或使用桌面 UI）。本地 API 新增 11 条 Vault 路由：`GET /v1/vault/key`、`POST /v1/vault/key/publish`、`GET /v1/vault/peers`、`POST /v1/vault/peers/refresh`、`POST /v1/vault/peers/verify`、`POST /v1/vault/files/upload|download`、`GET/POST /v1/vault/shares`、`DELETE /v1/vault/shares/{id}`、`POST /v1/vault/shares/{id}/download`。其中原始路径上传/下载、物理核验、接受公钥变更与允许未核验分享仅 Owner（`server.json` 随机令牌）可调用；受限能力令牌仅可持有 6 个可委派 Vault Scope（详见进展记录第十三节）。Tauri 命令使用同一 `YusuoCore` 业务方法；离线 CLI 默认数据目录与 Tauri `app_local_data_dir()` 尚未统一，共用密钥库时需显式 `--data-dir`。
+- **说明（在线 Vault CLI，V1.0）**：`yusuo vault upload/download/share/...` 通过运行中的本机 Core 本地 API 执行，需先 `yusuo vault login --username <name> --password-stdin`（Tauri 已登录时无需重复登录）或使用桌面 UI；`--password` 兼容但会暴露在进程参数中。登录后 `upload/download/share/shares/revoke/download-share/key/peers` 覆盖完整云端加密流程；未登录或云端令牌过期返回 401；`shares` 默认 received；在线/离线命令共用 `--discovery-file` 与 `--data-dir` 语义但默认目录仍不同（Tauri `app_local_data_dir()` 与 CLI `dirs::data_local_dir()/Yusuo/data`），离线 CLI 操作 Tauri 同一密钥库时需显式 `--data-dir`。上面 `files upload --vault` 仍是规划中的独立快捷入口，实际在线入口为 `yusuo vault upload`。本地 API 11 条 Vault 路由保持：原始路径上传/下载、物理核验、接受公钥变更、允许未核验分享仅 Owner；受限能力令牌只有 6 个可委派 Vault Scope。`POST /v1/auth/login|logout` 同样仅 Owner，能力令牌一律 403 owner-only；密码进入 `Zeroizing<String>`、不进审计/日志、不输出 access token。
+- **说明（P2P，V1.0）**：`yusuo p2p listen` 绑定 UDP/QUIC 后输出手动邀请 JSON（`--invite-out` 可落盘）；`yusuo p2p send` 读取邀请直连接收方，单文件、无云端参与。双方必须已在 `peer_cache` 中物理核验、未吊销且允许 P2P；身份由 Ed25519+ML-DSA-65 双向证书式签名与 TLS exporter 通道绑定保证，文件流式落盘 SHA-256 校验且绝不覆盖已有文件。V1.0 仅支持手动邀请/局域网或可达直连地址，不支持 mDNS、STUN/WAN 打洞、聊天消息、自动刷新/回退、断点续传或 UI；共享静态 TLS 证书不是身份锚点。详见进展记录第十四节与 `crates/yusuo-core/src/p2p/README.md`。
 - **桌面端一键唤起本地终端**：Windows 桌面界面点击群组「在本地终端打开」，默认拉起 `wt.exe pwsh -NoExit -Command "yusuo sandbox shell <group_id>"`（无 Windows Terminal 时回退 `pwsh.exe`）；macOS 支持计划已取消。
 
 ### 4. 内置 MCP Server 工具清单（面向 Antigravity / Cursor 等 AI Agent）

@@ -1,14 +1,16 @@
 //! 模块职责: 实现语梭量子保险箱 v1 的客户端密码格式：X25519 + ML-KEM-768 混合 KEM 信封、
 //! 4 MiB 分块 AES-256-GCM 流式加解密、本地 KEM 密钥库与重封装。
-//! 关键依赖: aws-lc-rs (X25519 / ML-KEM-768 / HKDF-SHA256 / AES-256-GCM)、zeroize、yusuo-platform (Windows DPAPI)。
+//! 关键依赖: aws-lc-rs (X25519 / ML-KEM-768 / HKDF-SHA256 / AES-256-GCM)、zeroize、
+//! yusuo-platform（Windows DPAPI / Android Keystore）。
 //! 安全不变量:
 //!   1. 服务端只看见密文与不透明信封；DEK、base nonce 与 KEM 私钥永不离开本机（分享时只发送接收方专属信封）。
 //!   2. 信封必须先通过双 KEM 共享秘密派生 AES-256-GCM 包装密钥并认证完整信封前缀，才释放 DEK。
 //!   3. 每个 4 MiB 分块 AAD 强绑定客户端生成的 vault_id、块序号、末块标志、块长度、总长度与明文摘要；
 //!      nonce 由 base nonce 与块序号按唯一映射派生，绝不重复使用。
 //!   4. 密文头必须与已认证信封元数据完全一致；认证失败、截断、扩展、重排或换头都失败关闭，且不留下明文输出。
-//!   5. KEM 私钥只保存在平台保护文件中：Windows 使用当前用户作用域 DPAPI；其他平台使用 0600 文件作为
-//!      明确受限的过渡回退，不能表述为移动端 Keystore / TPM。
+//!   5. KEM 私钥只保存在平台保护文件中：Windows 使用当前用户作用域 DPAPI；Android 使用 Android Keystore
+//!      中不可导出的 AES-256-GCM 密钥（每个指纹独立别名，优先 StrongBox/TEE）；其他平台使用 0600 文件作为
+//!      明确受限的过渡回退。Android 只接受 Android Keystore 魔数，拒绝明文回退与 DPAPI 文件；TPM 仍未实现。
 //!   6. 本模块不实现自研密码算法，错误与日志不回显 DEK、KEM 私钥或共享秘密。
 //!
 //! 运维关联: 客户端量子保险箱 #1；Stage 9 客户端加密与免口令信封重封装的共享 Rust Core 实现。
@@ -89,6 +91,9 @@ const MLKEM768_EMBEDDED_EK_RANGE: std::ops::Range<usize> = 1152..2336;
 
 const KEYSTORE_DPAPI_MAGIC: &[u8] = b"YUSUO-VAULT-KEYSTORE-V1-DPAPI\n";
 const KEYSTORE_FILE_MAGIC: &[u8] = b"YUSUO-VAULT-KEYSTORE-V1-FILE\n";
+// 仅 Android 运行路径与单元测试需要；主机非测试构建不编译，避免 dead_code 告警。
+#[cfg(any(target_os = "android", test))]
+const KEYSTORE_ANDROID_MAGIC: &[u8] = b"YUSUO-VAULT-KEYSTORE-V1-ANDROID-KEYSTORE\n";
 const KEYRING_FORMAT: &str = "yusuo-vault-keyring";
 const KEYRING_VERSION: u8 = 1;
 const KEYGEN_LOCK_FILE: &str = ".keygen.lock";
@@ -1356,10 +1361,13 @@ impl VaultKeyStore {
         &self.root
     }
 
-    /// 返回新建密钥文件使用的保护方式标签；Windows 为当前用户 DPAPI，其他平台为 0600 回退。
+    /// 返回新建密钥文件使用的保护方式标签；Windows 为当前用户 DPAPI，Android 为 Android Keystore，
+    /// 其他平台为 0600 回退。
     pub fn protection_mode(&self) -> &'static str {
         if cfg!(windows) {
             "windows-dpapi-current-user"
+        } else if cfg!(target_os = "android") {
+            "android-keystore-aes-gcm"
         } else {
             "unix-file-mode-0600"
         }
@@ -1451,7 +1459,7 @@ impl VaultKeyStore {
             ));
         }
         let secret_payload = keypair.serialize_secret_bytes();
-        let protected = Zeroizing::new(protect_key_material(&secret_payload)?);
+        let protected = Zeroizing::new(protect_key_material(&fingerprint, &secret_payload)?);
         let bundle_bytes = serde_json::to_vec_pretty(&public.to_bundle())?;
         let record = CurrentKeyRecord {
             format: KEYRING_FORMAT.to_string(),
@@ -1496,7 +1504,7 @@ impl VaultKeyStore {
             Err(error) => return Err(error.into()),
         };
         let payload = Zeroizing::new(secret_bytes);
-        let plaintext = unprotect_key_material(&payload)?;
+        let plaintext = unprotect_key_material(&fingerprint, &payload)?;
         if plaintext.len() != SECRET_BYTES_LEN {
             return Err(vault_format_error("保险箱私钥文件解密后长度无效"));
         }
@@ -1618,7 +1626,8 @@ fn verify_private_key_file_policy(_root: &Path, _secret_path: &Path) -> CoreResu
 }
 
 #[cfg(windows)]
-fn protect_key_material(secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
+fn protect_key_material(fingerprint: &str, secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
+    let _ = fingerprint;
     let protected = yusuo_platform::protect_user_secret(secret_payload).map_err(|error| {
         CoreError::Validation(format!("Windows DPAPI 保护保险箱私钥失败：{error}"))
     })?;
@@ -1628,8 +1637,21 @@ fn protect_key_material(secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
     Ok(file_bytes)
 }
 
-#[cfg(not(windows))]
-fn protect_key_material(secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
+#[cfg(target_os = "android")]
+fn protect_key_material(fingerprint: &str, secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
+    // SECURITY: 每个 KEM 密钥指纹对应独立 Android Keystore 别名（yusuo_v1_vault_kem_<fingerprint>）；
+    // Keystore 不可用时必须失败关闭，绝不回退为 0600 明文私钥文件。
+    let secret_name = vault_key_material_secret_name(fingerprint);
+    let protected = yusuo_platform::protect_named_user_secret(&secret_name, secret_payload)
+        .map_err(|error| {
+            CoreError::Validation(format!("Android Keystore 保护保险箱私钥失败：{error}"))
+        })?;
+    Ok(android_key_material_file_bytes(&protected))
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn protect_key_material(fingerprint: &str, secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
+    let _ = fingerprint;
     let mut file_bytes = Vec::with_capacity(KEYSTORE_FILE_MAGIC.len() + secret_payload.len());
     file_bytes.extend_from_slice(KEYSTORE_FILE_MAGIC);
     file_bytes.extend_from_slice(secret_payload);
@@ -1637,7 +1659,8 @@ fn protect_key_material(secret_payload: &[u8]) -> CoreResult<Vec<u8>> {
 }
 
 #[cfg(windows)]
-fn unprotect_key_material(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+fn unprotect_key_material(fingerprint: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let _ = fingerprint;
     if file_bytes.starts_with(KEYSTORE_FILE_MAGIC) {
         return Err(vault_format_error(
             "保险箱私钥文件未受 Windows DPAPI 保护，拒绝使用",
@@ -1654,8 +1677,22 @@ fn unprotect_key_material(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
     Ok(Zeroizing::new(plaintext))
 }
 
-#[cfg(not(windows))]
-fn unprotect_key_material(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+#[cfg(target_os = "android")]
+fn unprotect_key_material(fingerprint: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let protected = android_key_material_payload(file_bytes)?;
+    let secret_name = vault_key_material_secret_name(fingerprint);
+    let plaintext =
+        yusuo_platform::unprotect_named_user_secret(&secret_name, protected).map_err(|error| {
+            CoreError::Validation(format!(
+                "Android Keystore 解封保险箱私钥失败（密钥不可用、文件损坏或被篡改）：{error}"
+            ))
+        })?;
+    Ok(Zeroizing::new(plaintext))
+}
+
+#[cfg(not(any(windows, target_os = "android")))]
+fn unprotect_key_material(fingerprint: &str, file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
+    let _ = fingerprint;
     if file_bytes.starts_with(KEYSTORE_DPAPI_MAGIC) {
         return Err(vault_format_error(
             "当前平台不支持 Windows DPAPI 保险箱私钥文件",
@@ -1665,6 +1702,47 @@ fn unprotect_key_material(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>> {
         .strip_prefix(KEYSTORE_FILE_MAGIC)
         .ok_or_else(|| vault_format_error("保险箱私钥文件头无效"))?;
     Ok(Zeroizing::new(plaintext.to_vec()))
+}
+
+/// Android Keystore 中保险箱 KEM 私钥的逻辑名称；指纹已由调用方规范化，且为公开值。
+#[cfg(any(target_os = "android", test))]
+fn vault_key_material_secret_name(fingerprint: &str) -> String {
+    format!("vault_kem_{fingerprint}")
+}
+
+/// 把 Android Keystore 返回的版本化密文块封装为带 Android 魔数的保险箱私钥文件字节。
+#[cfg(any(target_os = "android", test))]
+fn android_key_material_file_bytes(protected: &[u8]) -> Vec<u8> {
+    let mut file_bytes = Vec::with_capacity(KEYSTORE_ANDROID_MAGIC.len() + protected.len());
+    file_bytes.extend_from_slice(KEYSTORE_ANDROID_MAGIC);
+    file_bytes.extend_from_slice(protected);
+    file_bytes
+}
+
+/// Android 加载策略：只接受 Android Keystore 魔数，明确拒绝 0600 明文回退与 Windows DPAPI 文件。
+///
+/// 该纯格式策略在主机测试中同样编译并受测，确保 Android 不会把其他平台的保护格式误当作 KEM 私钥。
+#[cfg(any(target_os = "android", test))]
+fn android_key_material_payload(file_bytes: &[u8]) -> CoreResult<&[u8]> {
+    if file_bytes.starts_with(KEYSTORE_FILE_MAGIC) {
+        return Err(vault_format_error(
+            "Android 上拒绝使用未受 Android Keystore 保护的 0600 明文保险箱私钥文件",
+        ));
+    }
+    if file_bytes.starts_with(KEYSTORE_DPAPI_MAGIC) {
+        return Err(vault_format_error(
+            "Android 不支持 Windows DPAPI 保险箱私钥文件",
+        ));
+    }
+    let payload = file_bytes
+        .strip_prefix(KEYSTORE_ANDROID_MAGIC)
+        .ok_or_else(|| {
+            vault_format_error("保险箱私钥文件头无效（期望 Android Keystore 保护格式）")
+        })?;
+    if payload.is_empty() {
+        return Err(vault_format_error("Android Keystore 密文负载为空"));
+    }
+    Ok(payload)
 }
 
 #[cfg(all(test, unix))]

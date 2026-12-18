@@ -25,15 +25,8 @@ PLATFORM_PATTERNS: dict[str, tuple[re.Pattern[str], ...]] = {
         re.compile(r"\.(msi|exe)$", re.IGNORECASE),
         re.compile(r"(win|windows).*\.(zip|msix|7z)$", re.IGNORECASE),
     ),
-    "macos": (
-        re.compile(r"\.(dmg|pkg)$", re.IGNORECASE),
-        re.compile(r"(mac|macos|darwin|osx).*\.(zip|tar\.gz)$", re.IGNORECASE),
-    ),
     "android": (
         re.compile(r"\.(apk|aab)$", re.IGNORECASE),
-    ),
-    "ios": (
-        re.compile(r"\.ipa$", re.IGNORECASE),
     ),
 }
 
@@ -101,9 +94,7 @@ def build_manifest(repo: str, token: str | None, mirror_base_url: str | None) ->
         tag_name = str(rel_data.get("tag_name") or "")
         platforms: dict[str, dict[str, Any] | None] = {
             "windows": None,
-            "macos": None,
             "android": None,
-            "ios": None,
         }
         assets_list: list[dict[str, Any]] = []
         checksum_asset: dict[str, Any] | None = None
@@ -165,7 +156,7 @@ def build_manifest(repo: str, token: str | None, mirror_base_url: str | None) ->
             "body": f"已同步最新 Git 标签 {latest['name']}（commit {latest['commit_sha']}），对应安装包将在 GitHub Release 构建完成后自动挂出。",
             "checksum_asset": None,
             "recent_tags": recent_tags,
-            "platforms": {"windows": None, "macos": None, "android": None, "ios": None},
+            "platforms": {"windows": None, "android": None},
             "assets": [],
         }
 
@@ -186,10 +177,10 @@ def build_manifest(repo: str, token: str | None, mirror_base_url: str | None) ->
         "prerelease": False,
         "html_url": f"{base_html}/releases",
         "tags_url": f"{base_html}/tags",
-        "body": "仓库尚未发布带安装包的正式 Tag。推送首个版本标签（例如 v0.1.0）并在 GitHub 发布 Release 后，页面会自动同步展示各端安装包与更新说明。",
+        "body": "仓库尚未发布带安装包的正式 Tag。推送首个版本标签（例如 v1.0.0）并在 GitHub 发布 Release 后，页面会自动同步展示 Windows 与 Android 安装包与更新说明。",
         "checksum_asset": None,
         "recent_tags": [],
-        "platforms": {"windows": None, "macos": None, "android": None, "ios": None},
+        "platforms": {"windows": None, "android": None},
         "assets": [],
     }
 

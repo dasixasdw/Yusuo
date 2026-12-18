@@ -35,7 +35,7 @@ class Settings(BaseSettings):
 
     env: AppEnv = Field(default="development", description="运行环境标识")
     log_level: LogLevel = Field(default="INFO", description="全局结构化日志级别")
-    app_version: str = Field(default="0.1.0", description="当前构建版本或短 Git SHA")
+    app_version: str = Field(default="1.0.0", description="当前构建版本或短 Git SHA")
 
     database_url: str = Field(
         default="postgresql+asyncpg://yusuo:yusuo@127.0.0.1:5432/yusuo",
