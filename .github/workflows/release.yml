@@ -1,0 +1,364 @@
+name: Release Build & Publish (Windows + Android)
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "目标发布 Tag（如 v1.1.2；留空则使用当前 ref 名）"
+        required: false
+        type: string
+
+permissions:
+  contents: write
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-windows:
+    name: Windows x64 NSIS Installer
+    runs-on: windows-latest
+    outputs:
+      signed: ${{ steps.sign-mode.outputs.signed }}
+      artifact_name: ${{ steps.prepare.outputs.artifact_name }}
+      sha256: ${{ steps.prepare.outputs.sha256 }}
+      size_bytes: ${{ steps.prepare.outputs.size_bytes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+
+      - name: Install frontend dependencies
+        working-directory: apps/client
+        run: pnpm install --frozen-lockfile
+
+      - name: Detect Windows signing configuration
+        id: sign-mode
+        shell: pwsh
+        env:
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+        run: |
+          $hasAzure = [bool]($env:AZURE_SIGNING_ENDPOINT -and $env:AZURE_SIGNING_ACCOUNT -and $env:AZURE_SIGNING_PROFILE)
+          $hasCustom = [bool]($env:WINDOWS_SIGN_COMMAND)
+          if ($hasAzure -or $hasCustom) {
+            "signed=true" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "use_azure=$($hasAzure.ToString().ToLower())" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "Windows formal code signing ENABLED (azure=$hasAzure, custom=$hasCustom)"
+          } else {
+            "signed=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            "use_azure=false" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+            Write-Host "::warning::Windows signing secrets not configured; building UNSIGNED NSIS installer."
+          }
+
+      - name: Install trusted-signing-cli (Azure Trusted Signing)
+        if: steps.sign-mode.outputs.use_azure == 'true'
+        shell: pwsh
+        run: cargo install trusted-signing-cli --locked
+
+      - name: Build Windows x64 NSIS installer
+        working-directory: apps/client
+        shell: pwsh
+        env:
+          AZURE_TENANT_ID: ${{ secrets.AZURE_TENANT_ID }}
+          AZURE_CLIENT_ID: ${{ secrets.AZURE_CLIENT_ID }}
+          AZURE_CLIENT_SECRET: ${{ secrets.AZURE_CLIENT_SECRET }}
+          AZURE_SIGNING_ENDPOINT: ${{ secrets.AZURE_SIGNING_ENDPOINT }}
+          AZURE_SIGNING_ACCOUNT: ${{ secrets.AZURE_SIGNING_ACCOUNT }}
+          AZURE_SIGNING_PROFILE: ${{ secrets.AZURE_SIGNING_PROFILE }}
+          WINDOWS_SIGN_COMMAND: ${{ secrets.WINDOWS_SIGN_COMMAND }}
+          WINDOWS_TIMESTAMP_URL: ${{ secrets.WINDOWS_TIMESTAMP_URL }}
+        run: |
+          if ("${{ steps.sign-mode.outputs.signed }}" -eq "true") {
+            $signCfg = '{"bundle":{"windows":{"signCommand":"pwsh -NoProfile -File ../../../scripts/sign_windows.ps1 %1"}}}'
+            pnpm exec tauri build --bundles nsis --ci --config $signCfg
+          } else {
+            pnpm exec tauri build --bundles nsis --ci
+          }
+
+      - name: Verify installer and compute SHA-256
+        id: prepare
+        shell: pwsh
+        run: |
+          $exe = Get-ChildItem -Path "target/release/bundle/nsis" -Filter "*-setup.exe" | Select-Object -First 1
+          if (-not $exe) { throw "NSIS installer not found under target/release/bundle/nsis" }
+          if ("${{ steps.sign-mode.outputs.signed }}" -eq "true") {
+            $sig = Get-AuthenticodeSignature -FilePath $exe.FullName
+            if ($sig.Status -ne "Valid") {
+              throw "Expected Valid Authenticode signature on $($exe.Name), got $($sig.Status)"
+            }
+          }
+          New-Item -ItemType Directory -Force -Path "release-assets" | Out-Null
+          $dest = Join-Path "release-assets" $exe.Name
+          Copy-Item -LiteralPath $exe.FullName -Destination $dest -Force
+          $hash = (Get-FileHash -Algorithm SHA256 -LiteralPath $dest).Hash.ToLowerInvariant()
+          "artifact_name=$($exe.Name)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "sha256=$hash" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          "size_bytes=$($exe.Length)" | Out-File -FilePath $env:GITHUB_OUTPUT -Append -Encoding utf8
+          Write-Host "Prepared $($exe.Name) ($($exe.Length)B) SHA256=$hash"
+
+      - name: Upload Windows release artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-windows
+          path: release-assets/*
+
+  build-android:
+    name: Android arm64 APK / AAB
+    runs-on: ubuntu-latest
+    outputs:
+      signed: ${{ steps.sign-mode.outputs.signed }}
+      apk_name: ${{ steps.prepare.outputs.apk_name }}
+      apk_sha256: ${{ steps.prepare.outputs.apk_sha256 }}
+      apk_size_bytes: ${{ steps.prepare.outputs.apk_size_bytes }}
+      aab_name: ${{ steps.prepare.outputs.aab_name }}
+      aab_sha256: ${{ steps.prepare.outputs.aab_sha256 }}
+      aab_size_bytes: ${{ steps.prepare.outputs.aab_size_bytes }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v4
+        with:
+          distribution: temurin
+          java-version: "17"
+
+      - name: Set up Android SDK
+        uses: android-actions/setup-android@v4
+
+      - name: Install Android SDK components + NDK 27
+        shell: bash
+        run: |
+          set -euo pipefail
+          yes | sdkmanager --licenses > /dev/null || true
+          for attempt in 1 2 3; do
+            if sdkmanager "platforms;android-37.0" "build-tools;36.0.0" "build-tools;37.0.0" "platform-tools" "ndk;27.0.12077973"; then
+              break
+            fi
+            rm -rf "$ANDROID_HOME/.temp"
+            if [ "$attempt" -eq 3 ]; then exit 1; fi
+            sleep 10
+          done
+
+      - name: Configure Android NDK toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          NDK_ROOT="$ANDROID_HOME/ndk/27.0.12077973"
+          TOOLCHAIN_BIN="$NDK_ROOT/toolchains/llvm/prebuilt/linux-x86_64/bin"
+          echo "ANDROID_NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "NDK_HOME=$NDK_ROOT" >> "$GITHUB_ENV"
+          echo "$TOOLCHAIN_BIN" >> "$GITHUB_PATH"
+          echo "CC_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android27-clang" >> "$GITHUB_ENV"
+          echo "CXX_aarch64_linux_android=$TOOLCHAIN_BIN/aarch64-linux-android27-clang++" >> "$GITHUB_ENV"
+          echo "AR_aarch64_linux_android=$TOOLCHAIN_BIN/llvm-ar" >> "$GITHUB_ENV"
+          echo "CARGO_TARGET_AARCH64_LINUX_ANDROID_LINKER=$TOOLCHAIN_BIN/aarch64-linux-android27-clang" >> "$GITHUB_ENV"
+
+      - name: Install Rust Android target
+        run: rustup target add aarch64-linux-android
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v4
+        with:
+          version: 10
+
+      - name: Set up Node.js 22
+        uses: actions/setup-node@v4
+        with:
+          node-version: 22
+          cache: pnpm
+          cache-dependency-path: apps/client/pnpm-lock.yaml
+
+      - name: Install frontend dependencies & build dist
+        working-directory: apps/client
+        run: |
+          pnpm install --frozen-lockfile
+          pnpm run build
+
+      - name: Detect Android release keystore secrets
+        id: sign-mode
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_BASE64: ${{ secrets.ANDROID_KEYSTORE_BASE64 }}
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -n "$ANDROID_KEYSTORE_BASE64" ] && [ -n "$ANDROID_KEYSTORE_PASSWORD" ] && [ -n "$ANDROID_KEY_ALIAS" ] && [ -n "$ANDROID_KEY_PASSWORD" ]; then
+            KEYSTORE_FILE="$RUNNER_TEMP/yusuo-release.jks"
+            printf '%s' "$ANDROID_KEYSTORE_BASE64" | base64 -d > "$KEYSTORE_FILE"
+            chmod 600 "$KEYSTORE_FILE"
+            echo "ANDROID_KEYSTORE_PATH=$KEYSTORE_FILE" >> "$GITHUB_ENV"
+            echo "signed=true" >> "$GITHUB_OUTPUT"
+            echo "Android formal release signing ENABLED"
+          else
+            echo "signed=false" >> "$GITHUB_OUTPUT"
+            echo "::warning::Android release keystore secrets not configured; building DEBUG preview APK."
+          fi
+
+      - name: Build Android APK / AAB (arm64)
+        working-directory: apps/client
+        shell: bash
+        env:
+          ANDROID_KEYSTORE_PASSWORD: ${{ secrets.ANDROID_KEYSTORE_PASSWORD }}
+          ANDROID_KEY_ALIAS: ${{ secrets.ANDROID_KEY_ALIAS }}
+          ANDROID_KEY_PASSWORD: ${{ secrets.ANDROID_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ "${{ steps.sign-mode.outputs.signed }}" = "true" ]; then
+            pnpm exec tauri android build --apk --aab --target aarch64
+          else
+            pnpm exec tauri android build --debug --target aarch64
+          fi
+
+      - name: Verify Android signature and prepare artifacts
+        id: prepare
+        shell: bash
+        run: |
+          set -euo pipefail
+          VERSION=$(node -p "require('./apps/client/package.json').version")
+          mkdir -p release-assets
+          OUT_DIR="apps/client/src-tauri/gen/android/app/build/outputs"
+          if [ "${{ steps.sign-mode.outputs.signed }}" = "true" ]; then
+            APK_SRC=$(find "$OUT_DIR/apk" -type f -name "*-release*.apk" ! -name "*unsigned*" | head -n 1)
+            if [ -z "$APK_SRC" ]; then
+              echo "Signed release APK not found under $OUT_DIR/apk" >&2
+              find "$OUT_DIR/apk" -type f >&2 || true
+              exit 1
+            fi
+            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify --verbose "$APK_SRC"
+            APK_NAME="Yusuo_${VERSION}_android-arm64-release.apk"
+            cp "$APK_SRC" "release-assets/$APK_NAME"
+
+            AAB_SRC=$(find "$OUT_DIR/bundle" -type f -name "*.aab" | head -n 1 || true)
+            if [ -n "$AAB_SRC" ]; then
+              AAB_NAME="Yusuo_${VERSION}_android-arm64-release.aab"
+              cp "$AAB_SRC" "release-assets/$AAB_NAME"
+              AAB_SHA=$(sha256sum "release-assets/$AAB_NAME" | awk '{print $1}')
+              AAB_SIZE=$(stat -c%s "release-assets/$AAB_NAME")
+              echo "aab_name=$AAB_NAME" >> "$GITHUB_OUTPUT"
+              echo "aab_sha256=$AAB_SHA" >> "$GITHUB_OUTPUT"
+              echo "aab_size_bytes=$AAB_SIZE" >> "$GITHUB_OUTPUT"
+            fi
+          else
+            APK_SRC=$(find "$OUT_DIR/apk" -type f -name "*universal*debug*.apk" | head -n 1)
+            if [ -z "$APK_SRC" ]; then
+              APK_SRC=$(find "$OUT_DIR/apk" -type f -name "*.apk" | head -n 1)
+            fi
+            APK_NAME="Yusuo_${VERSION}_android-universal-debug.apk"
+            cp "$APK_SRC" "release-assets/$APK_NAME"
+          fi
+          APK_SHA=$(sha256sum "release-assets/$APK_NAME" | awk '{print $1}')
+          APK_SIZE=$(stat -c%s "release-assets/$APK_NAME")
+          echo "apk_name=$APK_NAME" >> "$GITHUB_OUTPUT"
+          echo "apk_sha256=$APK_SHA" >> "$GITHUB_OUTPUT"
+          echo "apk_size_bytes=$APK_SIZE" >> "$GITHUB_OUTPUT"
+
+      - name: Cleanup temporary keystore
+        if: always()
+        shell: bash
+        run: rm -f "$RUNNER_TEMP/yusuo-release.jks"
+
+      - name: Upload Android release artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: release-android
+          path: release-assets/*
+
+  publish-release:
+    name: Publish GitHub Release & SHA256SUMS
+    runs-on: ubuntu-latest
+    needs: [build-windows, build-android]
+    steps:
+      - name: Download all built artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS and release notes
+        id: meta
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ inputs.tag || github.ref_name }}"
+          WIN_SIGNED="${{ needs.build-windows.outputs.signed }}"
+          ANDROID_SIGNED="${{ needs.build-android.outputs.signed }}"
+          WIN_NAME="${{ needs.build-windows.outputs.artifact_name }}"
+          WIN_SHA="${{ needs.build-windows.outputs.sha256 }}"
+          WIN_SIZE="${{ needs.build-windows.outputs.size_bytes }}"
+          APK_NAME="${{ needs.build-android.outputs.apk_name }}"
+          APK_SHA="${{ needs.build-android.outputs.apk_sha256 }}"
+          APK_SIZE="${{ needs.build-android.outputs.apk_size_bytes }}"
+          AAB_NAME="${{ needs.build-android.outputs.aab_name }}"
+          AAB_SHA="${{ needs.build-android.outputs.aab_sha256 }}"
+          AAB_SIZE="${{ needs.build-android.outputs.aab_size_bytes }}"
+
+          (cd dist-all && sha256sum * > SHA256SUMS)
+          cat dist-all/SHA256SUMS
+
+          if [ "$WIN_SIGNED" = "true" ] && [ "$ANDROID_SIGNED" = "true" ]; then
+            TITLE="Yusuo ${TAG}"
+            BANNER="> **正式签名发行版**：Windows NSIS 安装包已通过 Authenticode 校验（Valid），Android release 包已通过 apksigner 校验。"
+          elif [ "$ANDROID_SIGNED" = "true" ]; then
+            TITLE="Yusuo ${TAG}（Android 正式签名 / Windows 未签名）"
+            BANNER="> **部分签名发行**：Android release APK/AAB 已正式签名并通过 apksigner 校验；Windows NSIS 安装包当前尚未配置代码签名凭证（未签名）。"
+          elif [ "$WIN_SIGNED" = "true" ]; then
+            TITLE="Yusuo ${TAG}（Windows 正式签名 / Android 预览）"
+            BANNER="> **部分签名发行**：Windows NSIS 安装包已正式签名；Android 附件为 debug 预览包。"
+          else
+            TITLE="Yusuo ${TAG}（未签名预览）"
+            BANNER="> **未签名预览发布**：Windows 与 Android 签名 Secrets 均未配置，附件为未签名 Windows 安装包与 Android debug 预览包。"
+          fi
+
+          {
+            echo "# 语梭 Yusuo ${TAG}"
+            echo ""
+            echo "${BANNER}"
+            echo ""
+            echo "## 下载与校验"
+            echo ""
+            echo "| 平台 | 附件 | 大小 | SHA-256 |"
+            echo "| :--- | :--- | :--- | :--- |"
+            echo "| Windows 10/11 x64 | \`${WIN_NAME}\` | ${WIN_SIZE} B | \`${WIN_SHA}\` |"
+            echo "| Android | \`${APK_NAME}\` | ${APK_SIZE} B | \`${APK_SHA}\` |"
+            if [ -n "$AAB_NAME" ]; then
+              echo "| Android (Play Bundle) | \`${AAB_NAME}\` | ${AAB_SIZE} B | \`${AAB_SHA}\` |"
+            fi
+            echo ""
+            echo "\`SHA256SUMS\` 同时作为附件提供，建议安装前核验校验和。"
+          } > release-notes.md
+
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "title=$TITLE" >> "$GITHUB_OUTPUT"
+
+      - name: Create or update GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.meta.outputs.tag }}
+          name: ${{ steps.meta.outputs.title }}
+          body_path: release-notes.md
+          prerelease: false
+          files: dist-all/*

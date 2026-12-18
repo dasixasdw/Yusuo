@@ -38,6 +38,10 @@
     ],
     "android": {
       "minSdkVersion": 24
+    },
+    "windows": {
+      "digestAlgorithm": "sha256",
+      "timestampUrl": "http://timestamp.digicert.com"
     }
   }
 }

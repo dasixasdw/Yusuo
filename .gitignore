@@ -27,6 +27,11 @@ apps/client/src-tauri/gen/schemas/
 *.pem
 *.key
 *.crt
+*.jks
+*.keystore
+*.p12
+*.pfx
+keystore.properties
 
 # OS / IDE
 .DS_Store

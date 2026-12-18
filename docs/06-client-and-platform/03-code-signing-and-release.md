@@ -1,0 +1,75 @@
+# 06-03 代码签名与自动化发布流水线配置指南
+
+本仓库已内置全自动签名发布流水线 [`.github/workflows/release.yml`](../../.github/workflows/release.yml)、Android 正式发布签名配置 [`build.gradle.kts`](../../apps/client/src-tauri/gen/android/app/build.gradle.kts) 与 Windows Authenticode 签名钩子 [`scripts/sign_windows.ps1`](../../scripts/sign_windows.ps1)。
+
+> **安全原则**：所有签名私钥与口令均通过 GitHub Actions **Secrets**（或本地 gitignore 的 `keystore.properties`）注入，**绝不入库**；缺少凭证时流水线会如实产出未签名/debug 预览包并在 Release 正文明确标注，绝不以未签名包冒充正式签名版。
+
+---
+
+## 一、配置 Android 正式发布签名（零成本）
+
+### 1. 生成发布 Keystore（仅执行一次，务必离线备份）
+
+```powershell
+keytool -genkeypair -v `
+  -keystore yusuo-release.jks `
+  -alias yusuo-release `
+  -keyalg RSA -keysize 4096 -validity 10000
+```
+
+### 2. 导出为 Base64 并写入 GitHub Repository Secrets
+
+```powershell
+[Convert]::ToBase64String([IO.File]::ReadAllBytes(".\yusuo-release.jks")) | Set-Clipboard
+```
+
+在 GitHub 仓库 **Settings → Secrets and variables → Actions** 中新增以下 4 个 Secrets：
+
+| Secret 名称 | 说明 |
+| :--- | :--- |
+| `ANDROID_KEYSTORE_BASE64` | 上一步剪贴板中的 `.jks` 单行 Base64 字符串 |
+| `ANDROID_KEYSTORE_PASSWORD` | Keystore 存储口令 |
+| `ANDROID_KEY_ALIAS` | 密钥别名（如 `yusuo-release`） |
+| `ANDROID_KEY_PASSWORD` | 密钥口令 |
+
+配置完成后，推送 `v*` 标签时 `release.yml` 会自动产出并通过 `apksigner verify --verbose` 校验：
+- `Yusuo_<ver>_android-arm64-release.apk`（v1–v4 全方案签名）
+- `Yusuo_<ver>_android-arm64-release.aab`（Play Store / 应用商店包）
+
+*(本地如需打包签名版，可在 `apps/client/src-tauri/gen/android/keystore.properties` 中写入 `storeFile` / `storePassword` / `keyAlias` / `keyPassword`，该文件已被 `.gitignore` 忽略。)*
+
+---
+
+## 二、配置 Windows Authenticode 正式代码签名
+
+`scripts/sign_windows.ps1` 支持两种模式，任选其一填入 GitHub Secrets 即可自动生效，并在签名后强制校验 `Get-AuthenticodeSignature == Valid`：
+
+### 方案 A：Azure Trusted Signing（推荐）
+
+| Secret 名称 | 说明 |
+| :--- | :--- |
+| `AZURE_TENANT_ID` | Azure Entra ID 租户 ID |
+| `AZURE_CLIENT_ID` | 服务主体 App ID |
+| `AZURE_CLIENT_SECRET` | 服务主体密钥 |
+| `AZURE_SIGNING_ENDPOINT` | Trusted Signing 区域端点（如 `https://eus.codesigning.azure.net/`） |
+| `AZURE_SIGNING_ACCOUNT` | Trusted Signing 账户名 |
+| `AZURE_SIGNING_PROFILE` | 证书配置文件名 |
+| `WINDOWS_TIMESTAMP_URL` | 可选，默认 `http://timestamp.acs.microsoft.com` |
+
+### 方案 B：自定义 `WINDOWS_SIGN_COMMAND`（云 HSM / DigiCert KeyLocker / SSL.com eSigner）
+
+仅需在 GitHub Secrets 中配置：
+- `WINDOWS_SIGN_COMMAND`：完整签名命令行模板，使用 `%1` 作为待签名文件占位符（如 `signtool sign /fd sha256 /tr http://timestamp.digicert.com /td sha256 %1`）。
+
+---
+
+## 三、触发自动化发布
+
+```powershell
+# 1. 更新各包版本号并提交推送 main
+# 2. 打 Annotated Tag 并推送，自动触发 release.yml 构建、签名、生成 SHA256SUMS 并发布 Release
+git tag -a v1.1.2 -m "Yusuo V1.1.2"
+git push origin v1.1.2
+```
+
+发布完成后，现有的 `sync-site-release.yml` 会自动抓取新 Release 资产与校验和，同步更新官网 `apps/site/data/latest-release.json`。
