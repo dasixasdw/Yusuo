@@ -8,6 +8,7 @@
 from __future__ import annotations
 
 import asyncio
+import re
 import secrets
 import time
 import uuid
@@ -15,6 +16,44 @@ from dataclasses import dataclass
 
 PTY_TICKET_TTL_SECONDS = 30
 ALLOWED_PTY_MODES = ("shell", "pair", "watch")
+
+
+def build_pty_docker_args(container_id: str, mode: str, session: str) -> list[str]:
+    """构造真实 PTY 的 Docker exec 参数，使用容器内 ``script`` 分配终端。
+
+    WHY: API 进程由 systemd/uvicorn 启动时 stdin 不是 TTY，``docker exec -t`` 会直接
+    返回 "the input device is not a TTY" 并关闭 WebSocket。改为不带 ``-t`` 的
+    ``docker exec -i``，由容器内 util-linux ``script`` 创建真正的 PTY 并全双工桥接。
+
+    SECURITY: 会话名仅允许字母数字下划线连字符；避免将用户输入注入 shell 命令。
+    """
+    if not container_id.strip():
+        raise ValueError("container_id 不能为空")
+    if not re.fullmatch(r"[A-Za-z0-9_-]{1,32}", session):
+        raise ValueError("无效的 tmux 会话名")
+    if mode == "shell":
+        inner = "exec bash -l"
+    elif mode == "pair":
+        inner = f"exec tmux new-session -A -s {session}"
+    elif mode == "watch":
+        inner = f"exec tmux attach -r -t {session}"
+    else:
+        raise ValueError("不支持的 PTY 模式")
+    return [
+        "exec",
+        "-i",
+        "-e",
+        "TERM=xterm-256color",
+        "--user",
+        "1000:1000",
+        "--workdir",
+        "/workspace",
+        container_id,
+        "/usr/bin/script",
+        "-qefc",
+        inner,
+        "/dev/null",
+    ]
 
 
 @dataclass(frozen=True)

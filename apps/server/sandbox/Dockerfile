@@ -25,6 +25,7 @@ RUN apt-get update \
         ripgrep \
         jq \
         tmux \
+        util-linux \
         nodejs \
         npm \
         zstd \

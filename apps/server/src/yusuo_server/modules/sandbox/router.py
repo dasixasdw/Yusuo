@@ -35,7 +35,7 @@ from yusuo_server.modules.auth.dependencies import (
 )
 from yusuo_server.modules.auth.service import AuthService
 from yusuo_server.modules.sandbox.models import GroupSandbox
-from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore
+from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore, build_pty_docker_args
 from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunner
 from yusuo_server.modules.sandbox.schemas import (
     SandboxAdminListResponse,
@@ -436,7 +436,7 @@ async def sandbox_reset(
 async def sandbox_pty_websocket(
     websocket: WebSocket, group_id: uuid.UUID, ticket: str = Query(default="")
 ) -> None:
-    """全双工 PTY/tmux 终端桥（二进制帧 ↔ docker exec TTY 进程 stdin/stdout）。"""
+    """全双工 PTY/tmux 终端桥（二进制帧 ↔ 容器内 script 分配的真实 PTY）。"""
     app = websocket.app
     store = getattr(app.state, "sandbox_pty_store", None)
     record = await store.consume(ticket) if store is not None and ticket else None
@@ -464,27 +464,14 @@ async def sandbox_pty_websocket(
     except Exception:
         await websocket.close(code=1011, reason="sandbox_start_failed")
         return
-    if record.mode == "shell":
-        inner = "exec bash -l"
-    elif record.mode == "pair":
-        inner = f"exec tmux new-session -A -s {record.session}"
-    else:
-        inner = f"exec tmux attach -r -t {record.session}"
+    if not container_id:
+        await websocket.close(code=1011, reason="sandbox_start_failed")
+        return
     await websocket.accept()
     try:
         process = await asyncio.create_subprocess_exec(
             "docker",
-            "exec",
-            "-i",
-            "-t",
-            "--user",
-            "1000:1000",
-            "--workdir",
-            "/workspace",
-            container_id,
-            "/bin/bash",
-            "-lc",
-            inner,
+            *build_pty_docker_args(container_id, record.mode, record.session),
             stdin=asyncio.subprocess.PIPE,
             stdout=asyncio.subprocess.PIPE,
             stderr=asyncio.subprocess.STDOUT,
@@ -514,7 +501,7 @@ async def sandbox_pty_websocket(
                 try:
                     parsed = json.loads(text)
                     if isinstance(parsed, dict) and parsed.get("type") == "resize":
-                        continue  # Docker CLI TTY 暂不支持动态 resize；保留协议兼容
+                        continue  # script 分配的容器 PTY 暂未接入动态 resize；保留协议兼容
                 except ValueError:
                     pass
                 data = text.encode()

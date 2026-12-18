@@ -15,6 +15,7 @@ from yusuo_server.modules.sandbox.preflight import (
     PreflightInputs,
     evaluate_sandbox_preflight,
 )
+from yusuo_server.modules.sandbox.pty import build_pty_docker_args
 from yusuo_server.modules.sandbox.runner import (
     BLOCKED_EGRESS_CIDRS,
     build_container_name,
@@ -170,3 +171,20 @@ def test_interactive_commands_are_detected() -> None:
     assert is_interactive_command("ls -la") is False
     assert is_interactive_command("echo vim") is False
     assert is_interactive_command("   ") is False
+
+
+def test_pty_uses_container_script_allocator_not_docker_cli_tty() -> None:
+    """API stdin 非 TTY 时 docker exec -t 会立即失败；必须由容器内 script 分配真 PTY。"""
+    shell = build_pty_docker_args("container-id", "shell", "main")
+    assert shell[:3] == ["exec", "-i", "-e"]
+    assert "-t" not in shell and "--tty" not in shell
+    assert "TERM=xterm-256color" in shell and shell[-4] == "/usr/bin/script"
+    assert shell[-3] == "-qefc" and shell[-2] == "exec bash -l" and shell[-1] == "/dev/null"
+    pair = build_pty_docker_args("container-id", "pair", "pair_dev_1")
+    assert pair[-2] == "exec tmux new-session -A -s pair_dev_1"
+    watch = build_pty_docker_args("container-id", "watch", "pair_dev_1")
+    assert watch[-2] == "exec tmux attach -r -t pair_dev_1"
+    with pytest.raises(ValueError):
+        build_pty_docker_args("container-id", "pair", "bad;rm -rf /")
+    with pytest.raises(ValueError):
+        build_pty_docker_args("container-id", "invalid", "main")
