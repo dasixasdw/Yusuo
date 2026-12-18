@@ -7,18 +7,24 @@
 
 from __future__ import annotations
 
+import asyncio
+import json
 import uuid
+from contextlib import suppress
 from typing import Annotated
 
-from fastapi import APIRouter, Depends, Query, Request, Response
+from fastapi import APIRouter, Depends, Query, Request, Response, WebSocket, WebSocketDisconnect
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from yusuo_server.core.db import get_db_session
+from yusuo_server.core.errors import AppError, ErrorCode
 from yusuo_server.modules.auth.dependencies import (
     AuthContext,
     require_active_auth,
     require_super_admin,
 )
+from yusuo_server.modules.sandbox.models import GroupSandbox
+from yusuo_server.modules.sandbox.pty import SandboxPtyTicketStore
 from yusuo_server.modules.sandbox.runner import DockerSandboxRunner, SandboxRunner
 from yusuo_server.modules.sandbox.schemas import (
     SandboxAdminListResponse,
@@ -29,6 +35,8 @@ from yusuo_server.modules.sandbox.schemas import (
     SandboxFileUploadRequest,
     SandboxFileUploadResponse,
     SandboxPreflightResponse,
+    SandboxPtyTicketRequest,
+    SandboxPtyTicketResponse,
     SandboxStatusResponse,
 )
 from yusuo_server.modules.sandbox.service import SandboxService
@@ -220,3 +228,145 @@ async def admin_force_stop_sandbox(
 ) -> SandboxStatusResponse:
     """超管：立即强制停止容器并暂停该群沙箱（suspended）。"""
     return await service.admin_force_stop(group_id)
+
+
+def _pty_store(request: Request) -> SandboxPtyTicketStore:
+    store = getattr(request.app.state, "sandbox_pty_store", None)
+    if store is None:
+        store = SandboxPtyTicketStore()
+        request.app.state.sandbox_pty_store = store
+    return store
+
+
+@router.post(
+    "/v1/groups/{group_id}/sandbox/pty-ticket",
+    response_model=SandboxPtyTicketResponse,
+)
+async def sandbox_pty_ticket(
+    group_id: uuid.UUID,
+    payload: SandboxPtyTicketRequest,
+    request: Request,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[SandboxService, Depends(get_sandbox_service)],
+) -> SandboxPtyTicketResponse:
+    """签发 30 秒一次性 PTY/tmux 隧道票据。"""
+    await service.authorize_pty(group_id, auth.user.id, payload.mode)
+    ticket, ttl = await _pty_store(request).issue(
+        group_id=group_id, user_id=auth.user.id, mode=payload.mode, session=payload.session
+    )
+    return SandboxPtyTicketResponse(
+        ticket=ticket,
+        expires_in_seconds=ttl,
+        websocket_path=f"/v1/groups/{group_id}/sandbox/pty",
+        mode=payload.mode,
+        session=payload.session,
+    )
+
+
+@router.websocket("/v1/groups/{group_id}/sandbox/pty")
+async def sandbox_pty_websocket(
+    websocket: WebSocket, group_id: uuid.UUID, ticket: str = Query(default="")
+) -> None:
+    """全双工 PTY/tmux 终端桥（二进制帧 ↔ docker exec TTY 进程 stdin/stdout）。"""
+    app = websocket.app
+    store = getattr(app.state, "sandbox_pty_store", None)
+    record = await store.consume(ticket) if store is not None and ticket else None
+    if record is None or record.group_id != group_id:
+        await websocket.close(code=4401, reason="invalid_or_expired_ticket")
+        return
+    runner = getattr(app.state, "sandbox_runner", None) or DockerSandboxRunner()
+    container_id: str | None = None
+    try:
+        async with app.state.session_factory() as session:
+            service = SandboxService(
+                session=session,
+                settings=app.state.settings,
+                storage_gateway=app.state.storage_gateway,
+                runner=runner,
+            )
+            await service.authorize_pty(group_id, record.user_id, record.mode)
+            sandbox = await session.get(GroupSandbox, group_id)
+            if sandbox is None:
+                raise AppError(code=ErrorCode.NOT_FOUND, message="沙箱不存在", status_code=404)
+            container_id = await service._ensure_running(sandbox)
+    except AppError as exc:
+        await websocket.close(code=4403, reason=exc.code.value[:100])
+        return
+    except Exception:
+        await websocket.close(code=1011, reason="sandbox_start_failed")
+        return
+    if record.mode == "shell":
+        inner = "exec bash -l"
+    elif record.mode == "pair":
+        inner = f"exec tmux new-session -A -s {record.session}"
+    else:
+        inner = f"exec tmux attach -r -t {record.session}"
+    await websocket.accept()
+    try:
+        process = await asyncio.create_subprocess_exec(
+            "docker",
+            "exec",
+            "-i",
+            "-t",
+            "--user",
+            "1000:1000",
+            "--workdir",
+            "/workspace",
+            container_id,
+            "/bin/bash",
+            "-lc",
+            inner,
+            stdin=asyncio.subprocess.PIPE,
+            stdout=asyncio.subprocess.PIPE,
+            stderr=asyncio.subprocess.STDOUT,
+        )
+    except Exception:
+        await websocket.close(code=1011, reason="pty_spawn_failed")
+        return
+
+    async def _pump_stdout() -> None:
+        while process.stdout is not None:
+            chunk = await process.stdout.read(4096)
+            if not chunk:
+                return
+            await websocket.send_bytes(chunk)
+
+    pump_task = asyncio.create_task(_pump_stdout())
+    try:
+        while True:
+            message = await websocket.receive()
+            if message["type"] == "websocket.disconnect":
+                break
+            data = message.get("bytes")
+            if data is None:
+                text = message.get("text")
+                if text is None:
+                    continue
+                try:
+                    parsed = json.loads(text)
+                    if isinstance(parsed, dict) and parsed.get("type") == "resize":
+                        continue  # Docker CLI TTY 暂不支持动态 resize；保留协议兼容
+                except ValueError:
+                    pass
+                data = text.encode()
+            if process.stdin is not None:
+                process.stdin.write(data)
+                await process.stdin.drain()
+    except WebSocketDisconnect:
+        pass
+    except Exception:
+        pass
+    finally:
+        pump_task.cancel()
+        with suppress(BaseException):
+            await pump_task
+        if process.stdin is not None:
+            with suppress(Exception):
+                process.stdin.close()
+        if process.returncode is None:
+            with suppress(Exception):
+                process.terminate()
+            with suppress(Exception):
+                await asyncio.wait_for(process.wait(), timeout=3)
+        with suppress(Exception):
+            await websocket.close()

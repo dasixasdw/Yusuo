@@ -116,3 +116,20 @@ class SandboxAdminListResponse(BaseModel):
     """超管沙箱列表响应。"""
 
     items: list[SandboxStatusResponse]
+
+
+class SandboxPtyTicketRequest(BaseModel):
+    """申请 30 秒一次性 PTY/tmux 终端隧道票据。"""
+
+    mode: str = Field(default="shell", pattern="^(shell|pair|watch)$")
+    session: str = Field(default="main", pattern="^[A-Za-z0-9_-]{1,32}$")
+
+
+class SandboxPtyTicketResponse(BaseModel):
+    """PTY 票据响应（客户端据 websocket_path 连接 WSS）。"""
+
+    ticket: str
+    expires_in_seconds: int
+    websocket_path: str
+    mode: str
+    session: str

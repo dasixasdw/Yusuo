@@ -3849,6 +3849,59 @@
         "title": "SandboxPreflightResponse",
         "type": "object"
       },
+      "SandboxPtyTicketRequest": {
+        "description": "申请 30 秒一次性 PTY/tmux 终端隧道票据。",
+        "properties": {
+          "mode": {
+            "default": "shell",
+            "pattern": "^(shell|pair|watch)$",
+            "title": "Mode",
+            "type": "string"
+          },
+          "session": {
+            "default": "main",
+            "pattern": "^[A-Za-z0-9_-]{1,32}$",
+            "title": "Session",
+            "type": "string"
+          }
+        },
+        "title": "SandboxPtyTicketRequest",
+        "type": "object"
+      },
+      "SandboxPtyTicketResponse": {
+        "description": "PTY 票据响应（客户端据 websocket_path 连接 WSS）。",
+        "properties": {
+          "expires_in_seconds": {
+            "title": "Expires In Seconds",
+            "type": "integer"
+          },
+          "mode": {
+            "title": "Mode",
+            "type": "string"
+          },
+          "session": {
+            "title": "Session",
+            "type": "string"
+          },
+          "ticket": {
+            "title": "Ticket",
+            "type": "string"
+          },
+          "websocket_path": {
+            "title": "Websocket Path",
+            "type": "string"
+          }
+        },
+        "required": [
+          "ticket",
+          "expires_in_seconds",
+          "websocket_path",
+          "mode",
+          "session"
+        ],
+        "title": "SandboxPtyTicketResponse",
+        "type": "object"
+      },
       "SandboxStatusResponse": {
         "description": "群组沙箱状态、5 GB 配额与运行容器摘要。",
         "properties": {
@@ -9797,6 +9850,76 @@
           }
         },
         "summary": "Sandbox Preflight",
+        "tags": [
+          "sandbox"
+        ]
+      }
+    },
+    "/v1/groups/{group_id}/sandbox/pty-ticket": {
+      "post": {
+        "description": "签发 30 秒一次性 PTY/tmux 隧道票据。",
+        "operationId": "sandbox_pty_ticket_v1_groups__group_id__sandbox_pty_ticket_post",
+        "parameters": [
+          {
+            "in": "path",
+            "name": "group_id",
+            "required": true,
+            "schema": {
+              "format": "uuid",
+              "title": "Group Id",
+              "type": "string"
+            }
+          },
+          {
+            "in": "header",
+            "name": "Authorization",
+            "required": false,
+            "schema": {
+              "anyOf": [
+                {
+                  "type": "string"
+                },
+                {
+                  "type": "null"
+                }
+              ],
+              "title": "Authorization"
+            }
+          }
+        ],
+        "requestBody": {
+          "content": {
+            "application/json": {
+              "schema": {
+                "$ref": "#/components/schemas/SandboxPtyTicketRequest"
+              }
+            }
+          },
+          "required": true
+        },
+        "responses": {
+          "200": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/SandboxPtyTicketResponse"
+                }
+              }
+            },
+            "description": "Successful Response"
+          },
+          "422": {
+            "content": {
+              "application/json": {
+                "schema": {
+                  "$ref": "#/components/schemas/HTTPValidationError"
+                }
+              }
+            },
+            "description": "Validation Error"
+          }
+        },
+        "summary": "Sandbox Pty Ticket",
         "tags": [
           "sandbox"
         ]

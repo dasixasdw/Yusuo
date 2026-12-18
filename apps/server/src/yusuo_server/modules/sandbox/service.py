@@ -575,6 +575,23 @@ class SandboxService:
 
     # -------------------- 超级管理员沙箱治理 --------------------
 
+    async def authorize_pty(self, group_id: uuid.UUID, user_id: uuid.UUID, mode: str) -> None:
+        """校验 PTY 模式权限：shell/pair 需要 exec 权限，watch 仅需群成员且沙箱已开启。"""
+        _, member = await self._load_group_and_member(group_id, user_id)
+        if mode in ("shell", "pair"):
+            is_manager = member.role in (MemberRole.OWNER.value, MemberRole.ADMIN.value)
+            if not is_manager and member.sandbox_perms != "exec":
+                raise AppError(
+                    code=ErrorCode.FORBIDDEN,
+                    message="需要该群的沙箱 exec 权限才能使用交互式终端",
+                    status_code=403,
+                )
+        record = await self._session.get(GroupSandbox, group_id)
+        if record is None or record.status == SandboxStatus.DISABLED.value:
+            raise AppError(
+                code=ErrorCode.NOT_FOUND, message="该群尚未开启远程沙箱", status_code=404
+            )
+
     async def admin_list(self) -> SandboxAdminListResponse:
         """超管列出全部群组沙箱状态。"""
         records = (
