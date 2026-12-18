@@ -14,6 +14,7 @@
 from __future__ import annotations
 
 import asyncio
+import base64
 import os
 import posixpath
 import shlex
@@ -316,6 +317,13 @@ class DockerSandboxRunner:
     async def run(self, *, group_id: str, image_tag: str = SANDBOX_BASE_IMAGE) -> str:
         """创建并启动隔离容器，返回容器 ID（失败抛出 SandboxRunnerError）。"""
         await self._run_host_setup("prepare", group_id)
+        # 清理异常退出后遗留的同名容器，避免 docker run 名称冲突导致沙箱无法恢复。
+        try:
+            await self._invoke(
+                ["rm", "-f", build_container_name(group_id)], timeout_seconds=20
+            )
+        except SandboxRunnerError:
+            pass
         args = build_docker_run_args(
             group_id=group_id,
             image_tag=image_tag,
@@ -441,13 +449,16 @@ class DockerSandboxRunner:
         return sorted(entries, key=lambda item: (not item.is_dir, item.name))
 
     async def put_file(self, container_id: str, target_path: str, data: bytes) -> None:
-        """经 stdin 将字节写入容器工作区文件（不经宿主机共享目录，避免路径逃逸）。"""
+        """把字节写入容器工作区文件。
+
+        WHY: 不使用 ``docker exec -i`` 的 stdin 管道（在部分 Docker CLI 版本上会等待 EOF 挂起），
+        改为按 96 KiB Base64 分块作为参数传给容器内 ``base64 -d`` 追加写入。
+        """
         if not target_path.startswith(f"{SANDBOX_WORKSPACE_ROOT}/"):
             raise SandboxRunnerError("工作区目标路径越界")
         code, _, stderr = await self._invoke(
             [
                 "exec",
-                "-i",
                 "--user",
                 "1000:1000",
                 "--workdir",
@@ -455,16 +466,41 @@ class DockerSandboxRunner:
                 container_id,
                 "/bin/sh",
                 "-c",
-                'mkdir -p "$(dirname "$1")" && cat > "$1"',
+                'mkdir -p "$(dirname "$1")" && : > "$1"',
                 "sh",
                 target_path,
             ],
-            timeout_seconds=30,
-            input_bytes=data,
+            timeout_seconds=20,
         )
         if code != 0:
             reason = stderr[:200].decode("utf-8", errors="replace").strip()
             raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
+        if not data:
+            return
+        encoded = base64.b64encode(data).decode("ascii")
+        chunk_size = 96 * 1024  # 必须为 4 的倍数，保证每块可独立 base64 解码
+        for offset in range(0, len(encoded), chunk_size):
+            chunk = encoded[offset : offset + chunk_size]
+            append_code, _, append_err = await self._invoke(
+                [
+                    "exec",
+                    "--user",
+                    "1000:1000",
+                    "--workdir",
+                    SANDBOX_WORKSPACE_ROOT,
+                    container_id,
+                    "/bin/sh",
+                    "-c",
+                    'printf %s "$1" | base64 -d >> "$2"',
+                    "sh",
+                    chunk,
+                    target_path,
+                ],
+                timeout_seconds=20,
+            )
+            if append_code != 0:
+                reason = append_err[:200].decode("utf-8", errors="replace").strip()
+                raise SandboxRunnerError(f"写入工作区文件失败：{reason}")
 
     async def read_file(self, container_id: str, target_path: str) -> bytes:
         """读取工作区文件原始字节。"""
