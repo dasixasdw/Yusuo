@@ -222,6 +222,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 ### 2. 自动化验证
 
 - Rust workspace 全量测试：**31 passed**（core **24**、CLI **4**、client **3**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 全通过。
+- GitHub Actions：[Client & Rust Core CI run 50268687387](https://github.com/dasixasdw/Yusuo/actions/runs/50268687387) **success**（提交 `4de9650`：Linux fmt/strict Clippy/mobile check/Rust 全量测试与前端构建）。Mobile CI run 50268687122 在本记录更新时仍在等待 runner，未据此虚报已通过；本地 Android/iOS 交叉编译仍以后续实际 CI 结果为准。
 - 新增能力令牌相关 6 个 Rust 测试：离线往返、Ed25519/ML-DSA 两半签名位篡改、claims 篡改、错签发者/kid、过期边界 59,999/60,000ms、scope/TTL/client_id 白名单、所有权主体语义、SQLite 未到生效/到期/幂等撤销；Axum 真实路由覆盖 REST 精确 scope、MCP 工具拒绝且无发送副作用、不能越权签发/撤销/读审计/SSE、撤销后下一次请求 401、重启后旧令牌 401、旧 Owner 令牌继续可用。
 - 额外以真实独立 `yusuo serve --headless` 进程和自定义隔离 `server.json` 端到端冒烟（不触碰既有用户运行文件）：CLI 签发 `chat:read,files:read` 成功；离线 `capability verify` 返回 `valid=true`；带能力令牌 `GET /v1/conversations` 200 / `GET /v1/system/status` 403 `AUTH_FORBIDDEN_SCOPE` / 自签发 403 / `/mcp tools/list` 200；Owner CLI 撤销后再请求 401；事后离线验签仍只能报告签名/时间窗有效并明确未检查撤销（符合边界）。测试进程与自定义临时发现文件已清理。
 
@@ -254,6 +255,7 @@ YUSUO-PROOF-SIGNER-V1|role|user_id|device_id|digest_hex
 - 新增 `tests/test_stage9_e2ee_guards.py`：新建 E2EE 群 503；直接构造历史 E2EE 行后文本与 `/terminal` 均 503、无消息/无命令副作用；遗留 RUNNING 沙箱 records 的 enable/files/exec 全部 409；最终消息数 0、容器 ID 未改变。
 - 更新原 SSRF 测试：E2EE 群创建被 503 拒绝且外发 URL 计数不增加。
 - 服务端全量：**48 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**。
+- GitHub Actions：[Server CI run 50269041372](https://github.com/dasixasdw/Yusuo/actions/runs/50269041372) **success**（提交 `ca0ccf9`：Ruff/basedpyright/pytest 与 Dockerfile 构建）。
 
 ### 3. 边界
 
