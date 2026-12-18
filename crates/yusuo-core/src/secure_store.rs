@@ -13,6 +13,8 @@ use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 use aws_lc_rs::rand;
+#[cfg(not(windows))]
+use sha2::{Digest, Sha256};
 use uuid::Uuid;
 use zeroize::Zeroizing;
 
@@ -313,9 +315,13 @@ fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
 
 #[cfg(not(windows))]
 fn protect_secret_payload(secret: &[u8]) -> CoreResult<Vec<u8>> {
-    let mut file_bytes = Vec::with_capacity(SECRET_FILE_MAGIC.len() + secret.len());
+    let digest = Sha256::digest(secret);
+    let mut file_bytes = Vec::with_capacity(SECRET_FILE_MAGIC.len() + secret.len() + digest.len());
     file_bytes.extend_from_slice(SECRET_FILE_MAGIC);
     file_bytes.extend_from_slice(secret);
+    // 非 Windows 0600 回退无法提供密钥化认证；追加未密钥 SHA-256 以检测意外截断/位翻转。
+    // 能改写该文件的同用户攻击者仍可重算校验和，不能据此宣称抗恶意篡改（安全区边界）。
+    file_bytes.extend_from_slice(&digest);
     Ok(file_bytes)
 }
 
@@ -343,7 +349,17 @@ fn unprotect_secret_payload(file_bytes: &[u8]) -> CoreResult<Zeroizing<Vec<u8>>>
     let secret = file_bytes
         .strip_prefix(SECRET_FILE_MAGIC)
         .ok_or_else(|| secret_error("机密文件头无效"))?;
-    Ok(Zeroizing::new(secret.to_vec()))
+    if secret.len() <= 32 {
+        return Err(secret_error("机密文件长度无效或已截断"));
+    }
+    let (payload, expected_digest) = secret.split_at(secret.len() - 32);
+    let actual_digest = Sha256::digest(payload);
+    if actual_digest.as_slice() != expected_digest {
+        return Err(secret_error(
+            "机密文件完整性校验失败（文件损坏或被未受支持的方式修改）",
+        ));
+    }
+    Ok(Zeroizing::new(payload.to_vec()))
 }
 
 #[cfg(test)]

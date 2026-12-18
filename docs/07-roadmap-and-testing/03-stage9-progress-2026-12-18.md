@@ -517,7 +517,7 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 #### 1.6 设备身份真实密钥与安全区持久化
 
 - `crypto.rs` 增加 `HybridSigningKey::generate_with_seed()`（64B：Ed25519 32B || ML-DSA-65 32B，OS CSPRNG）与 `from_seed_bytes()`；种子由 `Zeroizing` 持有。
-- 新增 `crates/yusuo-core/src/secure_store.rs`：`<data_dir>/secrets/<name>.secret`，Windows 当前用户 DPAPI（应用熵域、释放前零化）；非 Windows 0600/0700 + `lstat` 属主/权限/非 symlink 校验 + `geteuid`；原子暂存发布与跨进程锁；损坏/权限异常/格式不符失败关闭，不静默降级。
+- 新增 `crates/yusuo-core/src/secure_store.rs`：`<data_dir>/secrets/<name>.secret`，Windows 当前用户 DPAPI（应用熵域、释放前零化）；非 Windows 0600/0700 + `lstat` 属主/权限/非 symlink 校验 + `geteuid`，并追加**未密钥 SHA-256 完整性校验**以检测意外截断/位翻转（同用户可重写文件的恶意篡改不在此校验的防护范围）。原子暂存发布与跨进程锁；损坏/权限异常/格式不符失败关闭，不静默降级。
 - `YusuoCore::ensure_device_identity` 不再是结构占位：
   - 真实密钥种子存入 `SecureSecretStore`（`device_identity_v1`），设备身份配置为 `identity_version=2`，包含真实 Ed25519/ML-DSA-65 公钥、`key_protection`。
   - `device_id` 由混合公钥指纹通过带域分离 SHA-256 确定性派生为 UUIDv7 形状；首次并发启动得到同一身份，且不会出现同 device_id 换公钥导致服务端拒绝。
@@ -534,7 +534,7 @@ yusuo --json vault decrypt .\secret.yvlt --envelope .\bob-envelope.json `
 
 #### 2.1 自动化门禁
 
-- Rust workspace：**63 passed**（core **53**、CLI **6**、client **3**、platform **1**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 通过；Android NDK 27 `cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过。
+- Rust workspace：**63 passed**（core **53**、CLI **6**、client **3**、platform **1**）；`cargo fmt --check`、严格 `cargo clippy --workspace --all-targets --offline -- -D warnings`、`cargo check -p yusuo-core --no-default-features` 通过；Android NDK 27 `cargo clippy -p yusuo-core --lib --tests --target aarch64-linux-android -- -D warnings` 通过。WSL Ubuntu 上单独运行 `cargo test -p yusuo-core --features desktop-api` 为 **55 passed**（比 Windows 多 2 个 `cfg(unix)` 测试：Vault 与安全存储权限回退）。
 - 新增测试：`secure_store` 4 个（幂等/损坏失败关闭/并发同一种子/非法名称长度，其中 Unix 权限回退 1 个仅 Linux 运行）；设备身份真实性与缺失种子/配置篡改/旧占位迁移；`vault_trust` 11 个（签名/全字段篡改/索引列篡改/TOFU/物理核验/变更冲突/吊销/选择排序）；`vault_flow` 2 个（服务端缺席设备本地撤销/禁止再选；冲突整批预检不部分写入与显式接受重核验）；能力签发跨重启保留；本地 API 11 路由授权矩阵；DPAPI 测试延续。
 - 服务端：**51 passed**；Ruff lint/format 通过；basedpyright strict **0 errors / 0 warnings**；Alembic `0009` upgrade→downgrade→upgrade 通过。
 - 前端：`pnpm run build` 通过（TypeScript + Vite；CSS 58.28 kB、JS 213.51 kB）。
@@ -566,7 +566,7 @@ cargo run -p yusuo-cli --example stage9_vault_cloud_smoke --offline -- <server_u
 
 ### 3. 仍存在的边界（不得宣称完整 Stage 9）
 
-- **平台安全区仍不完整**：Windows 为当前用户 DPAPI（非 TPM、非硬件不可导出密钥，不隔离同 OS 用户恶意进程）；Linux/macOS/iOS/Android 为经权限/属主校验的 0600 软件文件回退，**不是 Keychain / Secure Enclave / Android Keystore**。`ensure_device_identity` 与能力签发种子尚未使用 TPM/Keychain；同用户可写 `secrets/` 或 `vault/keys/` 的恶意进程不在威胁模型内。
+- **平台安全区仍不完整**：Windows 为当前用户 DPAPI（非 TPM、非硬件不可导出密钥，不隔离同 OS 用户恶意进程）；Linux/macOS/iOS/Android 为经权限/属主校验的 0600 软件文件回退，**不是 Keychain / Secure Enclave / Android Keystore**；其 SHA-256 完整性校验可发现意外损坏，但不能抵抗可写该文件的同用户攻击者重算校验和。`ensure_device_identity` 与能力签发种子尚未使用 TPM/Keychain；同用户可写 `secrets/` 或 `vault/keys/` 的恶意进程不在威胁模型内。
 - **设备身份只完成密钥与签名接入**：真实设备密钥已用于 Vault 公钥包；无密码设备挑战登录/静默续期、二维码背书链、高危操作二次签名与设备吊销广播尚未接入；旧版占位设备在服务端可能残留旧记录；无设备密钥轮换/迁移仪式。
 - **Vault 分享是单接收设备**：`vault_share_file` 默认选择一位对端设备并生成一个接收方信封；没有向同一用户多设备扇出、跨设备恢复/导出、密钥轮换 UI。`peer_cache` 物理核验是用户确认的本地标志，没有二维码生成/扫码自动核验；首次信任仍依赖服务端设备登记与用户核对指纹。设备吊销/移除仅在显式 `vault_refresh_peer_keys` 时对账并本地置 `revoked`；若从未刷新，旧缓存仍可能被选中（无后台 24h 自动刷新），因此分享前应刷新并检查 `revoked` 状态。
 - **服务端目录信任边界**：服务端验证签名者公钥匹配该用户已登记设备，但客户端首次拉取仍依赖服务端给出的用户↔设备映射；TOFU 锁定后变更需显式重新核验。未做跨设备背书链验证。
