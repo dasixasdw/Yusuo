@@ -19,6 +19,7 @@ import os
 import posixpath
 import shlex
 import time
+from contextlib import suppress
 from dataclasses import dataclass
 from typing import Protocol
 
@@ -318,12 +319,10 @@ class DockerSandboxRunner:
         """创建并启动隔离容器，返回容器 ID（失败抛出 SandboxRunnerError）。"""
         await self._run_host_setup("prepare", group_id)
         # 清理异常退出后遗留的同名容器，避免 docker run 名称冲突导致沙箱无法恢复。
-        try:
+        with suppress(SandboxRunnerError):
             await self._invoke(
                 ["rm", "-f", build_container_name(group_id)], timeout_seconds=20
             )
-        except SandboxRunnerError:
-            pass
         args = build_docker_run_args(
             group_id=group_id,
             image_tag=image_tag,
