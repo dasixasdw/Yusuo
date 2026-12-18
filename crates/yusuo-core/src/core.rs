@@ -21,13 +21,15 @@ use crate::error::{CoreError, CoreResult};
 use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
     LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
-    PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult, UserProfile,
-    DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
+    PlatformKind, QuantumFingerprintView, SearchHit, SearchQuery, SecurityPanelStatus,
+    SystemStatus, TlsBenchmarkChannelResult, TlsHandshakeBenchmarkResult, TlsProbeResult,
+    TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES, MAX_CHAT_ATTACHMENT_BYTES,
+    MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 use crate::secure_store::SecureSecretStore;
 use crate::storage::lru_cache::MediaLruCache;
 use crate::storage::sqlite::LocalStore;
-use crate::sync::client::CloudApiClient;
+use crate::sync::client::{tls_group_matches_profile, CloudApiClient};
 
 /// Core 初始化配置。
 #[derive(Debug, Clone)]
@@ -535,6 +537,18 @@ impl YusuoCore {
             .cloud
             .password_login(username, password, device)
             .await?;
+        let active_profile = self.store.get_tls_profile()?;
+        if !tls_group_matches_profile(active_profile, &result.negotiated_tls_group) {
+            return Err(CoreError::CloudApi {
+                status: 495,
+                code: "TLS_GROUP_MISMATCH".to_string(),
+                message: format!(
+                    "服务端协商组 ({}) 与当前所选模式 ({}) 不符，已阻断静默降级登录",
+                    result.negotiated_tls_group,
+                    active_profile.as_str()
+                ),
+            });
+        }
         let user = &result.user;
         let user_id = user
             .get("id")
@@ -872,6 +886,7 @@ impl YusuoCore {
             .map(|g| g.access_token.is_some())
             .unwrap_or(false);
         self.clear_active_session();
+        self.cloud.reset_negotiated_tls_group();
         self.emit_local_event(
             "tls.profile_changed",
             json!({
@@ -884,6 +899,229 @@ impl YusuoCore {
             tls_profile: target,
             relogin_required: was_logged_in,
             local_data_preserved: true,
+        })
+    }
+
+    /// 探测目标 TLS 端点的连通性与协商组（3 秒超时，失败返回 `TLS_PORT_BLOCKED` 或 `TLS_GROUP_MISMATCH`）。
+    pub async fn probe_tls_endpoint(
+        &self,
+        endpoint: Option<&str>,
+        target: TlsProfile,
+    ) -> TlsProbeResult {
+        let resolved = endpoint
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| match target {
+                TlsProfile::StandardMlKem => self.cloud.base_url(),
+                TlsProfile::ExperimentalPolarLac => {
+                    default_experimental_endpoint(&self.cloud.base_url())
+                }
+            });
+        self.cloud.probe_tls_endpoint(&resolved, target).await
+    }
+
+    /// 并行对 `:443` 标准通道与 `:8443` 实验通道执行 N 次冷握手对比测速（默认 5 轮，上限 10 轮）。
+    pub async fn benchmark_tls_handshakes(
+        &self,
+        standard_url: Option<&str>,
+        experimental_url: Option<&str>,
+        rounds: usize,
+    ) -> TlsHandshakeBenchmarkResult {
+        let rounds = rounds.clamp(1, 10);
+        let std_endpoint = standard_url
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| self.cloud.base_url());
+        let exp_endpoint = experimental_url
+            .map(str::trim)
+            .filter(|v| !v.is_empty())
+            .map(ToString::to_string)
+            .unwrap_or_else(|| default_experimental_endpoint(&std_endpoint));
+
+        let run_channel = |endpoint: String, profile: TlsProfile| async move {
+            let mut samples_ms = Vec::with_capacity(rounds);
+            let mut last_group = "unknown".to_string();
+            let mut last_overhead = 0_u32;
+            let mut last_error: Option<String> = None;
+
+            for _ in 0..rounds {
+                let probe = self.cloud.probe_tls_endpoint(&endpoint, profile).await;
+                last_group = probe.negotiated_tls_group;
+                if probe.key_exchange_overhead_bytes > 0 {
+                    last_overhead = probe.key_exchange_overhead_bytes;
+                }
+                if probe.ok {
+                    samples_ms.push(probe.latency_ms);
+                } else {
+                    last_error = probe.error_code;
+                }
+            }
+
+            let succeeded = samples_ms.len();
+            let avg_ms = if succeeded > 0 {
+                let sum: f64 = samples_ms.iter().sum();
+                Some(((sum / succeeded as f64) * 100.0).round() / 100.0)
+            } else {
+                None
+            };
+            let min_ms = samples_ms.iter().copied().reduce(f64::min);
+            let max_ms = samples_ms.iter().copied().reduce(f64::max);
+
+            TlsBenchmarkChannelResult {
+                profile,
+                endpoint,
+                rounds,
+                succeeded,
+                avg_ms,
+                min_ms,
+                max_ms,
+                negotiated_tls_group: last_group,
+                key_exchange_overhead_bytes: last_overhead,
+                error_code: if succeeded == 0 { last_error } else { None },
+                samples_ms,
+            }
+        };
+
+        let (standard, experimental) = tokio::join!(
+            run_channel(std_endpoint, TlsProfile::StandardMlKem),
+            run_channel(exp_endpoint, TlsProfile::ExperimentalPolarLac)
+        );
+        TlsHandshakeBenchmarkResult {
+            measured_at: Utc::now().to_rfc3339(),
+            standard,
+            experimental,
+        }
+    }
+
+    /// 返回功能 #3 实时密码安全面板快照（通路、协商组、本机混合身份指纹、硬件保护方式与对端核验统计）。
+    pub fn security_panel_status(&self) -> CoreResult<SecurityPanelStatus> {
+        let status = self.system_status()?;
+        let identity = self.ensure_device_identity()?;
+        let device_id = identity
+            .get("device_id")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        let ed25519_pub = identity
+            .get("ed25519_pub")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let mldsa65_pub = identity
+            .get("mldsa65_pub")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let key_protection = identity
+            .get("key_protection")
+            .and_then(Value::as_str)
+            .unwrap_or_else(|| self.secure_secrets.protection_mode())
+            .to_string();
+
+        let ed25519_fingerprint = hex_sha256_bytes(ed25519_pub.as_bytes());
+        let mldsa65_fingerprint = hex_sha256_bytes(mldsa65_pub.as_bytes());
+        let vault_kem_fingerprint = crate::vault::VaultKeyStore::for_data_dir(&self.data_dir)
+            .current_public_key()
+            .ok()
+            .flatten()
+            .map(|pk| pk.fingerprint_sha256_hex());
+        let peers = crate::vault_trust::list_cached_peer_keys(&self.store).unwrap_or_default();
+        let total_peer_count = peers.len();
+        let verified_peer_count = peers
+            .iter()
+            .filter(|peer| peer.physically_verified && !peer.revoked)
+            .count();
+
+        let transport_path = if status.logged_in {
+            "server_relay".to_string()
+        } else {
+            "offline".to_string()
+        };
+        let tls_group_verified =
+            tls_group_matches_profile(status.tls_profile, &status.negotiated_tls_group);
+
+        Ok(SecurityPanelStatus {
+            transport_path,
+            tls_profile: status.tls_profile,
+            negotiated_tls_group: status.negotiated_tls_group,
+            tls_group_verified,
+            device_id,
+            ed25519_fingerprint,
+            mldsa65_fingerprint,
+            key_protection,
+            vault_kem_fingerprint,
+            verified_peer_count,
+            total_peer_count,
+            server_url: status.server_url,
+        })
+    }
+
+    /// 计算与指定对端设备的确定性「抗量子安全纹」（对称 SHA-256 摘要 + 6×5 数字校验码 + 粒子晶格种子）。
+    pub fn compute_quantum_fingerprint(
+        &self,
+        peer_user_id: &str,
+        peer_device_id: &str,
+    ) -> CoreResult<QuantumFingerprintView> {
+        let local_identity = self.ensure_device_identity()?;
+        let local_mldsa = local_identity
+            .get("mldsa65_pub")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let local_kem = crate::vault::VaultKeyStore::for_data_dir(&self.data_dir)
+            .ensure_current_key()?
+            .fingerprint_sha256_hex();
+        let local_material = format!("{local_mldsa}|{local_kem}");
+
+        let peer = crate::vault_trust::list_cached_peer_keys(&self.store)?
+            .into_iter()
+            .find(|item| {
+                item.peer_user_id.eq_ignore_ascii_case(peer_user_id)
+                    && item.peer_device_id.eq_ignore_ascii_case(peer_device_id)
+            })
+            .ok_or_else(|| {
+                CoreError::NotFound(format!(
+                    "本地 peer_cache 未找到对端设备 {peer_user_id}/{peer_device_id}，请先刷新对端公钥目录"
+                ))
+            })?;
+        let peer_material = format!("{}|{}", peer.mldsa65_pub_b64, peer.kem_fingerprint_sha256);
+
+        let (first, second) = if local_material <= peer_material {
+            (local_material, peer_material)
+        } else {
+            (peer_material, local_material)
+        };
+        let mut hasher = Sha256::new();
+        hasher.update(b"YUSUO-QUANTUM-FINGERPRINT-V1|");
+        hasher.update(first.as_bytes());
+        hasher.update(b"|");
+        hasher.update(second.as_bytes());
+        let digest = hasher.finalize();
+        let digest_hex = digest
+            .iter()
+            .map(|b| format!("{b:02x}"))
+            .collect::<String>();
+
+        let mut numeric_groups = Vec::with_capacity(6);
+        for index in 0..6 {
+            let offset = index * 4;
+            let raw = u32::from_be_bytes([
+                digest[offset],
+                digest[offset + 1],
+                digest[offset + 2],
+                digest[offset + 3],
+            ]);
+            numeric_groups.push(format!("{:05}", raw % 100_000));
+        }
+        let lattice_seed = digest[24..32].to_vec();
+
+        Ok(QuantumFingerprintView {
+            peer_user_id: peer.peer_user_id,
+            peer_device_id: peer.peer_device_id,
+            digest_hex,
+            numeric_groups,
+            lattice_seed,
+            physically_verified: peer.physically_verified,
+            key_changed_conflict: peer.revoked,
         })
     }
 
@@ -1833,4 +2071,30 @@ impl YusuoCore {
     pub fn list_local_audit_logs(&self, limit: usize) -> CoreResult<Vec<LocalAuditEntry>> {
         self.store.list_audit_logs(limit)
     }
+}
+
+fn default_experimental_endpoint(standard_url: &str) -> String {
+    let trimmed = standard_url.trim().trim_end_matches('/');
+    if trimmed.contains(":8443") {
+        return trimmed.to_string();
+    }
+    if let Some(rest) = trimmed.strip_prefix("https://") {
+        let host = rest.split('/').next().unwrap_or(rest);
+        let host_no_port = host.split(':').next().unwrap_or(host);
+        if host_no_port == "api.yusuo.online" || host_no_port == "yusuo.online" {
+            return "https://pqc.yusuo.online:8443".to_string();
+        }
+        return format!("https://{host_no_port}:8443");
+    }
+    if let Some(rest) = trimmed.strip_prefix("http://") {
+        let host = rest.split('/').next().unwrap_or(rest);
+        let host_no_port = host.split(':').next().unwrap_or(host);
+        return format!("http://{host_no_port}:8443");
+    }
+    "https://pqc.yusuo.online:8443".to_string()
+}
+
+fn hex_sha256_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    digest.iter().map(|b| format!("{b:02x}")).collect()
 }

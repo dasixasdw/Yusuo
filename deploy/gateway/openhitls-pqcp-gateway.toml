@@ -1,0 +1,28 @@
+# 语梭 Yusuo :8443 实验抗量子 TLS 1.3 网关配置模板（openHiTLS + PQCP）
+# 重要声明:
+#   公开上游 openHiTLS HEAD 尚未注册 Polar-LAC 的 TLS 1.3 NamedGroup。
+#   本配置模板仅供接入带 Polar-LAC TLS 1.3 混合组补丁的 openHiTLS + PQCP 终结器使用；
+#   严禁使用普通 TLS 代理（如 Nginx/Caddy/OpenSSL）冒充 X25519 + Polar-LAC 通道。
+
+[listener]
+bind = "0.0.0.0:8443"
+domain = "pqc.yusuo.online"
+tls_min_version = "1.3"
+# 强制混合密钥交换红线：禁止裸跑纯实验 Polar-LAC
+named_groups = ["X25519PolarLAC"]
+hybrid_required = true
+
+[certificates]
+# 只读共享宿主机 Caddy 自动续期的证书，不维护第二套 ACME 客户端
+cert_file = "/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/api.yusuo.online/api.yusuo.online.crt"
+key_file = "/var/lib/caddy/.local/share/caddy/certificates/acme-v02.api.letsencrypt.org-directory/api.yusuo.online/api.yusuo.online.key"
+watch_inotify = true
+
+[upstream]
+target = "127.0.0.1:8000"
+strip_headers = ["X-Yusuo-TLS-Group", "X-Yusuo-TLS-Cipher"]
+inject_tls_group_header = "X-Yusuo-TLS-Group"
+inject_tls_group_value = "x25519-polarlac"
+inject_tls_cipher_header = "X-Yusuo-TLS-Cipher"
+disable_response_buffering = true
+enable_websocket_upgrade = true

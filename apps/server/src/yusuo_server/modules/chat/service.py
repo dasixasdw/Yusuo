@@ -14,6 +14,8 @@
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import secrets
 import uuid
 from collections.abc import Sequence
@@ -33,6 +35,7 @@ from yusuo_server.modules.chat.models import (
     Conversation,
     ConversationMember,
     ConversationType,
+    E2eeSenderKey,
     Friendship,
     FriendshipStatus,
     GroupInvite,
@@ -60,6 +63,8 @@ from yusuo_server.modules.chat.schemas import (
     CreateGroupInviteRequest,
     DeleteMessagesResponse,
     DissolveGroupRequest,
+    E2eeSenderKeyEnvelopeResponse,
+    E2eeSenderKeyListResponse,
     FavoriteItemResponse,
     FavoriteListResponse,
     FriendListItemResponse,
@@ -86,8 +91,10 @@ from yusuo_server.modules.chat.schemas import (
     UpdateConversationPreferencesRequest,
     UpdateGroupMemberRequest,
     UpdateGroupRequest,
+    UploadE2eeSenderKeysRequest,
 )
 from yusuo_server.modules.realtime.ws_manager import RealtimeHub
+from yusuo_server.modules.sandbox.models import GroupSandbox
 from yusuo_server.modules.sandbox.service import SandboxService, split_terminal_command
 from yusuo_server.modules.storage.models import AttachmentStatus, ChatAttachment
 from yusuo_server.modules.storage.vault_service import revoke_grants_between_users
@@ -253,6 +260,7 @@ class ChatService:
             announcement=conv.announcement,
             owner_id=conv.owner_id,
             e2ee_enabled=conv.e2ee_enabled,
+            e2ee_key_epoch=conv.e2ee_key_epoch,
             join_approval_required=conv.join_approval_required,
             all_muted=conv.all_muted,
             max_members=conv.max_members,
@@ -593,6 +601,7 @@ class ChatService:
             conv = Conversation(
                 type=ConversationType.DIRECT.value,
                 direct_pair_key=pair_key,
+                e2ee_enabled=payload.e2ee_enabled,
                 max_members=2,
             )
             self._session.add(conv)
@@ -621,14 +630,6 @@ class ChatService:
         payload: CreateGroupConversationRequest,
     ) -> ConversationResponse:
         """创建群组会话并原子落盘 sync_events 通知所有初始成员。"""
-        if payload.e2ee_enabled:
-            # SECURITY: 客户端 Sender Keys 协议尚未实现前不得创建标记为 E2EE 的会话，
-            # 否则普通明文消息可能被错误展示为端到端加密。
-            raise AppError(
-                code=ErrorCode.E2EE_PROTOCOL_UNAVAILABLE,
-                message="端到端加密客户端协议尚未交付，暂不能创建 E2EE 群；普通群不受影响",
-                status_code=503,
-            )
         unique_members = [uid for uid in dict.fromkeys(payload.member_ids) if uid != owner_id]
         if unique_members:
             existing_users = list(
@@ -1057,17 +1058,36 @@ class ChatService:
         target_mem.left_at = datetime.now(UTC)
         conv.sync_version += 1
 
+        event_payload: dict[str, Any] = {
+            "conversation_id": str(conv.id),
+            "action": action,
+            "actor_id": str(actor_id),
+            "target_user_id": str(target_user_id),
+            "sync_version": conv.sync_version,
+        }
+        if conv.e2ee_enabled:
+            # SECURITY: E2EE 群成员退群/被移出时递增密钥纪元并吊销离群成员关联的 SenderKey 信封，
+            # 强制剩余成员轮换新 SenderKey 以保障前向/后向安全。
+            conv.e2ee_key_epoch += 1
+            now_utc = datetime.now(UTC)
+            revoke_stmt = select(E2eeSenderKey).where(
+                E2eeSenderKey.conversation_id == conv.id,
+                E2eeSenderKey.revoked_at.is_(None),
+                or_(
+                    E2eeSenderKey.sender_user_id == target_user_id,
+                    E2eeSenderKey.recipient_user_id == target_user_id,
+                ),
+            )
+            for row in (await self._session.execute(revoke_stmt)).scalars().all():
+                row.revoked_at = now_utc
+            event_payload["e2ee_rotate_required"] = True
+            event_payload["e2ee_key_epoch"] = conv.e2ee_key_epoch
+
         events = await self._sync.emit_events(
             user_ids=active_before,
             conversation_id=conv.id,
             event_type="group.member_changed",
-            payload={
-                "conversation_id": str(conv.id),
-                "action": action,
-                "actor_id": str(actor_id),
-                "target_user_id": str(target_user_id),
-                "sync_version": conv.sync_version,
-            },
+            payload=event_payload,
         )
         await self._session.commit()
         await self._hub.push_sync_events(events)
@@ -1460,13 +1480,8 @@ class ChatService:
                 code=ErrorCode.CONFLICT, message="该群组已解散，禁止继续发言", status_code=409
             )
         if conv_preview_check.e2ee_enabled:
-            # SECURITY: E2EE 标记只能承载客户端加密后的密文协议；当前没有该协议，
-            # 必须在审核/预览/终端命令/消息落库之前失败关闭，绝不把调用方 content 当作密文或明文发送。
-            raise AppError(
-                code=ErrorCode.E2EE_PROTOCOL_UNAVAILABLE,
-                message="端到端加密消息协议尚未交付，该 E2EE 会话暂不允许发送任何新消息（不会降级为明文）",
-                status_code=503,
-            )
+            # SECURITY: E2EE 会话只接受客户端加密后的规范密文信封，严禁写入明文或触发 /terminal 沙箱命令。
+            _validate_e2ee_message_envelope(payload.content, conv_type=conv_preview_check.type)
 
         if payload.msg_type == MessageType.TEXT and not (
             payload.content and payload.content.strip()
@@ -1477,7 +1492,9 @@ class ChatService:
 
         terminal_command = (
             split_terminal_command(payload.content)
-            if payload.msg_type == MessageType.TEXT and conv_preview_check.type == "group"
+            if not conv_preview_check.e2ee_enabled
+            and payload.msg_type == MessageType.TEXT
+            and conv_preview_check.type == "group"
             else None
         )
         if terminal_command is not None:
@@ -2172,3 +2189,304 @@ class ChatService:
             raise AppError(code=ErrorCode.NOT_FOUND, message="收藏条目不存在", status_code=404)
         await self._session.delete(fav)
         await self._session.commit()
+
+    async def enable_conversation_e2ee(
+        self,
+        *,
+        actor_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+    ) -> ConversationResponse:
+        """为已有单聊或私密小群开启端到端加密（开启后仅对后续消息生效，且与群组远程沙箱强互斥）。"""
+        conv = await self._session.get(Conversation, conversation_id)
+        if conv is None or conv.dissolved_at is not None:
+            raise AppError(code=ErrorCode.NOT_FOUND, message="会话不存在或已解散", status_code=404)
+        member = await self._get_active_member(conversation_id=conv.id, user_id=actor_id)
+        if conv.type == ConversationType.GROUP.value:
+            if member.role not in {MemberRole.OWNER.value, MemberRole.ADMIN.value}:
+                raise AppError(
+                    code=ErrorCode.FORBIDDEN,
+                    message="仅群主或管理员可为群组开启端到端加密",
+                    status_code=403,
+                )
+            existing_sandbox = await self._session.get(GroupSandbox, conv.id)
+            if existing_sandbox is not None:
+                raise AppError(
+                    code=ErrorCode.SANDBOX_E2EE_CONFLICT,
+                    message="已启用远程沙箱的群组不可开启端到端加密（两者互斥）",
+                    status_code=409,
+                )
+
+        if not conv.e2ee_enabled:
+            conv.e2ee_enabled = True
+            conv.sync_version += 1
+            active_members = await self._get_active_member_ids(conv.id)
+            events = await self._sync.emit_events(
+                user_ids=active_members,
+                conversation_id=conv.id,
+                event_type="conversation.e2ee_enabled",
+                payload={
+                    "conversation_id": str(conv.id),
+                    "actor_id": str(actor_id),
+                    "e2ee_key_epoch": conv.e2ee_key_epoch,
+                    "sync_version": conv.sync_version,
+                },
+            )
+            await self._session.commit()
+            await self._hub.push_sync_events(events)
+            await self._session.refresh(conv)
+        return await self._to_conversation_response(conv, member)
+
+    async def upload_e2ee_sender_keys(
+        self,
+        *,
+        sender_user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        payload: UploadE2eeSenderKeysRequest,
+    ) -> E2eeSenderKeyListResponse:
+        """上传本设备在指定密钥纪元下的群组 SenderKey 混合 KEM 信封批次。"""
+        conv = await self._session.get(Conversation, conversation_id)
+        if conv is None or conv.dissolved_at is not None:
+            raise AppError(code=ErrorCode.NOT_FOUND, message="会话不存在或已解散", status_code=404)
+        if not conv.e2ee_enabled:
+            raise AppError(
+                code=ErrorCode.CONFLICT,
+                message="该会话未开启端到端加密，拒绝写入 SenderKey",
+                status_code=409,
+            )
+        await self._get_active_member(conversation_id=conv.id, user_id=sender_user_id)
+        if payload.key_epoch < conv.e2ee_key_epoch:
+            raise AppError(
+                code=ErrorCode.CONFLICT,
+                message=f"SenderKey 密钥纪元过旧（当前纪元 {conv.e2ee_key_epoch}）",
+                status_code=409,
+            )
+        active_members = set(await self._get_active_member_ids(conv.id))
+        saved_rows: list[E2eeSenderKey] = []
+        notified_users: set[uuid.UUID] = set()
+
+        for item in payload.envelopes:
+            if item.recipient_user_id not in active_members:
+                raise AppError(
+                    code=ErrorCode.FORBIDDEN,
+                    message="SenderKey 接收方不是当前会话的活跃成员",
+                    status_code=403,
+                )
+            _validate_base64_blob(item.envelope_b64, min_bytes=32, field_name="envelope_b64")
+            existing_stmt = select(E2eeSenderKey).where(
+                E2eeSenderKey.conversation_id == conv.id,
+                E2eeSenderKey.sender_device_id == payload.sender_device_id,
+                E2eeSenderKey.recipient_device_id == item.recipient_device_id,
+                E2eeSenderKey.key_epoch == payload.key_epoch,
+            )
+            existing = (await self._session.execute(existing_stmt)).scalar_one_or_none()
+            if existing is None:
+                row = E2eeSenderKey(
+                    conversation_id=conv.id,
+                    sender_user_id=sender_user_id,
+                    sender_device_id=payload.sender_device_id,
+                    recipient_user_id=item.recipient_user_id,
+                    recipient_device_id=item.recipient_device_id,
+                    key_epoch=payload.key_epoch,
+                    envelope_b64=item.envelope_b64,
+                )
+                self._session.add(row)
+                saved_rows.append(row)
+            else:
+                existing.envelope_b64 = item.envelope_b64
+                existing.revoked_at = None
+                saved_rows.append(existing)
+            notified_users.add(item.recipient_user_id)
+
+        await self._session.flush()
+        events = await self._sync.emit_events(
+            user_ids=list(notified_users),
+            conversation_id=conv.id,
+            event_type="e2ee.sender_key_updated",
+            payload={
+                "conversation_id": str(conv.id),
+                "sender_user_id": str(sender_user_id),
+                "sender_device_id": str(payload.sender_device_id),
+                "key_epoch": payload.key_epoch,
+            },
+        )
+        await self._session.commit()
+        await self._hub.push_sync_events(events)
+
+        return E2eeSenderKeyListResponse(
+            conversation_id=conv.id,
+            e2ee_key_epoch=conv.e2ee_key_epoch,
+            items=[
+                E2eeSenderKeyEnvelopeResponse(
+                    id=r.id,
+                    conversation_id=r.conversation_id,
+                    sender_user_id=r.sender_user_id,
+                    sender_device_id=r.sender_device_id,
+                    recipient_user_id=r.recipient_user_id,
+                    recipient_device_id=r.recipient_device_id,
+                    key_epoch=r.key_epoch,
+                    envelope_b64=r.envelope_b64,
+                    created_at=_as_utc(r.created_at),
+                )
+                for r in saved_rows
+            ],
+        )
+
+    async def list_e2ee_sender_keys(
+        self,
+        *,
+        user_id: uuid.UUID,
+        conversation_id: uuid.UUID,
+        recipient_device_id: uuid.UUID | None = None,
+        key_epoch: int | None = None,
+    ) -> E2eeSenderKeyListResponse:
+        """拉取面向当前用户的有效群组 SenderKey 信封。"""
+        conv = await self._session.get(Conversation, conversation_id)
+        if conv is None or conv.dissolved_at is not None:
+            raise AppError(code=ErrorCode.NOT_FOUND, message="会话不存在或已解散", status_code=404)
+        await self._get_active_member(conversation_id=conv.id, user_id=user_id)
+        stmt = (
+            select(E2eeSenderKey)
+            .where(
+                E2eeSenderKey.conversation_id == conv.id,
+                E2eeSenderKey.recipient_user_id == user_id,
+                E2eeSenderKey.revoked_at.is_(None),
+            )
+            .order_by(E2eeSenderKey.key_epoch.desc(), E2eeSenderKey.created_at.desc())
+        )
+        if recipient_device_id is not None:
+            stmt = stmt.where(E2eeSenderKey.recipient_device_id == recipient_device_id)
+        if key_epoch is not None:
+            stmt = stmt.where(E2eeSenderKey.key_epoch == key_epoch)
+        rows = list((await self._session.execute(stmt)).scalars().all())
+        return E2eeSenderKeyListResponse(
+            conversation_id=conv.id,
+            e2ee_key_epoch=conv.e2ee_key_epoch,
+            items=[
+                E2eeSenderKeyEnvelopeResponse(
+                    id=r.id,
+                    conversation_id=r.conversation_id,
+                    sender_user_id=r.sender_user_id,
+                    sender_device_id=r.sender_device_id,
+                    recipient_user_id=r.recipient_user_id,
+                    recipient_device_id=r.recipient_device_id,
+                    key_epoch=r.key_epoch,
+                    envelope_b64=r.envelope_b64,
+                    created_at=_as_utc(r.created_at),
+                )
+                for r in rows
+            ],
+        )
+
+
+def _validate_base64_blob(value: str, *, min_bytes: int, field_name: str) -> bytes:
+    """严格校验标准 Base64 字段并确保字节数不低于下限。"""
+    try:
+        decoded = base64.b64decode(value, validate=True)
+    except Exception as exc:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message=f"E2EE 密文字段 {field_name} 不是合法 Base64",
+            status_code=422,
+        ) from exc
+    if len(decoded) < min_bytes:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message=f"E2EE 密文字段 {field_name} 长度不足",
+            status_code=422,
+        )
+    return decoded
+
+
+def _validate_e2ee_message_envelope(content: str | None, *, conv_type: str) -> None:
+    """强校验 E2EE 会话的消息载荷必须为规范密文信封，绝不允许写入明文或触发终端命令。"""
+    if not content or not content.strip():
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 会话必须发送规范密文信封，禁止空消息或明文",
+            status_code=422,
+        )
+    try:
+        envelope: Any = json.loads(content)
+    except json.JSONDecodeError as exc:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 会话仅接受合法 JSON 密文信封（拒绝明文降级）",
+            status_code=422,
+        ) from exc
+    if not isinstance(envelope, dict):
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 密文信封必须为 JSON 对象",
+            status_code=422,
+        )
+    if envelope.get("v") != 1 or envelope.get("alg") != "AES-256-GCM":
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 密文信封版本或算法不受支持（需 v=1, alg=AES-256-GCM）",
+            status_code=422,
+        )
+    mode = envelope.get("mode")
+    expected_mode = "group" if conv_type == ConversationType.GROUP.value else "dm"
+    if mode != expected_mode:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message=f"E2EE 密文模式不匹配（当前会话要求 mode={expected_mode}）",
+            status_code=422,
+        )
+    sender_device = envelope.get("sender_device_id")
+    if not isinstance(sender_device, str):
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 密文信封缺少 sender_device_id",
+            status_code=422,
+        )
+    try:
+        uuid.UUID(sender_device)
+    except ValueError as exc:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 密文信封的 sender_device_id 不是合法 UUID",
+            status_code=422,
+        ) from exc
+
+    nonce_b64 = envelope.get("nonce_b64")
+    ciphertext_b64 = envelope.get("ciphertext_b64")
+    if not isinstance(nonce_b64, str) or not isinstance(ciphertext_b64, str):
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE 密文信封缺少 nonce_b64 或 ciphertext_b64",
+            status_code=422,
+        )
+    nonce = _validate_base64_blob(nonce_b64, min_bytes=12, field_name="nonce_b64")
+    if len(nonce) != 12:
+        raise AppError(
+            code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+            message="E2EE AES-256-GCM nonce_b64 必须恰为 12 字节",
+            status_code=422,
+        )
+    _validate_base64_blob(ciphertext_b64, min_bytes=16, field_name="ciphertext_b64")
+
+    if mode == "group":
+        key_epoch = envelope.get("key_epoch")
+        if not isinstance(key_epoch, int) or isinstance(key_epoch, bool) or key_epoch < 1:
+            raise AppError(
+                code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+                message="E2EE 群消息信封必须携带正整数 key_epoch",
+                status_code=422,
+            )
+    else:
+        envelopes_map = envelope.get("envelopes")
+        if not isinstance(envelopes_map, dict) or not envelopes_map:
+            raise AppError(
+                code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+                message="E2EE 单聊信封必须携带至少一个混合 KEM 密钥封装项",
+                status_code=422,
+            )
+        for dev_id, env_b64 in envelopes_map.items():
+            if not isinstance(dev_id, str) or not isinstance(env_b64, str):
+                raise AppError(
+                    code=ErrorCode.E2EE_CIPHERTEXT_REQUIRED,
+                    message="E2EE 单聊信封映射键与值必须为字符串",
+                    status_code=422,
+                )
+            _validate_base64_blob(env_b64, min_bytes=32, field_name="envelopes")

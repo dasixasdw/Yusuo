@@ -362,6 +362,43 @@ impl VaultKemKeyPair {
     ) -> CoreResult<(VaultFileKey, VaultFileMetadata)> {
         unwrap_envelope_with_key(self, envelope)
     }
+
+    /// 解封用于 E2EE 单聊消息密钥或群组 SenderKey 的 256-bit 混合 KEM 信封，并严格核验上下文绑定。
+    pub(crate) fn unwrap_raw_secret_key(
+        &self,
+        envelope: &VaultEnvelope,
+        expected_context_id: Uuid,
+        expected_context_hash: &[u8; 32],
+    ) -> CoreResult<Zeroizing<[u8; 32]>> {
+        let (file_key, metadata) = unwrap_envelope_with_key(self, envelope)?;
+        if metadata.vault_id() != expected_context_id
+            || metadata.plaintext_sha256() != expected_context_hash
+        {
+            return Err(vault_crypto_error(
+                "E2EE 密钥信封上下文绑定校验失败（疑似跨会话或跨纪元重放）",
+            ));
+        }
+        Ok(Zeroizing::new(*file_key.dek))
+    }
+}
+
+/// 使用接收方混合 KEM 公钥（`X25519 + ML-KEM-768`）封装 256-bit E2EE 密钥并绑定上下文哈希。
+pub(crate) fn wrap_raw_secret_key(
+    recipient: &VaultPublicKey,
+    context_id: Uuid,
+    context_hash: [u8; 32],
+    secret_key: &[u8; 32],
+) -> CoreResult<VaultEnvelope> {
+    let file_key = VaultFileKey {
+        dek: Zeroizing::new(*secret_key),
+        base_nonce: random_bytes::<12>()?,
+    };
+    let metadata = VaultFileMetadata {
+        vault_id: *context_id.as_bytes(),
+        plaintext_size: 32,
+        plaintext_sha256: context_hash,
+    };
+    wrap_file_key(recipient, &metadata, &file_key)
 }
 
 /// 可解密文件的 256-bit DEK 与 96-bit base nonce；释放时擦除 DEK。
@@ -1361,13 +1398,11 @@ impl VaultKeyStore {
         &self.root
     }
 
-    /// 返回新建密钥文件使用的保护方式标签；Windows 为当前用户 DPAPI，Android 为 Android Keystore，
-    /// 其他平台为 0600 回退。
+    /// 返回新建密钥文件使用的保护方式标签；Windows 优先硬件 TPM 2.0（不可用时回退当前用户 DPAPI），
+    /// Android 为 Android Keystore，其他平台为 0600 回退。
     pub fn protection_mode(&self) -> &'static str {
-        if cfg!(windows) {
-            "windows-dpapi-current-user"
-        } else if cfg!(target_os = "android") {
-            "android-keystore-aes-gcm"
+        if cfg!(windows) || cfg!(target_os = "android") {
+            yusuo_platform::user_secret_protection_label()
         } else {
             "unix-file-mode-0600"
         }

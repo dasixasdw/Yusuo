@@ -50,12 +50,33 @@ pub fn user_secret_protection_available() -> bool {
 
 /// 当前平台机密保护方式的稳定标签（只描述适配层能力）。
 pub fn user_secret_protection_label() -> &'static str {
-    if cfg!(windows) {
-        "windows-dpapi-current-user"
-    } else if cfg!(target_os = "android") {
+    #[cfg(windows)]
+    {
+        if windows_tpm::is_available() {
+            "windows-tpm2-cng"
+        } else {
+            "windows-dpapi-current-user"
+        }
+    }
+    #[cfg(target_os = "android")]
+    {
         "android-keystore-aes-gcm"
-    } else {
+    }
+    #[cfg(not(any(windows, target_os = "android")))]
+    {
         "os-secret-protection-unavailable"
+    }
+}
+
+/// 当前 Windows 主机是否启用了硬件 TPM 2.0 机密封装（非 Windows 固定返回 `false`）。
+pub fn windows_tpm2_available() -> bool {
+    #[cfg(windows)]
+    {
+        windows_tpm::is_available()
+    }
+    #[cfg(not(windows))]
+    {
+        false
     }
 }
 
@@ -83,7 +104,13 @@ pub fn protect_named_user_secret(name: &str, plaintext: &[u8]) -> Result<Vec<u8>
     }
     #[cfg(windows)]
     {
-        let _ = name;
+        if windows_tpm::is_available() {
+            match windows_tpm::protect(name, plaintext) {
+                Ok(blob) => return Ok(blob),
+                Err(error) if error.code() == "PLATFORM_TPM_UNAVAILABLE" => {}
+                Err(error) => return Err(error),
+            }
+        }
         dpapi::protect(plaintext)
     }
     #[cfg(target_os = "android")]
@@ -124,7 +151,9 @@ pub fn unprotect_named_user_secret(
     }
     #[cfg(windows)]
     {
-        let _ = name;
+        if windows_tpm::is_tpm2_blob(ciphertext) {
+            return windows_tpm::unprotect(name, ciphertext);
+        }
         dpapi::unprotect(ciphertext)
     }
     #[cfg(target_os = "android")]
@@ -146,6 +175,9 @@ const DEFAULT_SECRET_NAME: &str = "default";
 
 #[cfg(target_os = "android")]
 mod android_keystore;
+
+#[cfg(windows)]
+mod windows_tpm;
 
 /// 返回当前进程的 Unix 有效用户 ID；非 Unix 平台返回不支持错误。
 ///
@@ -345,15 +377,27 @@ mod tests {
         let last_index = tampered.len() - 1;
         tampered[last_index] ^= 0x80;
         assert!(unprotect_user_secret(&tampered).is_err());
-        // 具名接口在 Windows 上忽略名称并复用同一当前用户 DPAPI 保护，保持桌面行为不变。
+        // 具名接口在 Windows 上当存在硬件 TPM 2.0 时绑定逻辑名称；无 TPM 时回退当前用户 DPAPI。
         let named = protect_named_user_secret("device_identity_v1", secret)?;
         assert_eq!(
             unprotect_named_user_secret("device_identity_v1", &named)?,
             secret
         );
-        assert_eq!(unprotect_user_secret(&named)?, secret);
+        if windows_tpm2_available() {
+            assert_eq!(user_secret_protection_label(), "windows-tpm2-cng");
+            // TPM 密文绑定了逻辑名称，使用错误名称解封必须失败关闭。
+            assert!(unprotect_named_user_secret("other_secret_v1", &named).is_err());
+        } else {
+            assert_eq!(user_secret_protection_label(), "windows-dpapi-current-user");
+            assert_eq!(unprotect_user_secret(&named)?, secret);
+        }
+        // 旧版纯 DPAPI 密文在启用 TPM 的主机上仍保持向后兼容可读。
+        let legacy_dpapi = dpapi::protect(secret)?;
+        assert_eq!(
+            unprotect_named_user_secret("legacy_v1", &legacy_dpapi)?,
+            secret
+        );
         assert_ne!(protect_user_secret(secret)?, secret);
-        assert_eq!(user_secret_protection_label(), "windows-dpapi-current-user");
         assert!(user_secret_protection_available());
         assert!(protect_user_secret(&[]).is_err());
         assert!(unprotect_user_secret(&[]).is_err());

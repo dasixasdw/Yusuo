@@ -33,6 +33,7 @@ from yusuo_server.modules.chat.schemas import (
     CreateGroupInviteRequest,
     DeleteMessagesResponse,
     DissolveGroupRequest,
+    E2eeSenderKeyListResponse,
     FavoriteItemResponse,
     FavoriteListResponse,
     FriendListResponse,
@@ -57,6 +58,7 @@ from yusuo_server.modules.chat.schemas import (
     UpdateConversationPreferencesRequest,
     UpdateGroupMemberRequest,
     UpdateGroupRequest,
+    UploadE2eeSenderKeysRequest,
 )
 from yusuo_server.modules.chat.service import ChatService
 from yusuo_server.modules.sandbox.router import get_sandbox_runner
@@ -604,3 +606,58 @@ async def delete_favorite(
     """移除单条跨端收藏。"""
     await service.delete_favorite(user_id=auth.user.id, fav_id=fav_id)
     return Response(status_code=status.HTTP_204_NO_CONTENT)
+
+
+@router.post(
+    "/v1/conversations/{conversation_id}/e2ee/enable",
+    response_model=ConversationResponse,
+)
+async def enable_conversation_e2ee(
+    conversation_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+) -> ConversationResponse:
+    """为单聊或私密小群开启端到端加密（与群组远程沙箱强互斥）。"""
+    return await service.enable_conversation_e2ee(
+        actor_id=auth.user.id,
+        conversation_id=conversation_id,
+    )
+
+
+@router.post(
+    "/v1/conversations/{conversation_id}/e2ee/sender-keys",
+    response_model=E2eeSenderKeyListResponse,
+    status_code=status.HTTP_201_CREATED,
+)
+async def upload_e2ee_sender_keys(
+    conversation_id: uuid.UUID,
+    payload: UploadE2eeSenderKeysRequest,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+) -> E2eeSenderKeyListResponse:
+    """上传本设备在指定密钥纪元下的群组 SenderKey 混合 KEM 分发信封。"""
+    return await service.upload_e2ee_sender_keys(
+        sender_user_id=auth.user.id,
+        conversation_id=conversation_id,
+        payload=payload,
+    )
+
+
+@router.get(
+    "/v1/conversations/{conversation_id}/e2ee/sender-keys",
+    response_model=E2eeSenderKeyListResponse,
+)
+async def list_e2ee_sender_keys(
+    conversation_id: uuid.UUID,
+    auth: Annotated[AuthContext, Depends(require_active_auth)],
+    service: Annotated[ChatService, Depends(get_chat_service)],
+    recipient_device_id: Annotated[uuid.UUID | None, Query()] = None,
+    key_epoch: Annotated[int | None, Query(ge=1)] = None,
+) -> E2eeSenderKeyListResponse:
+    """拉取面向当前用户的有效群组 SenderKey 分发信封。"""
+    return await service.list_e2ee_sender_keys(
+        user_id=auth.user.id,
+        conversation_id=conversation_id,
+        recipient_device_id=recipient_device_id,
+        key_epoch=key_epoch,
+    )

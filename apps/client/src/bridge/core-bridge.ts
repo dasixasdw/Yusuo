@@ -160,6 +160,62 @@ export interface TlsSwitchResult {
   local_data_preserved: boolean;
 }
 
+export interface TlsProbeResult {
+  endpoint: string;
+  expected_profile: TlsProfile;
+  ok: boolean;
+  negotiated_tls_group: string;
+  latency_ms: number;
+  key_exchange_overhead_bytes: number;
+  error_code: string | null;
+  message: string;
+}
+
+export interface TlsBenchmarkChannelResult {
+  profile: TlsProfile;
+  endpoint: string;
+  rounds: number;
+  succeeded: number;
+  avg_ms: number | null;
+  min_ms: number | null;
+  max_ms: number | null;
+  negotiated_tls_group: string;
+  key_exchange_overhead_bytes: number;
+  error_code: string | null;
+  samples_ms: number[];
+}
+
+export interface TlsHandshakeBenchmarkResult {
+  measured_at: string;
+  standard: TlsBenchmarkChannelResult;
+  experimental: TlsBenchmarkChannelResult;
+}
+
+export interface SecurityPanelStatus {
+  transport_path: string;
+  tls_profile: TlsProfile;
+  negotiated_tls_group: string;
+  tls_group_verified: boolean;
+  device_id: string;
+  ed25519_fingerprint: string;
+  mldsa65_fingerprint: string;
+  key_protection: string;
+  vault_kem_fingerprint: string | null;
+  verified_peer_count: number;
+  total_peer_count: number;
+  server_url: string;
+}
+
+export interface QuantumFingerprintView {
+  peer_user_id: string;
+  peer_device_id: string;
+  digest_hex: string;
+  numeric_groups: string[];
+  lattice_seed: number[];
+  physically_verified: boolean;
+  key_changed_conflict: boolean;
+}
+
 export interface StorageQuota {
   quota_bytes: number;
   used_bytes: number;
@@ -539,6 +595,17 @@ export interface CoreBridge {
   clearConversationMessages(conversationId: string): Promise<number>;
   deleteConversation(conversationId: string): Promise<boolean>;
   switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult>;
+  getSecurityPanelStatus(): Promise<SecurityPanelStatus>;
+  probeTlsEndpoint(target: TlsProfile, endpoint?: string): Promise<TlsProbeResult>;
+  benchmarkTlsHandshakes(
+    rounds?: number,
+    standardUrl?: string,
+    experimentalUrl?: string,
+  ): Promise<TlsHandshakeBenchmarkResult>;
+  computeQuantumFingerprint(
+    peerUserId: string,
+    peerDeviceId: string,
+  ): Promise<QuantumFingerprintView>;
   clearMediaCache(): Promise<number>;
   registerAccount(
     username: string,
@@ -870,6 +937,39 @@ class TauriCoreBridge implements CoreBridge {
 
   public switchTlsProfile(target: TlsProfile): Promise<TlsSwitchResult> {
     return invoke<TlsSwitchResult>("switch_tls_profile", { target });
+  }
+
+  public getSecurityPanelStatus(): Promise<SecurityPanelStatus> {
+    return invoke<SecurityPanelStatus>("get_security_panel_status");
+  }
+
+  public probeTlsEndpoint(target: TlsProfile, endpoint?: string): Promise<TlsProbeResult> {
+    return invoke<TlsProbeResult>("probe_tls_endpoint", {
+      target,
+      endpoint: endpoint ?? null,
+    });
+  }
+
+  public benchmarkTlsHandshakes(
+    rounds = 5,
+    standardUrl?: string,
+    experimentalUrl?: string,
+  ): Promise<TlsHandshakeBenchmarkResult> {
+    return invoke<TlsHandshakeBenchmarkResult>("benchmark_tls_handshakes", {
+      rounds,
+      standardUrl: standardUrl ?? null,
+      experimentalUrl: experimentalUrl ?? null,
+    });
+  }
+
+  public computeQuantumFingerprint(
+    peerUserId: string,
+    peerDeviceId: string,
+  ): Promise<QuantumFingerprintView> {
+    return invoke<QuantumFingerprintView>("compute_quantum_fingerprint", {
+      peerUserId,
+      peerDeviceId,
+    });
   }
 
   public clearMediaCache(): Promise<number> {
@@ -1321,7 +1421,7 @@ class BrowserPreviewCoreBridge implements CoreBridge {
   public async getSystemStatus(): Promise<SystemStatus> {
     const isNarrow = typeof window !== "undefined" && window.innerWidth <= 768;
     return {
-      version: "1.0.0",
+      version: "1.1.0",
       platform: isNarrow ? "mobile" : "desktop",
       server_url: "https://yusuo.online",
       logged_in: this.loggedIn,
@@ -1900,6 +2000,93 @@ class BrowserPreviewCoreBridge implements CoreBridge {
       tls_profile: target,
       relogin_required: true,
       local_data_preserved: true,
+    };
+  }
+
+  public async getSecurityPanelStatus(): Promise<SecurityPanelStatus> {
+    return {
+      transport_path: this.loggedIn ? "server_relay" : "offline",
+      tls_profile: this.tlsProfile,
+      negotiated_tls_group: this.tlsProfile === "x25519-polarlac" ? "x25519-polarlac" : "x25519mlkem768",
+      tls_group_verified: true,
+      device_id: "01900000-0000-7000-8000-000000000001",
+      ed25519_fingerprint: "9f86d081884c7d659a2feaa0c55ad015a3bf4f1b2b0b822cd15d6c15b0f00a08",
+      mldsa65_fingerprint: "4e07408562bedb8b60ce05c1decfe3ad16b72230967de01f640b7e4729b49fce",
+      key_protection: "windows-tpm2-cng",
+      vault_kem_fingerprint: "6b86b273ff34fce19d6b804eff5a3f5747ada4eaa22f1d49c01e52ddb7875b4b",
+      verified_peer_count: 1,
+      total_peer_count: 1,
+      server_url: "https://api.yusuo.online",
+    };
+  }
+
+  public async probeTlsEndpoint(target: TlsProfile, endpoint?: string): Promise<TlsProbeResult> {
+    const resolved =
+      endpoint?.trim() ||
+      (target === "x25519-polarlac" ? "https://pqc.yusuo.online:8443" : "https://api.yusuo.online");
+    return {
+      endpoint: resolved,
+      expected_profile: target,
+      ok: target === "x25519mlkem768",
+      negotiated_tls_group: target === "x25519mlkem768" ? "x25519mlkem768" : "unknown",
+      latency_ms: target === "x25519mlkem768" ? 18.4 : 3000,
+      key_exchange_overhead_bytes: target === "x25519mlkem768" ? 1216 : 0,
+      error_code: target === "x25519mlkem768" ? null : "TLS_PORT_BLOCKED",
+      message:
+        target === "x25519mlkem768"
+          ? "连通性与抗量子协商组校验通过"
+          : "当前网络可能拦截实验端口 8443 或实验网关未部署，建议一键切回标准模式",
+    };
+  }
+
+  public async benchmarkTlsHandshakes(
+    rounds = 5,
+    standardUrl?: string,
+    experimentalUrl?: string,
+  ): Promise<TlsHandshakeBenchmarkResult> {
+    return {
+      measured_at: new Date().toISOString(),
+      standard: {
+        profile: "x25519mlkem768",
+        endpoint: standardUrl?.trim() || "https://api.yusuo.online",
+        rounds,
+        succeeded: rounds,
+        avg_ms: 19.2,
+        min_ms: 16.5,
+        max_ms: 23.1,
+        negotiated_tls_group: "x25519mlkem768",
+        key_exchange_overhead_bytes: 1216,
+        error_code: null,
+        samples_ms: Array.from({ length: rounds }, () => 19.2),
+      },
+      experimental: {
+        profile: "x25519-polarlac",
+        endpoint: experimentalUrl?.trim() || "https://pqc.yusuo.online:8443",
+        rounds,
+        succeeded: 0,
+        avg_ms: null,
+        min_ms: null,
+        max_ms: null,
+        negotiated_tls_group: "unknown",
+        key_exchange_overhead_bytes: 0,
+        error_code: "TLS_PORT_BLOCKED",
+        samples_ms: [],
+      },
+    };
+  }
+
+  public async computeQuantumFingerprint(
+    peerUserId: string,
+    peerDeviceId: string,
+  ): Promise<QuantumFingerprintView> {
+    return {
+      peer_user_id: peerUserId,
+      peer_device_id: peerDeviceId,
+      digest_hex: "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      numeric_groups: ["58210", "31415", "92653", "58979", "32384", "62643"],
+      lattice_seed: [39, 174, 65, 228, 100, 155, 147, 76],
+      physically_verified: false,
+      key_changed_conflict: false,
     };
   }
 

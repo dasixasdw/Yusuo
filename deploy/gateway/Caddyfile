@@ -1,0 +1,29 @@
+# 语梭 Yusuo :443 标准抗量子 TLS 1.3 网关（Caddy >= 2.9 / Go 1.24+）
+# 职责:
+#   1. 自动申请/续期证书并默认协商 TLS 1.3 X25519MLKEM768（不兼容节点回退 X25519）。
+#   2. 强制剥离外部伪造的 X-Yusuo-TLS-Group / X-Yusuo-TLS-Cipher 请求头，写入真实协商组。
+#   3. 透明转发 HTTP/1.1 Keep-Alive、SSE（flush_interval -1）与 WebSocket Upgrade 到 127.0.0.1:8000。
+
+{
+	servers {
+		protocols h1 h2 h3
+	}
+}
+
+api.yusuo.online:443 {
+	tls {
+		protocols tls1.3
+		curves x25519mlkem768 x25519
+	}
+
+	encode zstd gzip
+
+	reverse_proxy 127.0.0.1:8000 {
+		flush_interval -1
+		header_up -X-Yusuo-TLS-Group
+		header_up -X-Yusuo-TLS-Cipher
+		header_up X-Yusuo-TLS-Group {http.request.tls.cipher_suite}
+		header_up X-Yusuo-TLS-Cipher {http.request.tls.cipher_suite}
+		header_up X-Forwarded-Proto https
+	}
+}

@@ -15,8 +15,9 @@ use serde::Deserialize;
 use tauri::{Emitter, Manager, State};
 use yusuo_core::{
     ClientPreferences, ConversationDraft, CoreConfig, LocalAuditEntry, LocalConversation,
-    LocalFavorite, LocalMessage, LocalReaction, LocalSticker, PlatformKind, SearchHit, SearchQuery,
-    SystemStatus, TlsProfile, TlsSwitchResult, UserProfile, YusuoCore,
+    LocalFavorite, LocalMessage, LocalReaction, LocalSticker, PlatformKind, QuantumFingerprintView,
+    SearchHit, SearchQuery, SecurityPanelStatus, SystemStatus, TlsHandshakeBenchmarkResult,
+    TlsProbeResult, TlsProfile, TlsSwitchResult, UserProfile, YusuoCore,
 };
 
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
@@ -228,6 +229,54 @@ fn switch_tls_profile(
     target: TlsProfile,
 ) -> Result<TlsSwitchResult, String> {
     state.core.switch_tls_profile(target).map_err(map_err)
+}
+
+#[tauri::command]
+fn get_security_panel_status(
+    state: State<'_, ClientAppState>,
+) -> Result<SecurityPanelStatus, String> {
+    state.core.security_panel_status().map_err(map_err)
+}
+
+#[tauri::command]
+async fn probe_tls_endpoint(
+    state: State<'_, ClientAppState>,
+    endpoint: Option<String>,
+    target: TlsProfile,
+) -> Result<TlsProbeResult, String> {
+    Ok(state
+        .core
+        .probe_tls_endpoint(endpoint.as_deref(), target)
+        .await)
+}
+
+#[tauri::command]
+async fn benchmark_tls_handshakes(
+    state: State<'_, ClientAppState>,
+    standard_url: Option<String>,
+    experimental_url: Option<String>,
+    rounds: Option<usize>,
+) -> Result<TlsHandshakeBenchmarkResult, String> {
+    Ok(state
+        .core
+        .benchmark_tls_handshakes(
+            standard_url.as_deref(),
+            experimental_url.as_deref(),
+            rounds.unwrap_or(5),
+        )
+        .await)
+}
+
+#[tauri::command]
+fn compute_quantum_fingerprint(
+    state: State<'_, ClientAppState>,
+    peer_user_id: String,
+    peer_device_id: String,
+) -> Result<QuantumFingerprintView, String> {
+    state
+        .core
+        .compute_quantum_fingerprint(&peer_user_id, &peer_device_id)
+        .map_err(map_err)
 }
 
 #[tauri::command]
@@ -1019,6 +1068,10 @@ pub fn run() {
             save_client_preferences,
             update_conversation_prefs,
             switch_tls_profile,
+            get_security_panel_status,
+            probe_tls_endpoint,
+            benchmark_tls_handshakes,
+            compute_quantum_fingerprint,
             clear_media_cache,
             list_local_audit_logs,
             mark_conversation_read,

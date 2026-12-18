@@ -2,7 +2,7 @@
 
 面向 **Windows 桌面端** 与 **Android 移动端** 的本地优先通信软件。iOS 与 macOS 支持计划已于 2026-12-18 取消，后续开发、CI 与验收仅面向 Windows 桌面端 + Android 移动端。
 
-> **V1.0.0 未签名预览已发布**：版本号已统一为 `1.0.0`，在线 `yusuo vault` CLI、经认证的 QUIC P2P 文件直传与 Android Keystore 已落地，最终功能提交 `e4890f7` 的 Server / Client & Rust Core / Mobile Android CI 全部通过。Release 附件为 **未签名** Windows x64 NSIS 安装包、**debug 预览** Android universal APK 与 `SHA256SUMS`（[v1.0.0 发布页](https://github.com/dasixasdw/Yusuo/releases/tag/v1.0.0)）；**无正式代码签名/发布签名，Android Keystore 尚未真机验收**。范围、实测证据、已知边界与正式签名发行清单以 [V1.0.0 发布说明（未签名预览）](./docs/07-roadmap-and-testing/04-v1.0-release-notes.md) 为准。
+> **V1.1.0 开发与本地验收就绪（2026-12-18）**：在 V1.0.0 基础上已完成 **CI 路径修复**、**Windows 硬件 TPM 2.0（CNG）机密保护**、**双入口抗量子 TLS 1.3 切换与网关模板**、**单聊/私密小群 E2EE（`X25519 + ML-KEM-768` + `SenderKeys` + 沙箱双向互斥）** 与 **#3 实时密码安全面板（含抗量子安全纹与握手测速）**。本地 Rust 93 passed + Server 51 passed + 前端构建全绿。详情见 [V1.1.0 发布说明](./docs/07-roadmap-and-testing/05-v1.1-release-notes.md)（历史基线见 [V1.0.0 发布说明](./docs/07-roadmap-and-testing/04-v1.0-release-notes.md)）。
 
 官网 **[yusuo.online](https://yusuo.online)** 作为官方发布页与开发日志静态站，内置离散量子粒子语梭图标，并自动同步本仓库最新 GitHub Tag 与 Release 安装包。
 

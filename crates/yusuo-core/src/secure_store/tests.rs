@@ -158,11 +158,12 @@ fn protection_mode_label_matches_platform_backend() {
     let secrets = SecureSecretStore::new(Path::new("unused-for-label-check"));
     #[cfg(windows)]
     {
-        assert_eq!(secrets.protection_mode(), "windows-dpapi-current-user");
-        assert_eq!(
-            secrets.protection_mode(),
-            yusuo_platform::user_secret_protection_label()
+        let label = yusuo_platform::user_secret_protection_label();
+        assert!(
+            label == "windows-tpm2-cng" || label == "windows-dpapi-current-user",
+            "unexpected windows protection label: {label}"
         );
+        assert_eq!(secrets.protection_mode(), label);
         assert!(yusuo_platform::user_secret_protection_available());
     }
     #[cfg(target_os = "android")]

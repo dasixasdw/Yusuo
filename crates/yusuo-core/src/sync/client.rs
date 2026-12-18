@@ -5,7 +5,7 @@
 
 use std::path::Path;
 use std::sync::RwLock;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use reqwest::{Client, Response};
 use serde::{Deserialize, Serialize};
@@ -13,6 +13,7 @@ use serde_json::{json, Value};
 use tokio::io::AsyncWriteExt;
 
 use crate::error::{CoreError, CoreResult};
+use crate::models::{TlsProbeResult, TlsProfile};
 
 /// 云端标准错误响应信封。
 #[derive(Debug, Deserialize)]
@@ -100,6 +101,13 @@ impl CloudApiClient {
             .read()
             .map(|g| g.clone())
             .unwrap_or_else(|_| "unknown".to_string())
+    }
+
+    /// 切换传输配置档或注销时重置已记录的 TLS 协商组，避免旧会话状态残留。
+    pub fn reset_negotiated_tls_group(&self) {
+        if let Ok(mut guard) = self.last_tls_group.write() {
+            *guard = "unknown".to_string();
+        }
     }
 
     fn capture_tls_header(&self, resp: &Response) -> String {
@@ -880,6 +888,142 @@ impl CloudApiClient {
             .await?;
         let (val, _) = self.parse_json_response(resp).await?;
         Ok(val)
+    }
+
+    /// 发起一次 3 秒超时冷连接探针（`GET <endpoint>/healthz`），校验连通性与防降级协商组。
+    pub async fn probe_tls_endpoint(
+        &self,
+        endpoint: &str,
+        expected_profile: TlsProfile,
+    ) -> TlsProbeResult {
+        let base = endpoint.trim().trim_end_matches('/').to_string();
+        let probe_url = format!("{base}/healthz");
+        let cold_client = match Client::builder()
+            .connect_timeout(Duration::from_secs(3))
+            .timeout(Duration::from_secs(3))
+            .pool_max_idle_per_host(0)
+            .user_agent(format!("YusuoCore/{}", env!("CARGO_PKG_VERSION")))
+            .build()
+        {
+            Ok(client) => client,
+            Err(error) => {
+                return TlsProbeResult {
+                    endpoint: base,
+                    expected_profile,
+                    ok: false,
+                    negotiated_tls_group: "unknown".to_string(),
+                    latency_ms: 0.0,
+                    key_exchange_overhead_bytes: 0,
+                    error_code: Some("TLS_PORT_BLOCKED".to_string()),
+                    message: format!("构建冷连接探针失败：{error}"),
+                };
+            }
+        };
+
+        let started = Instant::now();
+        match cold_client.get(&probe_url).send().await {
+            Ok(resp) => {
+                let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                let group = resp
+                    .headers()
+                    .get("x-yusuo-tls-group")
+                    .and_then(|v| v.to_str().ok())
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or_else(|| "unknown".to_string());
+                let overhead = estimate_kex_overhead_bytes(&group, expected_profile);
+                if !resp.status().is_success() {
+                    return TlsProbeResult {
+                        endpoint: base,
+                        expected_profile,
+                        ok: false,
+                        negotiated_tls_group: group,
+                        latency_ms,
+                        key_exchange_overhead_bytes: overhead,
+                        error_code: Some("TLS_PORT_BLOCKED".to_string()),
+                        message: format!("探针端点返回异常状态码 {}", resp.status().as_u16()),
+                    };
+                }
+                if !tls_group_matches_profile(expected_profile, &group) {
+                    return TlsProbeResult {
+                        endpoint: base,
+                        expected_profile,
+                        ok: false,
+                        negotiated_tls_group: group.clone(),
+                        latency_ms,
+                        key_exchange_overhead_bytes: overhead,
+                        error_code: Some("TLS_GROUP_MISMATCH".to_string()),
+                        message: format!(
+                            "服务端协商组 ({group}) 与所选模式 ({}) 不符，已阻断静默降级",
+                            expected_profile.as_str()
+                        ),
+                    };
+                }
+                TlsProbeResult {
+                    endpoint: base,
+                    expected_profile,
+                    ok: true,
+                    negotiated_tls_group: group,
+                    latency_ms,
+                    key_exchange_overhead_bytes: overhead,
+                    error_code: None,
+                    message: "连通性与抗量子协商组校验通过".to_string(),
+                }
+            }
+            Err(_) => {
+                let latency_ms = (started.elapsed().as_secs_f64() * 1000.0 * 100.0).round() / 100.0;
+                let message = if expected_profile == TlsProfile::ExperimentalPolarLac {
+                    "当前网络可能拦截实验端口 8443 或实验网关未部署，建议一键切回标准模式"
+                        .to_string()
+                } else {
+                    "连接目标网关超时或被拒绝（3 秒探针未收到响应）".to_string()
+                };
+                TlsProbeResult {
+                    endpoint: base,
+                    expected_profile,
+                    ok: false,
+                    negotiated_tls_group: "unknown".to_string(),
+                    latency_ms,
+                    key_exchange_overhead_bytes: 0,
+                    error_code: Some("TLS_PORT_BLOCKED".to_string()),
+                    message,
+                }
+            }
+        }
+    }
+}
+
+/// 校验服务端回传的 `X-Yusuo-TLS-Group` 是否满足当前所选配置档的抗降级要求。
+pub fn tls_group_matches_profile(profile: TlsProfile, negotiated_group: &str) -> bool {
+    let normalized = negotiated_group.trim().to_ascii_lowercase();
+    match profile {
+        TlsProfile::StandardMlKem => {
+            // 标准模式允许 X25519MLKEM768 或兼容回退 X25519（本地无反代开发/测试环境为 unknown）。
+            normalized != "x25519-polarlac"
+        }
+        TlsProfile::ExperimentalPolarLac => {
+            // SECURITY: 实验 Polar-LAC 模式强校验，绝不允许静默降级到普通 TLS 通道。
+            normalized == "x25519-polarlac"
+        }
+    }
+}
+
+/// 按协商组估算混合密钥交换载荷字节开销（供安全面板测速图表展示）。
+pub fn estimate_kex_overhead_bytes(negotiated_group: &str, fallback_profile: TlsProfile) -> u32 {
+    let normalized = negotiated_group.trim().to_ascii_lowercase();
+    if normalized.contains("polarlac") {
+        // X25519 (32B) + Polar-LAC experimental public key/ciphertext (~1120B)
+        1152
+    } else if normalized.contains("mlkem768") {
+        // X25519 (32B) + ML-KEM-768 (1184B)
+        1216
+    } else if normalized == "x25519" {
+        32
+    } else {
+        match fallback_profile {
+            TlsProfile::StandardMlKem => 1216,
+            TlsProfile::ExperimentalPolarLac => 1152,
+        }
     }
 }
 

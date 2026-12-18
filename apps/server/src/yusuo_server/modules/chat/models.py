@@ -206,6 +206,12 @@ class Conversation(Base):
         default=False,
         server_default="false",
     )
+    e2ee_key_epoch: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=1,
+        server_default="1",
+    )
     join_approval_required: Mapped[bool] = mapped_column(
         Boolean,
         nullable=False,
@@ -630,6 +636,55 @@ class UserSticker(Base):
     width: Mapped[int | None] = mapped_column(Integer, nullable=True)
     height: Mapped[int | None] = mapped_column(Integer, nullable=True)
     size_bytes: Mapped[int] = mapped_column(BigInteger, nullable=False)
+    created_at: Mapped[datetime] = mapped_column(
+        DateTime(timezone=True),
+        nullable=False,
+        default=_utc_now,
+    )
+
+
+class E2eeSenderKey(Base):
+    """E2EE 私密小群 SenderKey 信封分发表（服务端仅存混合 KEM 密文信封，永不接触明文密钥）。"""
+
+    __tablename__ = "e2ee_sender_keys"
+    __table_args__ = (
+        CheckConstraint("key_epoch >= 1", name="ck_e2ee_sender_keys_epoch_positive"),
+        UniqueConstraint(
+            "conversation_id",
+            "sender_device_id",
+            "recipient_device_id",
+            "key_epoch",
+            name="uq_e2ee_sender_keys_conv_pair_epoch",
+        ),
+        Index(
+            "idx_e2ee_sender_keys_conv_recipient",
+            "conversation_id",
+            "recipient_user_id",
+            "revoked_at",
+        ),
+    )
+
+    id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), primary_key=True, default=new_uuid7)
+    conversation_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("conversations.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    sender_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    sender_device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    recipient_user_id: Mapped[uuid.UUID] = mapped_column(
+        Uuid(as_uuid=True),
+        ForeignKey("users.id", ondelete="CASCADE"),
+        nullable=False,
+    )
+    recipient_device_id: Mapped[uuid.UUID] = mapped_column(Uuid(as_uuid=True), nullable=False)
+    key_epoch: Mapped[int] = mapped_column(Integer, nullable=False)
+    envelope_b64: Mapped[str] = mapped_column(Text, nullable=False)
+    revoked_at: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     created_at: Mapped[datetime] = mapped_column(
         DateTime(timezone=True),
         nullable=False,

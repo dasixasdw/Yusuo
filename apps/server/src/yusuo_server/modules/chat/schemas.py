@@ -81,6 +81,7 @@ class CreateDirectConversationRequest(BaseModel):
     """发起或获取单聊会话请求。"""
 
     target_user_id: uuid.UUID
+    e2ee_enabled: bool = Field(default=False)
 
 
 class CreateGroupConversationRequest(BaseModel):
@@ -136,6 +137,7 @@ class ConversationResponse(BaseModel):
     announcement: str | None
     owner_id: uuid.UUID | None
     e2ee_enabled: bool
+    e2ee_key_epoch: int = 1
     join_approval_required: bool
     all_muted: bool
     max_members: int
@@ -397,3 +399,44 @@ class FavoriteListResponse(BaseModel):
     """个人收藏列表响应。"""
 
     items: list[FavoriteItemResponse]
+
+
+# -------------------- 端到端加密（E2EE）与群组 SenderKey 分发 --------------------
+
+
+class E2eeSenderKeyEnvelopeInput(BaseModel):
+    """单条面向目标设备的混合 KEM SenderKey 信封。"""
+
+    recipient_user_id: uuid.UUID
+    recipient_device_id: uuid.UUID
+    envelope_b64: str = Field(..., min_length=64, max_length=8192)
+
+
+class UploadE2eeSenderKeysRequest(BaseModel):
+    """上传本设备在指定密钥纪元下的群组 SenderKey 分发信封批次。"""
+
+    sender_device_id: uuid.UUID
+    key_epoch: int = Field(..., ge=1)
+    envelopes: list[E2eeSenderKeyEnvelopeInput] = Field(..., min_length=1, max_length=256)
+
+
+class E2eeSenderKeyEnvelopeResponse(BaseModel):
+    """服务端返回的 SenderKey 信封条目。"""
+
+    id: uuid.UUID
+    conversation_id: uuid.UUID
+    sender_user_id: uuid.UUID
+    sender_device_id: uuid.UUID
+    recipient_user_id: uuid.UUID
+    recipient_device_id: uuid.UUID
+    key_epoch: int
+    envelope_b64: str
+    created_at: datetime
+
+
+class E2eeSenderKeyListResponse(BaseModel):
+    """面向当前用户的有效 SenderKey 信封列表。"""
+
+    conversation_id: uuid.UUID
+    e2ee_key_epoch: int
+    items: list[E2eeSenderKeyEnvelopeResponse]

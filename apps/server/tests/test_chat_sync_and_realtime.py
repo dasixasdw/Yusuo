@@ -331,10 +331,27 @@ async def test_ssrf_link_preview_blocks_private_loopback_metadata_and_redirects(
                 headers=headers,
                 json={"title": "端到端密群", "e2ee_enabled": True},
             )
-            assert e2ee_grp.status_code == 503
-            assert e2ee_grp.json()["code"] == "CHAT_E2EE_PROTOCOL_UNAVAILABLE"
+            assert e2ee_grp.status_code == 201, e2ee_grp.text
+            e2ee_gid = e2ee_grp.json()["id"]
             outbound_before = len(outbound_urls)
-            # 再验证不存在可被传入的 e2ee 群数据库记录：本路径连群都没创建，更不会外发 SSRF。
+            # E2EE 群密文消息绝不触发服务端链接预览外发请求
+            e2ee_msg = await client.post(
+                f"/v1/conversations/{e2ee_gid}/messages",
+                headers=headers,
+                json={
+                    "client_msg_id": "e2ee-no-ssrf-0001",
+                    "content": (
+                        '{"v":1,"mode":"group","alg":"AES-256-GCM",'
+                        '"sender_device_id":"01900000-0000-7000-8000-000000000001",'
+                        '"key_epoch":1,'
+                        '"nonce_b64":"MTIzNDU2Nzg5MDEy",'
+                        '"ciphertext_b64":"MDEyMzQ1Njc4OWFiY2RlZl9vcGFxdWVfZ3JvdXBfY3Q="}'
+                    ),
+                    "fetch_link_preview": True,
+                },
+            )
+            assert e2ee_msg.status_code == 201, e2ee_msg.text
+            assert e2ee_msg.json()["link_preview"] is None
             assert len(outbound_urls) == outbound_before
 
 

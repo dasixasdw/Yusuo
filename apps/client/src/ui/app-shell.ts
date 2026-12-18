@@ -21,11 +21,15 @@ import type {
   LocalMessage,
   LocalSticker,
   MessageReaction,
+  QuantumFingerprintView,
   SandboxFileEntry,
   SandboxStatus,
   SearchHit,
+  SecurityPanelStatus,
   StorageQuota,
   SystemStatus,
+  TlsHandshakeBenchmarkResult,
+  TlsProbeResult,
   TlsProfile,
   UserProfile,
   VaultLocalKeyState,
@@ -526,6 +530,15 @@ export class YusuoAppShell {
   private sandboxFilesLoading = false;
   private sandboxBusy = false;
   private sandboxError = "";
+  private securityPanel: SecurityPanelStatus | null = null;
+  private tlsProbeResult: TlsProbeResult | null = null;
+  private tlsProbeBusy = false;
+  private tlsBenchmarkResult: TlsHandshakeBenchmarkResult | null = null;
+  private tlsBenchmarkBusy = false;
+  private quantumFingerprint: QuantumFingerprintView | null = null;
+  private quantumFpPeerUserId = "";
+  private quantumFpPeerDeviceId = "";
+  private quantumFpError = "";
 
   constructor(root: HTMLElement, bridge: CoreBridge) {
     this.root = root;
@@ -2227,6 +2240,23 @@ export class YusuoAppShell {
                 X25519 + Polar-LAC (:8443 实验)
               </button>
             </div>
+            <div style="display:flex;align-items:center;gap:0.5rem;margin-top:0.45rem;flex-wrap:wrap;">
+              <button type="button" class="btn-secondary" id="btn-login-tls-probe" ${this.tlsProbeBusy || busy ? "disabled" : ""}>
+                ${this.tlsProbeBusy ? "正在探测（3s）…" : "连通性探测"}
+              </button>
+              ${
+                this.tlsProbeResult
+                  ? `<span style="font-size:0.78rem;color:${this.tlsProbeResult.ok ? "var(--brand)" : "var(--danger)"};">
+                      ${escapeHtml(this.tlsProbeResult.ok ? `✓ ${this.tlsProbeResult.negotiated_tls_group} · ${this.tlsProbeResult.latency_ms}ms` : `[${this.tlsProbeResult.error_code ?? "ERR"}] ${this.tlsProbeResult.message}`)}
+                    </span>`
+                  : ""
+              }
+              ${
+                this.tlsProbeResult && !this.tlsProbeResult.ok && currentTls === "x25519-polarlac"
+                  ? `<button type="button" class="btn-secondary" data-login-tls="x25519mlkem768">一键切回标准模式</button>`
+                  : ""
+              }
+            </div>
           </div>
 
           <form id="auth-form" class="auth-form" novalidate>
@@ -3492,7 +3522,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.0.0")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.0")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3685,6 +3715,7 @@ export class YusuoAppShell {
               <button type="button" class="seg-btn" data-request-tls="x25519-polarlac" aria-pressed="${st?.tls_profile === "x25519-polarlac"}">X25519 + Polar-LAC (:8443)</button>
             </div>
           </section>
+          ${this.renderSecurityPanelSection()}
         `;
       case "messages":
         return this.renderMessageManagement();
@@ -3753,7 +3784,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.0.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.0")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>
@@ -4183,10 +4214,35 @@ export class YusuoAppShell {
     this.root.querySelectorAll<HTMLButtonElement>("[data-login-tls]").forEach((btn) => {
       btn.addEventListener("click", async () => {
         const target = btn.dataset.loginTls as TlsProfile;
+        this.tlsProbeResult = null;
         await this.bridge.switchTlsProfile(target);
         this.status = await this.bridge.getSystemStatus();
         this.render();
       });
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-login-tls-probe")?.addEventListener("click", async () => {
+      if (this.tlsProbeBusy) return;
+      this.tlsProbeBusy = true;
+      this.render();
+      try {
+        const target = this.status?.tls_profile ?? "x25519mlkem768";
+        this.tlsProbeResult = await this.bridge.probeTlsEndpoint(target);
+      } catch (err) {
+        this.tlsProbeResult = {
+          endpoint: this.status?.server_url ?? "https://yusuo.online",
+          expected_profile: this.status?.tls_profile ?? "x25519mlkem768",
+          ok: false,
+          negotiated_tls_group: "unknown",
+          latency_ms: 0,
+          key_exchange_overhead_bytes: 0,
+          error_code: "TLS_PORT_BLOCKED",
+          message: err instanceof Error ? err.message : String(err),
+        };
+      } finally {
+        this.tlsProbeBusy = false;
+        this.render();
+      }
     });
 
     this.root.querySelectorAll<HTMLButtonElement>("[data-auth-mode]").forEach((btn) => {
@@ -5313,6 +5369,171 @@ export class YusuoAppShell {
       await this.refreshAll();
       this.showToast(`已清空 ${removed} 条本地媒体缓存`);
     });
+
+    // #3 实时密码安全面板：刷新、抗量子握手测速与抗量子安全纹核验
+    this.root.querySelector<HTMLButtonElement>("#btn-refresh-security-panel")?.addEventListener("click", async () => {
+      try {
+        this.securityPanel = await this.bridge.getSecurityPanelStatus();
+        this.render();
+        this.showToast("已刷新密码安全面板");
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err));
+      }
+    });
+
+    this.root.querySelector<HTMLButtonElement>("#btn-run-tls-benchmark")?.addEventListener("click", async () => {
+      if (this.tlsBenchmarkBusy) return;
+      this.tlsBenchmarkBusy = true;
+      this.render();
+      try {
+        this.tlsBenchmarkResult = await this.bridge.benchmarkTlsHandshakes(5);
+      } catch (err) {
+        this.showToast(err instanceof Error ? err.message : String(err));
+      } finally {
+        this.tlsBenchmarkBusy = false;
+        this.render();
+      }
+    });
+
+    this.root.querySelector<HTMLInputElement>("#quantum-fp-user")?.addEventListener("input", (event) => {
+      this.quantumFpPeerUserId = (event.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLInputElement>("#quantum-fp-device")?.addEventListener("input", (event) => {
+      this.quantumFpPeerDeviceId = (event.target as HTMLInputElement).value;
+    });
+    this.root.querySelector<HTMLButtonElement>("#btn-compute-quantum-fp")?.addEventListener("click", async () => {
+      const userId = this.quantumFpPeerUserId.trim();
+      const deviceId = this.quantumFpPeerDeviceId.trim();
+      if (!userId || !deviceId) {
+        this.quantumFpError = "请填写对端用户 ID 与设备 ID（可从云盘对端公钥目录复制）";
+        this.render();
+        return;
+      }
+      this.quantumFpError = "";
+      try {
+        this.quantumFingerprint = await this.bridge.computeQuantumFingerprint(userId, deviceId);
+      } catch (err) {
+        this.quantumFingerprint = null;
+        this.quantumFpError = err instanceof Error ? err.message : String(err);
+      }
+      this.render();
+    });
+  }
+
+  private renderQuantumLatticeSvg(seed: number[]): string {
+    const cells: string[] = [];
+    const size = 5;
+    for (let y = 0; y < size; y++) {
+      for (let x = 0; x <= 2; x++) {
+        const bitIndex = y * 3 + x;
+        const byteVal = seed[bitIndex % Math.max(seed.length, 1)] ?? 0;
+        const active = ((byteVal >> (bitIndex % 8)) & 1) === 1;
+        if (!active) continue;
+        const opacity = (0.45 + ((byteVal % 55) / 100)).toFixed(2);
+        const cx1 = 14 + x * 16;
+        const cx2 = 14 + (size - 1 - x) * 16;
+        const cy = 14 + y * 16;
+        cells.push(`<circle cx="${cx1}" cy="${cy}" r="5.5" fill="currentColor" opacity="${opacity}" />`);
+        if (cx2 !== cx1) {
+          cells.push(`<circle cx="${cx2}" cy="${cy}" r="5.5" fill="currentColor" opacity="${opacity}" />`);
+        }
+      }
+    }
+    return `<svg viewBox="0 0 92 92" width="92" height="92" aria-label="抗量子安全纹粒子晶格" style="color:var(--brand);background:var(--bg-subtle);border-radius:12px;border:1px solid var(--border-subtle);">${cells.join("")}</svg>`;
+  }
+
+  private renderSecurityPanelSection(): string {
+    const sp = this.securityPanel;
+    const bench = this.tlsBenchmarkResult;
+    const fp = this.quantumFingerprint;
+    const keyProtectionLabel = sp?.key_protection ?? "点击刷新获取";
+    const isHardwareProtected =
+      keyProtectionLabel === "windows-tpm2-cng" || keyProtectionLabel === "android-keystore-aes-gcm";
+    return `
+      <section class="panel-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+          <h2 class="panel-heading" style="margin:0;">实时密码安全面板（#3）</h2>
+          <button type="button" class="btn-secondary" id="btn-refresh-security-panel">刷新实时指标</button>
+        </div>
+        <div class="panel-grid" style="margin-top:0.65rem;">
+          <div class="stat-tile">
+            <span class="stat-label">当前通信通路</span>
+            <span class="stat-value">${escapeHtml(sp?.transport_path ?? (this.status?.logged_in ? "server_relay" : "offline"))}</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">实测 TLS 协商组</span>
+            <span class="stat-value">${escapeHtml(sp?.negotiated_tls_group ?? this.status?.negotiated_tls_group ?? "unknown")}</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">本机私钥硬件保护</span>
+            <span class="stat-value" style="color:${isHardwareProtected ? "var(--brand)" : "inherit"};">${escapeHtml(keyProtectionLabel)}</span>
+          </div>
+          <div class="stat-tile">
+            <span class="stat-label">已物理核验对端设备</span>
+            <span class="stat-value">${sp ? `${sp.verified_peer_count} / ${sp.total_peer_count}` : "—"}</span>
+          </div>
+        </div>
+        ${
+          sp
+            ? `<div style="margin-top:0.6rem;font-size:0.78rem;color:var(--text-secondary);display:grid;gap:0.25rem;">
+                <div>设备 ID：<code class="md-inline-code">${escapeHtml(sp.device_id)}</code></div>
+                <div>Ed25519 指纹：<code class="md-inline-code">${escapeHtml(sp.ed25519_fingerprint.slice(0, 24))}…</code></div>
+                <div>ML-DSA-65 指纹：<code class="md-inline-code">${escapeHtml(sp.mldsa65_fingerprint.slice(0, 24))}…</code></div>
+                <div>抗降级核验：<strong>${sp.tls_group_verified ? "已通过" : "协商组不匹配"}</strong></div>
+              </div>`
+            : `<p class="settings-hint">点击「刷新实时指标」读取当前设备 Ed25519 + ML-DSA-65 指纹、TPM/Keystore 硬件保护状态与协商组核验结果。</p>`
+        }
+      </section>
+
+      <section class="panel-section">
+        <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;flex-wrap:wrap;">
+          <h2 class="panel-heading" style="margin:0;">抗量子握手对比测速（:443 vs :8443）</h2>
+          <button type="button" class="btn-secondary" id="btn-run-tls-benchmark" ${this.tlsBenchmarkBusy ? "disabled" : ""}>
+            ${this.tlsBenchmarkBusy ? "正在执行 5 轮冷握手…" : "一键 5 轮冷握手测速"}
+          </button>
+        </div>
+        <p class="settings-hint">并行向标准通道 (:443 X25519MLKEM768) 与实验通道 (:8443 X25519+Polar-LAC) 发起 5 次冷连接，对比 RTT 与密钥交换字节开销。</p>
+        ${
+          bench
+            ? `<div class="panel-grid" style="margin-top:0.5rem;">
+                <div class="stat-tile">
+                  <span class="stat-label">标准 :443 (${escapeHtml(bench.standard.negotiated_tls_group)})</span>
+                  <span class="stat-value">${bench.standard.avg_ms !== null ? `${bench.standard.avg_ms} ms` : escapeHtml(bench.standard.error_code ?? "失败")}</span>
+                  <span class="settings-hint">成功 ${bench.standard.succeeded}/${bench.standard.rounds} · KEX ~${bench.standard.key_exchange_overhead_bytes}B</span>
+                </div>
+                <div class="stat-tile">
+                  <span class="stat-label">实验 :8443 (${escapeHtml(bench.experimental.negotiated_tls_group)})</span>
+                  <span class="stat-value">${bench.experimental.avg_ms !== null ? `${bench.experimental.avg_ms} ms` : escapeHtml(bench.experimental.error_code ?? "未就绪")}</span>
+                  <span class="settings-hint">成功 ${bench.experimental.succeeded}/${bench.experimental.rounds} · KEX ~${bench.experimental.key_exchange_overhead_bytes}B</span>
+                </div>
+              </div>`
+            : ""
+        }
+      </section>
+
+      <section class="panel-section">
+        <h2 class="panel-heading">抗量子安全纹（Quantum Fingerprint）</h2>
+        <p class="settings-hint">基于双方 ML-DSA-65 + KEM 公钥确定性计算对称量子粒子晶格与 6 组 5 位语音校验码，线下核对一致后可确认零中间人。</p>
+        <div style="display:grid;gap:0.45rem;grid-template-columns:repeat(auto-fit,minmax(180px,1fr));margin-top:0.45rem;">
+          <input id="quantum-fp-user" class="field-control" type="text" value="${escapeHtml(this.quantumFpPeerUserId)}" placeholder="对端用户 UUID" />
+          <input id="quantum-fp-device" class="field-control" type="text" value="${escapeHtml(this.quantumFpPeerDeviceId)}" placeholder="对端设备 UUID" />
+          <button type="button" class="btn-secondary" id="btn-compute-quantum-fp">生成抗量子安全纹</button>
+        </div>
+        ${this.quantumFpError ? `<p class="settings-hint" style="color:var(--danger);">${escapeHtml(this.quantumFpError)}</p>` : ""}
+        ${
+          fp
+            ? `<div style="display:flex;align-items:center;gap:1rem;margin-top:0.75rem;flex-wrap:wrap;">
+                ${this.renderQuantumLatticeSvg(fp.lattice_seed)}
+                <div style="display:grid;gap:0.35rem;">
+                  <div style="font-family:monospace;font-size:1rem;letter-spacing:0.08em;font-weight:600;">${escapeHtml(fp.numeric_groups.join("  "))}</div>
+                  <div class="settings-hint">状态：<strong>${fp.physically_verified ? "✓ 已物理核验" : "未物理核验"}</strong>${fp.key_changed_conflict ? " · ⚠ 密钥已吊销/变更" : ""}</div>
+                  <div class="settings-hint">SHA-256：<code class="md-inline-code">${escapeHtml(fp.digest_hex.slice(0, 32))}…</code></div>
+                </div>
+              </div>`
+            : ""
+        }
+      </section>
+    `;
   }
 
   /** Stage 9 量子保险箱：沿用现有逐次渲染后按 data-* 绑定事件的风格。 */

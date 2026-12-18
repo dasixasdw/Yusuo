@@ -84,10 +84,8 @@ impl SecureSecretStore {
 
     /// 返回当前平台机密保护方式标签。
     pub fn protection_mode(&self) -> &'static str {
-        if cfg!(windows) {
-            "windows-dpapi-current-user"
-        } else if cfg!(target_os = "android") {
-            "android-keystore-aes-gcm"
+        if cfg!(windows) || cfg!(target_os = "android") {
+            yusuo_platform::user_secret_protection_label()
         } else {
             "unix-file-mode-0600"
         }

@@ -428,3 +428,110 @@ pub struct TlsSwitchResult {
     /// 明确承诺本地 SQLite 消息/草稿/缓存 100% 保留。
     pub local_data_preserved: bool,
 }
+
+/// 单次抗量子 TLS 端点连通性与协商组探测结果。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsProbeResult {
+    /// 探测的目标基础地址。
+    pub endpoint: String,
+    /// 目标 TLS 配置档。
+    pub expected_profile: TlsProfile,
+    /// 目标端点是否可达且满足抗降级校验。
+    pub ok: bool,
+    /// 实测网关回传的 `X-Yusuo-TLS-Group`。
+    pub negotiated_tls_group: String,
+    /// 单次冷握手 + `/healthz` 往返耗时（毫秒）。
+    pub latency_ms: f64,
+    /// 估计密钥交换载荷字节开销（如 X25519MLKEM768=1216B、X25519+Polar-LAC=1152B、X25519=32B）。
+    pub key_exchange_overhead_bytes: u32,
+    /// 失败或降级阻断时的标准错误码（如 `TLS_PORT_BLOCKED` / `TLS_GROUP_MISMATCH`）。
+    pub error_code: Option<String>,
+    /// 面向用户的中文诊断说明。
+    pub message: String,
+}
+
+/// 抗量子握手对比测速单项通道统计。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsBenchmarkChannelResult {
+    /// 通道标签（`standard` 或 `polarlac_experimental`）。
+    pub profile: TlsProfile,
+    /// 测试端点地址。
+    pub endpoint: String,
+    /// 执行轮数。
+    pub rounds: usize,
+    /// 成功轮数。
+    pub succeeded: usize,
+    /// 平均冷握手往返耗时（毫秒；无成功轮次时为 None）。
+    pub avg_ms: Option<f64>,
+    /// 最快冷握手往返耗时（毫秒）。
+    pub min_ms: Option<f64>,
+    /// 最慢冷握手往返耗时（毫秒）。
+    pub max_ms: Option<f64>,
+    /// 实测协商组。
+    pub negotiated_tls_group: String,
+    /// 密钥交换字节开销。
+    pub key_exchange_overhead_bytes: u32,
+    /// 失败时的错误码（如 `TLS_PORT_BLOCKED` / `TLS_GROUP_MISMATCH`）。
+    pub error_code: Option<String>,
+    /// 逐轮原始耗时样本（毫秒）。
+    pub samples_ms: Vec<f64>,
+}
+
+/// 抗量子握手对比测速完整结果（`:443` 标准 vs `:8443` 实验）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TlsHandshakeBenchmarkResult {
+    /// 测速执行时间（ISO-8601 UTC）。
+    pub measured_at: String,
+    /// 标准通道（`:443` `X25519MLKEM768`）统计。
+    pub standard: TlsBenchmarkChannelResult,
+    /// 实验通道（`:8443` `X25519 + Polar-LAC`）统计。
+    pub experimental: TlsBenchmarkChannelResult,
+}
+
+/// 实时密码安全面板（功能 #3）快照。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SecurityPanelStatus {
+    /// 当前通信通路（`server_relay` / `lan_quic_p2p` / `offline`）。
+    pub transport_path: String,
+    /// 用户选择的 TLS 传输配置档。
+    pub tls_profile: TlsProfile,
+    /// 实测服务端回传的 TLS 协商组。
+    pub negotiated_tls_group: String,
+    /// 协商组是否与所选配置档一致（实验模式下必须为 `x25519-polarlac`）。
+    pub tls_group_verified: bool,
+    /// 本机设备 ID。
+    pub device_id: String,
+    /// 本机设备 Ed25519 公钥 SHA-256 指纹（16 进制）。
+    pub ed25519_fingerprint: String,
+    /// 本机设备 ML-DSA-65 公钥 SHA-256 指纹（16 进制）。
+    pub mldsa65_fingerprint: String,
+    /// 本机设备私钥保护方式（如 `windows-tpm2-cng` / `windows-dpapi-current-user` / `android-keystore-aes-gcm`）。
+    pub key_protection: String,
+    /// 本机 Vault 混合 KEM 公钥指纹（若已初始化）。
+    pub vault_kem_fingerprint: Option<String>,
+    /// 已物理核验的对端设备数量。
+    pub verified_peer_count: usize,
+    /// 本地已缓存的对端设备总数。
+    pub total_peer_count: usize,
+    /// 当前云端网关基础地址。
+    pub server_url: String,
+}
+
+/// 抗量子安全纹（Quantum Fingerprint，功能 #3）确定性核验数据。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct QuantumFingerprintView {
+    /// 对端用户 ID。
+    pub peer_user_id: String,
+    /// 对端设备 ID。
+    pub peer_device_id: String,
+    /// 双方公钥排序后拼接的 SHA-256 摘要（64 位小写 Hex）。
+    pub digest_hex: String,
+    /// 6 组 5 位数字语音核验码（如 `["12345", ...]`）。
+    pub numeric_groups: Vec<String>,
+    /// 确定性量子粒子晶格种子（8 个 0..255 字节，供前端绘制对称粒子纹）。
+    pub lattice_seed: Vec<u8>,
+    /// 该对端设备当前是否已在 `peer_cache` 标记为物理核验。
+    pub physically_verified: bool,
+    /// 该对端设备公钥是否已发生变更冲突。
+    pub key_changed_conflict: bool,
+}

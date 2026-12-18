@@ -7,6 +7,7 @@ pub mod core;
 pub mod crypto;
 #[cfg(feature = "desktop-api")]
 pub mod desktop_api;
+pub mod e2ee;
 pub mod error;
 pub mod models;
 pub mod p2p;
@@ -27,8 +28,10 @@ pub use crate::error::{CoreError, CoreResult};
 pub use crate::models::{
     ClientPreferences, ConversationDraft, CoreEvent, ForwardBundle, ForwardRecord, LocalAuditEntry,
     LocalConversation, LocalFavorite, LocalMessage, LocalReaction, LocalSendStatus, LocalSticker,
-    LruCacheStats, PlatformKind, SearchHit, SearchQuery, SystemStatus, TlsProfile, TlsSwitchResult,
-    UserProfile, DESKTOP_LRU_CAP_BYTES, MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
+    LruCacheStats, PlatformKind, QuantumFingerprintView, SearchHit, SearchQuery,
+    SecurityPanelStatus, SystemStatus, TlsBenchmarkChannelResult, TlsHandshakeBenchmarkResult,
+    TlsProbeResult, TlsProfile, TlsSwitchResult, UserProfile, DESKTOP_LRU_CAP_BYTES,
+    MAX_STICKER_BYTES, MOBILE_LRU_CAP_BYTES,
 };
 
 #[cfg(test)]
@@ -879,10 +882,8 @@ mod tests {
         assert_eq!(identity["ed25519_pub"].as_str().map(str::len), Some(44));
         assert_eq!(identity["mldsa65_pub"].as_str().map(str::len), Some(2604));
         assert_eq!(core.ensure_device_identity()?, identity);
-        let expected_protection = if cfg!(windows) {
-            "windows-dpapi-current-user"
-        } else if cfg!(target_os = "android") {
-            "android-keystore-aes-gcm"
+        let expected_protection = if cfg!(windows) || cfg!(target_os = "android") {
+            yusuo_platform::user_secret_protection_label()
         } else {
             "unix-file-mode-0600"
         };
@@ -968,6 +969,80 @@ mod tests {
         assert_ne!(migrated["device_id"].as_str(), Some(legacy_id));
         assert_eq!(migrated["platform"], "windows");
         assert_eq!(legacy.ensure_device_identity()?, migrated);
+        Ok(())
+    }
+
+    #[test]
+    fn security_panel_quantum_fingerprint_and_tls_anti_downgrade_checks(
+    ) -> Result<(), Box<dyn std::error::Error>> {
+        use crate::sync::client::tls_group_matches_profile;
+        use crate::vault::VaultKeyStore;
+        use crate::vault_trust::{cache_signed_bundle, sign_bundle};
+
+        assert!(tls_group_matches_profile(
+            TlsProfile::StandardMlKem,
+            "x25519mlkem768"
+        ));
+        assert!(tls_group_matches_profile(
+            TlsProfile::ExperimentalPolarLac,
+            "x25519-polarlac"
+        ));
+        assert!(!tls_group_matches_profile(
+            TlsProfile::ExperimentalPolarLac,
+            "x25519mlkem768"
+        ));
+        assert!(!tls_group_matches_profile(
+            TlsProfile::ExperimentalPolarLac,
+            "unknown"
+        ));
+
+        let alice_dir = tempdir()?;
+        let bob_dir = tempdir()?;
+        let alice = YusuoCore::init(CoreConfig::new(
+            alice_dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+        let bob = YusuoCore::init(CoreConfig::new(
+            bob_dir.path().to_path_buf(),
+            "https://yusuo.online",
+            PlatformKind::Desktop,
+        ))?;
+
+        let alice_uid = "01900000-0000-7000-8000-000000001101";
+        let bob_uid = "01900000-0000-7000-8000-000000001102";
+        let now_ms = Utc::now().timestamp_millis();
+        let alice_dev = alice.ensure_device_identity()?["device_id"]
+            .as_str()
+            .ok_or("missing alice device_id")?
+            .to_string();
+        let bob_dev = bob.ensure_device_identity()?["device_id"]
+            .as_str()
+            .ok_or("missing bob device_id")?
+            .to_string();
+        let alice_kem = VaultKeyStore::for_data_dir(alice.data_dir()).ensure_current_key()?;
+        let bob_kem = VaultKeyStore::for_data_dir(bob.data_dir()).ensure_current_key()?;
+        let alice_signing = alice.device_signing_key()?;
+        let bob_signing = bob.device_signing_key()?;
+        let alice_bundle = sign_bundle(&alice_signing, alice_uid, &alice_dev, now_ms, &alice_kem)?;
+        let bob_bundle = sign_bundle(&bob_signing, bob_uid, &bob_dev, now_ms, &bob_kem)?;
+        cache_signed_bundle(alice.store(), &bob_bundle, now_ms, false)?;
+        cache_signed_bundle(bob.store(), &alice_bundle, now_ms, false)?;
+
+        let fp_ab = alice.compute_quantum_fingerprint(bob_uid, &bob_bundle.device_id)?;
+        let fp_ba = bob.compute_quantum_fingerprint(alice_uid, &alice_bundle.device_id)?;
+        assert_eq!(fp_ab.digest_hex, fp_ba.digest_hex);
+        assert_eq!(fp_ab.numeric_groups, fp_ba.numeric_groups);
+        assert_eq!(fp_ab.numeric_groups.len(), 6);
+        assert_eq!(fp_ab.lattice_seed, fp_ba.lattice_seed);
+        assert_eq!(fp_ab.lattice_seed.len(), 8);
+
+        let panel = alice.security_panel_status()?;
+        assert_eq!(panel.ed25519_fingerprint.len(), 64);
+        assert_eq!(panel.mldsa65_fingerprint.len(), 64);
+        assert_eq!(panel.total_peer_count, 1);
+        assert_eq!(panel.verified_peer_count, 0);
+        assert!(panel.vault_kem_fingerprint.is_some());
         Ok(())
     }
 
