@@ -3685,7 +3685,7 @@ export class YusuoAppShell {
               <button type="button" class="me-menu-item" data-open-settings="about">
                 <span class="me-menu-icon" aria-hidden="true">ℹ️</span>
                 <span class="me-menu-main"><span class="me-menu-title">关于语梭</span><span class="me-menu-desc">版本、本地 API 与运行状态</span></span>
-                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.6")}</span>
+                <span class="me-menu-meta">v${escapeHtml(st?.version ?? "1.1.7")}</span>
               </button>
             </section>
             <p class="me-footnote">个人资料与偏好仅保存在本机 Yusuo 本地核心中；聊天记录的清理与删除只影响此设备。</p>
@@ -3947,7 +3947,7 @@ export class YusuoAppShell {
           <section class="panel-section">
             <div class="about-brand-row">
               <span class="brand-mark" aria-hidden="true">语</span>
-                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.6")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
+                <div><strong>语梭 Yusuo</strong><div class="settings-hint">版本 ${escapeHtml(st?.version ?? "1.1.7")} · ${escapeHtml(st?.tls_profile ?? "x25519mlkem768")}</div></div>
             </div>
             <div class="panel-grid">
               <div class="stat-tile"><span class="stat-label">云端入口</span><span class="stat-value stat-value-wrap">${escapeHtml(st?.server_url ?? "https://yusuo.online")}</span></div>
@@ -5917,6 +5917,7 @@ export class YusuoAppShell {
       : `<p class="settings-hint">暂无可选好友（仍可先创建空群后再邀请成员）。</p>`;
 
     return `
+      <div id="new-chat-backdrop" style="position:fixed;inset:0;background:rgba(15,23,42,0.42);backdrop-filter:blur(4px);z-index:99;display:flex;align-items:center;justify-content:center;padding:1rem;">
       <dialog id="new-chat-dialog" class="modal-dialog" open aria-labelledby="new-chat-title">
         <div style="display:flex;align-items:center;justify-content:space-between;gap:0.75rem;margin-bottom:0.75rem;">
           <h2 id="new-chat-title" style="margin:0;font-size:1.05rem;">新建会话</h2>
@@ -5958,6 +5959,7 @@ export class YusuoAppShell {
                </div>`
         }
       </dialog>
+      </div>
     `;
   }
 
@@ -6030,6 +6032,13 @@ export class YusuoAppShell {
     });
 
     // 新建会话 / 群聊弹窗事件
+    this.root.querySelector<HTMLElement>("#new-chat-backdrop")?.addEventListener("click", (e) => {
+      if (e.target === e.currentTarget) {
+        this.showNewChatDialog = false;
+        this.newChatError = "";
+        this.render();
+      }
+    });
     this.root.querySelector<HTMLButtonElement>("#btn-close-new-chat")?.addEventListener("click", () => {
       this.showNewChatDialog = false;
       this.newChatError = "";

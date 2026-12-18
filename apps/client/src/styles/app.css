@@ -3785,6 +3785,7 @@ dialog#forward-bundle-dialog[open] {
 
 dialog#new-chat-dialog {
   inline-size: min(92vw, 480px);
+  block-size: fit-content;
   max-block-size: min(86vh, 680px);
   overflow-y: auto;
   padding: 1.25rem;
@@ -3793,10 +3794,11 @@ dialog#new-chat-dialog {
   background: var(--bg-surface, #ffffff);
   color: var(--text-primary);
   box-shadow: 0 24px 64px rgba(15, 23, 42, 0.22);
-  position: fixed;
-  inset: 0;
-  margin: auto;
-  z-index: 60;
+  position: relative;
+  inset: auto;
+  transform: none;
+  margin: 0;
+  z-index: 100;
 }
 
 dialog#new-chat-dialog::backdrop {
@@ -3861,11 +3863,14 @@ dialog#new-chat-dialog::backdrop {
   }
 
   dialog#new-chat-dialog {
-    inline-size: 100vw;
-    max-inline-size: 100vw;
-    border-radius: 18px 18px 0 0;
-    inset: auto 0 0 0;
+    inline-size: min(92vw, 460px);
+    max-inline-size: 92vw;
+    max-block-size: min(84vh, 620px);
+    border-radius: 18px;
+    position: relative;
+    inset: auto;
+    transform: none;
     margin: 0;
-    padding: 1.1rem 1rem calc(1.25rem + env(safe-area-inset-bottom, 0px));
+    padding: 1.15rem 1rem calc(1.15rem + env(safe-area-inset-bottom, 0px));
   }
 }
