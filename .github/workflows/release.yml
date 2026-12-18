@@ -322,6 +322,18 @@ jobs:
     runs-on: ubuntu-latest
     needs: [build-windows, build-android]
     steps:
+      - name: Checkout repository (for SHA256SUMS PQC signing)
+        if: env.HAS_PQC_SIGN_KEY == 'true'
+        env:
+          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
+        uses: actions/checkout@v4
+
+      - name: Set up Rust stable (for SHA256SUMS PQC signing)
+        if: env.HAS_PQC_SIGN_KEY == 'true'
+        env:
+          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
+        uses: dtolnay/rust-toolchain@stable
+
       - name: Download all built artifacts
         uses: actions/download-artifact@v4
         with:
@@ -349,18 +361,6 @@ jobs:
           (cd dist-all && sha256sum * > SHA256SUMS)
           cat dist-all/SHA256SUMS
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
-
-      - name: Checkout repository (for SHA256SUMS PQC signing)
-        if: env.HAS_PQC_SIGN_KEY == 'true'
-        env:
-          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
-        uses: actions/checkout@v4
-
-      - name: Set up Rust stable (for SHA256SUMS PQC signing)
-        if: env.HAS_PQC_SIGN_KEY == 'true'
-        env:
-          HAS_PQC_SIGN_KEY: ${{ secrets.YUSUO_RELEASE_SIGNING_SEED_B64 != '' }}
-        uses: dtolnay/rust-toolchain@stable
 
       - name: Sign SHA256SUMS with Ed25519 + ML-DSA-65
         id: pqc-sign
