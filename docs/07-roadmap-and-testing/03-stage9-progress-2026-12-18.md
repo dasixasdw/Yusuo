@@ -668,7 +668,7 @@ yusuo p2p send <FILE> --data-dir <DIR> --invite <invite.json> [--addr <host:port
 
 - 版本统一 `1.0.0`：`Cargo.toml` workspace / `Cargo.lock` 四个包、`apps/client/package.json`、`tauri.conf.json`、`apps/server/pyproject.toml`、`uv.lock`、`yusuo_server` `__version__`/默认 `app_version`、`openapi.json` `info.version`、客户端版本回退值；Android 生成文件在最终构建时刷新（`versionName=1.0.0`、`versionCode=1000000`）。
 - 发布说明见 [04-v1.0-release-notes.md](./04-v1.0-release-notes.md)；根 `README.md`、官网 `apps/site` 平台卡片/映射、`scripts/sync_github_release.py` 已收窄为 Windows + Android；历史博客加 2026-12-18 更正说明。
-- **尚未发布**：无 `v1.0.0` 标签、无 GitHub Release、无 Windows 安装包、无 Android 正式签名 APK/AAB、无发布签名密钥/`SHA256SUMS`、无 ML-DSA 发行签名；`sync-site-release.yml` 只同步清单，不构建产物。详见发布说明第四、五节。V1.0 是“源码/版本/文档与 CI 就绪 + 明确未签名/未发布缺口”的发布前冻结，不虚报已上线。
+- **已发布未签名预览**：`v1.0.0` 标签与 GitHub Release 已创建（<https://github.com/dasixasdw/Yusuo/releases/tag/v1.0.0>），附件为未签名 Windows x64 NSIS 安装包（`Yusuo_1.0.0_x64-setup.exe`，4,991,707B，Authenticode `NotSigned`）、Android universal debug 预览 APK（`Yusuo_1.0.0_android-universal-debug.apk`，189,862,964B，来自 `e4890f7` Mobile CI 工件）与 `SHA256SUMS`。**无 Windows 代码签名、无 Android 正式发布签名 APK/AAB、无 ML-DSA/Ed25519 发行签名、无更新器验签**；`sync-site-release.yml` 只同步清单，不构建产物。详见发布说明第四、五节。V1.0 是未签名预览发布，不虚报正式签名/Stage 9 全部完成。
 
 ### 2. 验证证据
 
@@ -702,7 +702,7 @@ cargo run -p yusuo-cli --example stage9_p2p_cli_smoke --offline -- target\stage9
 | Client & Rust Core CI (Stage 6 Quality Gate) | **success** | [50291049606](https://github.com/dasixasdw/Yusuo/actions/runs/50291049606) |
 | Mobile CI (Stage 7 Android) | **success** | [50291049533](https://github.com/dasixasdw/Yusuo/actions/runs/50291049533) |
 
-三条 CI 覆盖：服务端 Ruff/basedpyright/pytest 51/Docker build；前端构建、Rust fmt/strict Clippy、no-default-features 检查、workspace 90 测试；Android arm64 core 检查 + debug APK 构建/工件上传（含新增 `YusuoKeystore.kt` 与通道绑定 P2P）。`e4890f7` 之前远端 `main` 自动生成了 `fc5c0eb`（仅 `latest-release.json` 的 `synced_at`），已 rebase 后推送。最终文档提交为 docs-only，不改变运行时代码；正式发布动作（tag/Release/安装包/签名）尚未执行，见发布说明。
+三条 CI 覆盖：服务端 Ruff/basedpyright/pytest 51/Docker build；前端构建、Rust fmt/strict Clippy、no-default-features 检查、workspace 90 测试；Android arm64 core 检查 + debug APK 构建/工件上传（含新增 `YusuoKeystore.kt` 与通道绑定 P2P）。`e4890f7` 之前远端 `main` 自动生成了 `fc5c0eb`（仅 `latest-release.json` 的 `synced_at`），已 rebase 后推送。最终文档提交为 docs-only，不改变运行时代码；随后在发布说明提交上创建 `v1.0.0` 标签与未签名预览 Release（Windows 未签名 NSIS 安装包 + Android debug APK + `SHA256SUMS`），见发布说明。
 
 ### 3. V1.0 明确暂缓/未完成项（按用户“其他暂时放弃”）
 
@@ -710,4 +710,4 @@ cargo run -p yusuo-cli --example stage9_p2p_cli_smoke --offline -- target\stage9
 - Android：仅编译与 APK 构建验证；无真机/模拟器运行，StrongBox/TEE 实际回退、重启解锁、Keystore 密钥不可用失败关闭与 instrumentation 测试均未在设备上执行；**TPM 未实现**，Windows 仍为 DPAPI。
 - Vault：仍为单接收设备信封；无多设备扇出/跨设备恢复/密钥轮换 UI/二维码自动核验；对账仅在显式刷新发生；未 pin `vault_id`/密文清单；离线 CLI 与 Tauri 默认数据目录未统一；真实云端 E2E 为本地 FastAPI+SQLite+LocalDiskStorage，非生产 HTTPS/PG/COS；Tauri 仍缺真实桌面窗口人工点验。
 - 其他 Stage 9：openHiTLS/PQCP 网关、E2EE（仍失败关闭）、#3 安全面板、`.yusuo-proof` 服务端时间戳/UI、设备挑战登录/扫码背书/高危二次签名、多设备/QR、Remote-SSH 实测、Release 签名/更新器验签、TPM 均暂缓；Stage 9 整体未通过出口验收，不得把 V1.0 产品版本号表述为 Stage 9 全部完成。
-- 发布：无签名材料、无安装包产物、无 GitHub Release/标签；正式发布前须补齐签名/产物/发布工作流或明确以源码 Tag + 未签名预览发布，并更新发布说明。
+- 发布：未签名预览已发布（Windows 安装包未签名、Android 为 debug APK，均附 `SHA256SUMS`）；正式签名发行仍需 Windows 代码签名证书/时间戳、Android 发布 keystore、可选的 ML-DSA 发行签名与发布工作流；Android Keystore 真机运行与 TPM 仍未完成。
